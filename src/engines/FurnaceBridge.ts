@@ -15,6 +15,7 @@ import { AriaFurnaceNodeHandle, createAriaFurnaceNode } from './furnace-worklet'
 import { parseFurnaceEffectToken } from './FurnaceEffectTable';
 import { convertFamiTrackerToAriaPatterns, parseFamiTrackerBinary } from '../lib/chips/nes/famitrackerParser';
 import type { FamiTrackerModule } from '../lib/chips/nes/types';
+import { decompressFurBufferSync, isZlibHeader, parseFurModuleMetadataAndPatterns } from '../utils/furParser';
 
 export const FURNACE_ENGINE_ID = 'furnace-divengine-wasm';
 export const FURNACE_DEFAULT_JS_URL = '/wasm/aria_furnace_all.js';
@@ -82,7 +83,7 @@ export const FURNACE_CHIP_CATALOG: FurnaceChipCatalogItem[] = [
     category: 'Nintendo',
   },
   {
-    id: 0x8b,
+    id: 0x8c,
     code: 'N163',
     name: 'Namco 163 (N163)',
     channels: 8,
@@ -92,7 +93,7 @@ export const FURNACE_CHIP_CATALOG: FurnaceChipCatalogItem[] = [
     category: 'Wavetable',
   },
   {
-    id: 0x8c,
+    id: 0x8a,
     code: 'FDS',
     name: 'Famicom Disk System (FDS)',
     channels: 1,
@@ -102,7 +103,7 @@ export const FURNACE_CHIP_CATALOG: FurnaceChipCatalogItem[] = [
     category: 'Wavetable',
   },
   {
-    id: 0x85,
+    id: 0x9d,
     code: 'VRC7',
     name: 'Konami VRC7 (OPLL FM)',
     channels: 6,
@@ -112,7 +113,7 @@ export const FURNACE_CHIP_CATALOG: FurnaceChipCatalogItem[] = [
     category: 'FM',
   },
   {
-    id: 0x89,
+    id: 0x8b,
     code: 'MMC5',
     name: 'Nintendo MMC5 (NES)',
     channels: 3,
@@ -191,7 +192,7 @@ export const FURNACE_CHIP_CATALOG: FurnaceChipCatalogItem[] = [
     category: 'FM',
   },
   {
-    id: 0x8d,
+    id: 0x91,
     code: 'OPL3',
     name: 'Yamaha YMF262 (OPL3)',
     channels: 18,
@@ -215,7 +216,7 @@ export const FURNACE_CHIP_CATALOG: FurnaceChipCatalogItem[] = [
     category: 'PSG',
   },
   {
-    id: 0x90,
+    id: 0x94,
     code: 'POKEY',
     name: 'Atari 8-bit POKEY',
     channels: 4,
@@ -228,7 +229,7 @@ export const FURNACE_CHIP_CATALOG: FurnaceChipCatalogItem[] = [
     category: 'PSG',
   },
   {
-    id: 0x8f,
+    id: 0xa1,
     code: 'SCC',
     name: 'Konami SCC (K051649)',
     channels: 5,
@@ -236,6 +237,66 @@ export const FURNACE_CHIP_CATALOG: FurnaceChipCatalogItem[] = [
     defaultClockHz: 1789773,
     clockPresets: [{ label: 'MSX (1.79 MHz)', hz: 1789773 }],
     category: 'Wavetable',
+  },
+  {
+    id: 0x81,
+    code: 'AMIGA',
+    name: 'Commodore Amiga Paula',
+    channels: 4,
+    cores: ['Furnace-Paula'],
+    defaultClockHz: 3546895,
+    clockPresets: [{ label: 'PAL (3.55 MHz)', hz: 3546895 }],
+    category: 'Sample/PCM',
+  },
+  {
+    id: 0x8d,
+    code: 'YM2203',
+    name: 'Yamaha YM2203 (OPN)',
+    channels: 6,
+    cores: ['ymfm'],
+    defaultClockHz: 3579545,
+    clockPresets: [{ label: 'PC-98 / Arcade (3.58 MHz)', hz: 3579545 }],
+    category: 'FM',
+  },
+  {
+    id: 0x8e,
+    code: 'YM2608',
+    name: 'Yamaha YM2608 (OPNA)',
+    channels: 16,
+    cores: ['ymfm'],
+    defaultClockHz: 8000000,
+    clockPresets: [{ label: 'PC-9801-86 (8.00 MHz)', hz: 8000000 }],
+    category: 'FM',
+  },
+  {
+    id: 0xa5,
+    code: 'YM2610',
+    name: 'Neo Geo YM2610 (OPNB)',
+    channels: 14,
+    cores: ['ymfm'],
+    defaultClockHz: 8000000,
+    clockPresets: [{ label: 'Neo Geo (8.00 MHz)', hz: 8000000 }],
+    category: 'FM',
+  },
+  {
+    id: 0x96,
+    code: 'SWAN',
+    name: 'Bandai WonderSwan',
+    channels: 4,
+    cores: ['Furnace-Swan'],
+    defaultClockHz: 3072000,
+    clockPresets: [{ label: 'Standard (3.07 MHz)', hz: 3072000 }],
+    category: 'Wavetable',
+  },
+  {
+    id: 0x97,
+    code: 'SAA1099',
+    name: 'Philips SAA1099',
+    channels: 6,
+    cores: ['MAME-SAA'],
+    defaultClockHz: 8000000,
+    clockPresets: [{ label: 'SAM Coupe / Game Blaster (8 MHz)', hz: 8000000 }],
+    category: 'PSG',
   },
 ];
 
@@ -565,9 +626,12 @@ class FurnaceBridgeEngine {
   private pendingSongRaw: Uint8Array | null = null;
   private pendingSongKind: 'fur' | 'ftm' | null = null;
   private pendingGridSong: any = null;
+  private channelMuteFlags = new Array<boolean>(48).fill(false);
   private pendingTempoScale = 1.0;
   private attachPromise: Promise<void> | null = null;
   private wasmLoadPromise: Promise<boolean> | null = null;
+  private furLoadPromise: Promise<any> | null = null;
+  private furLoadToken = 0;
   private workletPrimed = false;
   private ftmChannelMapOverride: Array<{
     chipKind: number;
@@ -726,6 +790,46 @@ class FurnaceBridgeEngine {
     if (this.isWasmReady()) return Promise.resolve(true);
     if (this.wasmLoadPromise) return this.wasmLoadPromise;
     return this.loadWasmBundle();
+  }
+
+  public setHostAudioContext(ctx: AudioContext | null) {
+    if (!ctx) return;
+    this.hostCtx = ctx;
+    if (this.wasmEngine?.setSampleRate && ctx.sampleRate) {
+      try {
+        this.wasmEngine.setSampleRate(ctx.sampleRate);
+      } catch {}
+    }
+  }
+
+  public isChannelMuted(channel: number): boolean {
+    const ch = Math.max(0, Math.min(47, Math.floor(channel)));
+    return Boolean(this.channelMuteFlags[ch]);
+  }
+
+  public setChannelMute(channel: number, isMuted: boolean) {
+    const ch = Math.max(0, Math.min(47, Math.floor(channel)));
+    this.channelMuteFlags[ch] = Boolean(isMuted);
+    if (this.wasmEngine?.setChannelMute) {
+      try {
+        this.wasmEngine.setChannelMute(ch, Boolean(isMuted));
+      } catch {}
+    }
+  }
+
+  public syncChannelStates(channels: Array<{ id: number; enabled: boolean; mute: boolean; solo: boolean }>) {
+    if (!Array.isArray(channels) || channels.length === 0) return;
+    const anySolo = channels.some((c) => c.enabled && c.solo);
+    for (let i = 0; i < channels.length; i++) {
+      const c = channels[i];
+      const idx = Math.max(0, Math.min(47, (c.id || i + 1) - 1));
+      this.channelMuteFlags[idx] = Boolean(!c.enabled || c.mute || (anySolo && !c.solo));
+    }
+    if (this.wasmEngine?.syncChannelMutes) {
+      try {
+        this.wasmEngine.syncChannelMutes(this.channelMuteFlags);
+      } catch {}
+    }
   }
 
   /**
@@ -939,22 +1043,6 @@ class FurnaceBridgeEngine {
       if (typeof this.wasmEngine.clearAllMacros === 'function') {
         this.wasmEngine.clearAllMacros();
       }
-      if (this.pendingSongKind === 'fur' && this.pendingSongRaw && this.wasmModule?.HEAPU8) {
-        const ptr = this.wasmEngine.allocate(this.pendingSongRaw.length);
-        this.wasmModule.HEAPU8.set(this.pendingSongRaw, ptr);
-        this.wasmEngine.loadSong(ptr, this.pendingSongRaw.length);
-        this.wasmEngine.deallocate(ptr);
-        this.wasmEngine.setTempoScale?.(this.pendingTempoScale);
-        if (this.state.isPlaying) {
-          try { this.wasmEngine.play?.(); } catch {}
-        }
-      } else if (this.pendingSongKind === 'ftm' && this.pendingGridSong) {
-        this.wasmEngine.loadGridSong?.(this.pendingGridSong);
-        this.wasmEngine.setTempoScale?.(this.pendingTempoScale);
-        if (this.state.isPlaying) {
-          try { this.wasmEngine.play?.(); } catch {}
-        }
-      }
       this.wasmEngine.clearSystems();
       this.state.systems.forEach((slot, idx) => {
         this.wasmEngine.addSystem(slot.sysId, slot.availableCores.indexOf(slot.core), slot.clockHz, slot.tuningHz);
@@ -963,6 +1051,33 @@ class FurnaceBridgeEngine {
       if (typeof this.wasmEngine.setCustomChannelMap === 'function') {
         this.wasmEngine.setCustomChannelMap(this.ftmChannelMapOverride);
       }
+
+      if (this.pendingSongKind === 'fur' && this.pendingSongRaw && this.wasmModule?.HEAPU8) {
+        // Native .fur files supply their own samples, FM patches, and wavetables inside loadSong()
+        const ptr = this.wasmEngine.allocate(this.pendingSongRaw.length);
+        this.wasmModule.HEAPU8.set(this.pendingSongRaw, ptr);
+        this.wasmEngine.loadSong(ptr, this.pendingSongRaw.length);
+        this.wasmEngine.deallocate(ptr);
+        this.wasmEngine.setTempoScale?.(this.pendingTempoScale);
+        this.pushSIDToWasm();
+        this.pushPSGToWasm();
+        if (typeof this.wasmEngine.syncChannelMutes === 'function') {
+          this.wasmEngine.syncChannelMutes(this.channelMuteFlags);
+        }
+        if (this.state.isPlaying) {
+          try { this.wasmEngine.play?.(); } catch {}
+        }
+        return;
+      }
+
+      if (this.pendingSongKind === 'ftm' && this.pendingGridSong) {
+        this.wasmEngine.loadGridSong?.(this.pendingGridSong);
+        this.wasmEngine.setTempoScale?.(this.pendingTempoScale);
+        if (this.state.isPlaying) {
+          try { this.wasmEngine.play?.(); } catch {}
+        }
+      }
+
       const instIdx = this.state.activeInstIndex;
       const fm = this.state.fm;
       this.wasmEngine.setFMGlobal(instIdx, fm.alg, fm.fb, fm.fms, fm.ams, fm.is2Op);
@@ -985,6 +1100,12 @@ class FurnaceBridgeEngine {
       }
       this.pushSIDToWasm();
       this.pushPSGToWasm();
+      if (this.hostCtx?.sampleRate && typeof this.wasmEngine.setSampleRate === 'function') {
+        this.wasmEngine.setSampleRate(this.hostCtx.sampleRate);
+      }
+      if (typeof this.wasmEngine.syncChannelMutes === 'function') {
+        this.wasmEngine.syncChannelMutes(this.channelMuteFlags);
+      }
     } catch {}
   }
 
@@ -1044,20 +1165,45 @@ class FurnaceBridgeEngine {
     }
   }
 
+  public async waitForPendingSongLoad(): Promise<void> {
+    if (this.furLoadPromise) {
+      try { await this.furLoadPromise; } catch {}
+    }
+  }
+
   public play() {
     if (!this.state.engineEnabled) return;
-    if (this.wasmEngine && (this.pendingSongKind === 'fur' || this.pendingSongKind === 'ftm')) {
-      try {
-        this.wasmEngine.setTempoScale?.(this.pendingTempoScale);
-        this.wasmEngine.play?.();
-      } catch {}
-    }
-    if (this.isWasmReady()) {
-      this.ensureWorkletStreaming();
-    }
     if (!this.state.isPlaying) {
       this.state = { ...this.state, isPlaying: true };
       this.notify();
+    }
+    if (this.furLoadPromise) {
+      void this.furLoadPromise.then(() => {
+        if (this.state.isPlaying) {
+          this.playImmediateInWasm();
+        }
+      });
+      return;
+    }
+    this.playImmediateInWasm();
+  }
+
+  private playImmediateInWasm() {
+    if (!this.state.engineEnabled) return;
+    if (this.wasmEngine) {
+      if (this.hostCtx?.sampleRate) {
+        try { this.wasmEngine.setSampleRate?.(this.hostCtx.sampleRate); } catch {}
+      }
+      try { this.wasmEngine.syncChannelMutes?.(this.channelMuteFlags); } catch {}
+      if (this.pendingSongKind === 'fur' || this.pendingSongKind === 'ftm') {
+        try {
+          this.wasmEngine.setTempoScale?.(this.pendingTempoScale);
+          this.wasmEngine.play?.();
+        } catch {}
+      }
+    }
+    if (this.isWasmReady()) {
+      this.ensureWorkletStreaming();
     }
   }
 
@@ -1449,13 +1595,26 @@ class FurnaceBridgeEngine {
   // --- LIVE NOTE / EFFECT DISPATCH TO WASM ONLY ---
 
   public noteOn(channel: number, midiNote: number, velocity = 100, instIndex = this.state.activeInstIndex): boolean {
-    if (!this.state.engineEnabled || !this.wasmEngine) return false;
+    const ch = Math.max(0, Math.min(47, Math.floor(channel)));
+    if (!this.state.engineEnabled || !this.wasmEngine || this.channelMuteFlags[ch]) return false;
     try {
-      this.wasmEngine.noteOn(channel, midiNote, velocity, instIndex);
+      if (this.hostCtx?.sampleRate) {
+        this.wasmEngine.setSampleRate?.(this.hostCtx.sampleRate);
+      }
+      this.wasmEngine.noteOn(ch, midiNote, velocity, instIndex);
       this.ensureWorkletStreaming();
       return true;
     } catch {
       return false;
+    }
+  }
+
+  public getChannelNoteStates(limit = 16): Array<{ active: boolean; chipKind: number; midiNote: number; curHz: number; muted: boolean }> {
+    if (!this.wasmEngine?.getChannelNoteStates) return [];
+    try {
+      return this.wasmEngine.getChannelNoteStates(limit);
+    } catch {
+      return [];
     }
   }
 
@@ -1880,100 +2039,98 @@ class FurnaceBridgeEngine {
     channelsCount: number;
     chipNames: string[];
   }> {
-    let raw = new Uint8Array(arrayBuffer);
-    // Zlib-compressed .fur starts with 0x78 (CMF)
-    if (raw.length > 2 && raw[0] === 0x78 && typeof DecompressionStream !== 'undefined') {
-      try {
-        const ds = new DecompressionStream('deflate');
-        const stream = new Blob([raw]).stream().pipeThrough(ds);
-        const decompressed = await new Response(stream).arrayBuffer();
-        raw = new Uint8Array(decompressed);
-      } catch {}
-    }
-
-    let title = fileName.replace(/\.[^.]+$/, '');
-    let bpm = 125;
-    let channelsCount = 10;
-    const chipNames: string[] = [];
-
-    const nextFurSystems: FurnaceChipSlot[] = [];
-
-    if (raw.length >= 64 && String.fromCharCode(...raw.slice(0, 15)) === '-Furnace module') {
-      const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-      const infoPtr = view.getUint32(20, true);
-      if (infoPtr > 0 && infoPtr + 48 < raw.length) {
-        const timeBase = Math.max(0, Math.min(8, raw[infoPtr + 8] || 0));
-        const speed1 = Math.max(1, raw[infoPtr + 9] || 6);
-        const speed2 = Math.max(1, raw[infoPtr + 10] || speed1);
-        const avgSpeed = Math.max(1, (speed1 + speed2) * 0.5);
-        const hzRaw = view.getFloat32(infoPtr + 12, true);
-        const hz = Number.isFinite(hzRaw) && hzRaw >= 10 && hzRaw <= 400 ? hzRaw : 60;
-        bpm = Math.max(40, Math.min(300, Math.round((15 * hz) / (avgSpeed * (timeBase + 1)))));
-
-        channelsCount = 0;
-        for (let i = 0; i < 32 && infoPtr + 32 + i < raw.length; i++) {
-          const sysId = raw[infoPtr + 32 + i];
-          if (!sysId) break;
-          const match = FURNACE_CHIP_CATALOG.find((c) => c.id === sysId);
-          if (match) {
-            chipNames.push(match.name);
-            channelsCount += match.channels;
-            nextFurSystems.push({
-              slotId: `fur-slot-${i}-${Date.now()}`,
-              sysId: match.id,
-              code: match.code,
-              name: match.name,
-              channels: match.channels,
-              core: match.cores[0],
-              availableCores: match.cores,
-              clockHz: match.defaultClockHz,
-              tuningHz: 440,
-              volume: 1.0,
-              pan: 0,
-              mute: false,
-              solo: false,
-            });
-          }
+    const token = ++this.furLoadToken;
+    const run = async () => {
+      let raw: Uint8Array = new Uint8Array(arrayBuffer);
+      if (isZlibHeader(raw)) {
+        let decompressedOk = false;
+        if (typeof DecompressionStream !== 'undefined') {
+          try {
+            const ds = new DecompressionStream('deflate');
+            const stream = new Blob([raw]).stream().pipeThrough(ds);
+            const decompressed = await new Response(stream).arrayBuffer();
+            const candidate = new Uint8Array(decompressed);
+            if (candidate.length >= 16) {
+              raw = candidate;
+              decompressedOk = true;
+            }
+          } catch {}
         }
-        if (channelsCount <= 0) channelsCount = 8;
+        if (!decompressedOk) {
+          raw = decompressFurBufferSync(raw);
+        }
       }
-      // Extract null-terminated song name around info strings if present
-      const infoTextStart = Math.min(raw.length, (infoPtr || 64) + 128);
-      let s = '';
-      for (let i = infoTextStart; i < Math.min(raw.length, infoTextStart + 64); i++) {
-        if (raw[i] === 0) break;
-        if (raw[i] >= 32 && raw[i] < 127) s += String.fromCharCode(raw[i]);
+
+      const parsed = parseFurModuleMetadataAndPatterns(raw, fileName);
+      if (token !== this.furLoadToken) {
+        return {
+          title: parsed.title,
+          bpm: parsed.bpm,
+          channelsCount: parsed.totalChannels,
+          chipNames: parsed.chipNames,
+        };
       }
-      if (s.trim().length >= 2) title = s.trim();
-    }
 
-    this.pendingSongRaw = raw;
-    this.pendingSongKind = 'fur';
-    this.pendingGridSong = null;
-    this.pendingTempoScale = 1.0;
-    this.ftmInstrumentSyncList = [];
-    this.ftmChannelMapOverride = null;
+      const nextFurSystems: FurnaceChipSlot[] = parsed.systems.map((sys, i) => {
+        const catMatch = FURNACE_CHIP_CATALOG.find((c) => c.id === sys.fileSysId || c.code === sys.code);
+        return {
+          slotId: `fur-slot-${i}-${Date.now()}`,
+          sysId: sys.fileSysId,
+          code: sys.code,
+          name: sys.name,
+          channels: sys.channels,
+          core: catMatch?.cores[0] || sys.cores[0] || 'Furnace',
+          availableCores: catMatch?.cores || sys.cores || ['Furnace'],
+          clockHz: catMatch?.defaultClockHz || sys.defaultClockHz || 3579545,
+          tuningHz: 440,
+          volume: 1.0,
+          pan: 0,
+          mute: false,
+          solo: false,
+        };
+      });
 
-    this.state = {
-      ...this.state,
-      ...(nextFurSystems.length > 0
-        ? {
-            systems: nextFurSystems,
-            totalChannels: nextFurSystems.reduce((sum, sys) => sum + sys.channels, 0),
-          }
-        : {}),
-      loadedSongName: title,
-      isPlaying: false,
+      this.pendingSongRaw = parsed.raw;
+      this.pendingSongKind = 'fur';
+      this.pendingGridSong = null;
+      this.pendingTempoScale = 1.0;
+      this.ftmInstrumentSyncList = [];
+      this.ftmChannelMapOverride = null;
+
+      // Preserve active play state if play() was triggered while decompression was running
+      const preservePlaying = this.state.isPlaying;
+      this.state = {
+        ...this.state,
+        ...(nextFurSystems.length > 0
+          ? {
+              systems: nextFurSystems,
+              totalChannels: nextFurSystems.reduce((sum, sys) => sum + sys.channels, 0),
+            }
+          : { totalChannels: parsed.totalChannels }),
+        loadedSongName: parsed.title,
+        isPlaying: preservePlaying,
+      };
+      this.syncFullStateToWasm();
+      if (preservePlaying && this.isWasmReady()) {
+        this.ensureWorkletStreaming();
+      }
+      this.notify();
+
+      return {
+        title: parsed.title,
+        bpm: parsed.bpm,
+        channelsCount: Math.max(1, Math.min(48, parsed.totalChannels)),
+        chipNames: parsed.chipNames,
+      };
     };
-    this.syncFullStateToWasm();
-    this.notify();
 
-    return {
-      title,
-      bpm,
-      channelsCount: Math.max(4, Math.min(48, channelsCount)),
-      chipNames,
-    };
+    const p = run().finally(() => {
+      if (this.furLoadPromise === p) {
+        this.furLoadPromise = null;
+      }
+    });
+    this.furLoadPromise = p;
+    return p;
   }
 
   /**
@@ -2349,8 +2506,9 @@ class FurnaceBridgeEngine {
     this.pendingGridSong = {
       orders: gridOrders,
       channelCount: seqChCount,
-      speed: Math.max(1, Math.min(31, song?.speed || 6)),
-      tempo: Math.max(32, Math.min(255, song?.tempo || 150)),
+      speed: Math.max(1, Math.min(255, song?.speed || 6)),
+      tempo: Math.max(2, Math.min(255, song?.tempo || 150)),
+      speedSplitPoint: mod.speedSplitPoint || 32,
       machine: mod.machine,
       engineSpeedHz: mod.engineSpeedHz || 0,
       vibratoStyle: mod.vibratoStyle ?? 1,

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { 
   Play, Square, Settings, Cpu, AlertTriangle, 
   Download, Upload, Music, Radio, Monitor, Cable, Activity,
@@ -62,6 +62,7 @@ import { formatDuration, parseChiptuneFileAsync } from './utils/chiptuneParsers'
 import { SidHeaderMetadata } from './utils/hvscManager';
 import { isFamiTrackerFileName, parseFamiTrackerBinary } from './lib/chips/nes/famitrackerParser';
 import type { FamiTrackerModule } from './lib/chips/nes/types';
+import { extractMidiSubtitles } from './utils/midiSubtitles';
 
 function parseDurationStringSec(dur?: string | null): number | null {
   if (!dur) return null;
@@ -152,6 +153,10 @@ export default function App() {
   const [furnaceLiveTotalSec, setFurnaceLiveTotalSec] = useState<number | null>(null);
   const furWasActiveRef = useRef<boolean>(false);
   const lastSequencerStepRef = useRef<string>('');
+  const midiSubtitles = useMemo(
+    () => (loadedMidiBuffer ? extractMidiSubtitles(loadedMidiBuffer, loadedMidiFileName) : null),
+    [loadedMidiBuffer, loadedMidiFileName]
+  );
 
   // Loaded Track Metadata for exact duration and song length tracking
   const [trackTitle, setTrackTitle] = useState<string | null>(null);
@@ -370,6 +375,31 @@ export default function App() {
 
   // Sync real tracker state + offline snapshot buffers into internal VideoRecorder
   useEffect(() => {
+    const rate = Math.max(0.25, Math.min(4.0, bpm / (baseSongBpm || 125)));
+    let knownDurationSeconds: number | null = null;
+    if (loadedSidBuffer) {
+      knownDurationSeconds = Math.max(1, sidRuntime.durationSeconds || 135);
+    } else if (loadedSunVoxBuffer) {
+      knownDurationSeconds = Math.max(1, sunvoxRuntime.durationSeconds || 180);
+    } else if (loadedFurBuffer || loadedFtmDiverted) {
+      knownDurationSeconds =
+        furnaceLiveTotalSec && furnaceLiveTotalSec > 0
+          ? furnaceLiveTotalSec
+          : parseDurationStringSec(trackDuration);
+    } else if (loadedAudioBuffer) {
+      knownDurationSeconds = loadedAudioBuffer.duration / rate;
+    } else if (loadedMidiBuffer) {
+      knownDurationSeconds =
+        midiLiveTotalSec && midiLiveTotalSec > 0
+          ? midiLiveTotalSec
+          : (() => {
+              const parsedDur = parseDurationStringSec(trackDuration);
+              return parsedDur ? parsedDur / rate : null;
+            })();
+    } else {
+      knownDurationSeconds = parseDurationStringSec(trackDuration);
+    }
+
     VideoRecorder.setLiveTrackerState({
       songPatterns,
       currentPatternIndex,
@@ -378,13 +408,36 @@ export default function App() {
       bpm,
       baseSongBpm,
       trackTitle,
+      knownDurationSeconds,
       isPlaying,
       loadedAudioBuffer,
       loadedMidiBuffer,
       oscPreset: oscConfig.preset,
       oscAmplifier: oscConfig.amplifier
     });
-  }, [songPatterns, currentPatternIndex, activeRow, channels, bpm, baseSongBpm, trackTitle, isPlaying, loadedAudioBuffer, loadedMidiBuffer, oscConfig.preset, oscConfig.amplifier]);
+  }, [
+    songPatterns,
+    currentPatternIndex,
+    activeRow,
+    channels,
+    bpm,
+    baseSongBpm,
+    trackTitle,
+    trackDuration,
+    sidRuntime.durationSeconds,
+    sunvoxRuntime.durationSeconds,
+    furnaceLiveTotalSec,
+    midiLiveTotalSec,
+    loadedSidBuffer,
+    loadedSunVoxBuffer,
+    loadedFurBuffer,
+    loadedFtmDiverted,
+    isPlaying,
+    loadedAudioBuffer,
+    loadedMidiBuffer,
+    oscConfig.preset,
+    oscConfig.amplifier
+  ]);
 
   // Synchronous Audio Playback Lifecycle (only triggers on play/pause or buffer swap)
   useEffect(() => {
@@ -417,18 +470,26 @@ export default function App() {
         });
       } else if (loadedFurBuffer || loadedFtmDiverted) {
         furWasActiveRef.current = false;
+        let cancelled = false;
         const ctx = unlockAudioContextSync();
         const startFurnace = async () => {
           if (ctx) {
             const furBus = MasterAudioRouter.getEngineInput('FURNACE') || ctx.destination;
             await FurnaceBridge.attachToMasterRouter(ctx, furBus);
+            if (cancelled) return;
           }
+          await FurnaceBridge.waitForPendingSongLoad();
+          if (cancelled) return;
           await FurnaceBridge.ensureWasmLoaded();
+          if (cancelled) return;
           FurnaceBridge.setTempoScale(bpm / (baseSongBpm || 150));
           FurnaceBridge.seekToRatio(pendingSeekRatioRef.current);
           FurnaceBridge.play();
         };
         void startFurnace();
+        return () => {
+          cancelled = true;
+        };
       } else if (loadedMidiBuffer) {
         playMidiBuffer(
           loadedMidiBuffer,
@@ -741,7 +802,35 @@ export default function App() {
           console.warn('FurnaceBridge FamiTracker diversion failed:', err);
         }
       } else {
-        void FurnaceBridge.loadFurBuffer(rawFurnaceBuffer, resolvedName);
+        void FurnaceBridge.loadFurBuffer(rawFurnaceBuffer, resolvedName).then((loadedMeta) => {
+          const furState = FurnaceBridge.getState();
+          if (!furState.loadedSongName || furState.loadedSongName !== loadedMeta.title) return;
+          const furSystems = furState.systems;
+          const totalFurCh = Math.min(
+            MAX_CHANNELS,
+            Math.max(loadedMeta.channelsCount || 0, furSystems.reduce((s, sys) => s + sys.channels, 0) || 0)
+          );
+          if (totalFurCh <= 0) return;
+          const flatSlots: { label: string; chip: string }[] = [];
+          furSystems.forEach((sys) => {
+            for (let sub = 0; sub < sys.channels; sub++) {
+              flatSlots.push({
+                label: `${sys.code} CH ${sub + 1}`,
+                chip: sys.name || `${sys.code} (Furnace)`,
+              });
+            }
+          });
+          setTrackChannelsCount(totalFurCh);
+          setChannels((prev) =>
+            prev.map((ch, idx) => ({
+              ...ch,
+              enabled: idx < totalFurCh,
+              chip: flatSlots[idx]?.chip || ch.chip,
+              soundFontPreset: undefined,
+              label: flatSlots[idx]?.label || ch.label,
+            }))
+          );
+        });
       }
     } else if (rawSunVoxBuffer) {
       const ctx = unlockAudioContextSync();
@@ -789,11 +878,26 @@ export default function App() {
     if (chipType) setTrackChipType(chipType);
     if (octaveRange) setTrackOctaveRange(octaveRange);
 
+    const furStateSnap = isFurNative ? FurnaceBridge.getState() : null;
+    const furFlatSlots: { label: string; chip: string }[] = [];
+    if (furStateSnap && furStateSnap.systems.length > 0) {
+      furStateSnap.systems.forEach((sys) => {
+        for (let sub = 0; sub < sys.channels; sub++) {
+          furFlatSlots.push({
+            label: `${sys.code} CH ${sub + 1}`,
+            chip: sys.name || `${sys.code} (Furnace)`,
+          });
+        }
+      });
+    }
+
     const targetChCount = rawSidBuffer
       ? ((sidMetadata?.chipCount || 1) * 3)
       : loadedFtMod
         ? Math.min(MAX_CHANNELS, loadedFtMod.channels.length)
-        : (channelsCount || 8);
+        : isFurNative
+          ? Math.min(MAX_CHANNELS, Math.max(channelsCount || 0, furStateSnap?.totalChannels || 8))
+          : (channelsCount || 8);
     setTrackChannelsCount(targetChCount);
 
     setChannels(prev => {
@@ -818,6 +922,10 @@ export default function App() {
           } else {
             assignedChip = 'RP2A03 (NES APU)';
           }
+        } else if (isFurNative && furFlatSlots[idx]) {
+          assignedPreset = undefined;
+          assignedChip = furFlatSlots[idx].chip;
+          assignedLabel = furFlatSlots[idx].label;
         } else if (rawSidBuffer) {
           const chipCount = sidMetadata?.chipCount || 1;
           const sidChipIdx = Math.floor(idx / 3);
@@ -982,7 +1090,7 @@ export default function App() {
         if (activeTab !== 'convert') e.preventDefault();
       }}
       onDrop={handleGlobalDrop}
-      className="min-h-screen flex flex-col font-sans text-xs bg-zinc-950 text-zinc-350 selection:bg-cyan-500/30 selection:text-cyan-200"
+      className="min-h-screen w-full max-w-full overflow-x-hidden flex flex-col font-sans text-xs bg-zinc-950 text-zinc-350 selection:bg-cyan-500/30 selection:text-cyan-200"
     >
       
       {/* HEADER / TOOLBAR */}
@@ -1049,6 +1157,13 @@ export default function App() {
           return null;
         })()}
         actualElapsedSeconds={loadedAudioBuffer || loadedMidiBuffer || loadedSidBuffer || loadedSunVoxBuffer || loadedFurBuffer || loadedFtmDiverted ? liveElapsedSec : null}
+        midiSubtitles={midiSubtitles}
+        hasMidiLoaded={Boolean(loadedMidiBuffer)}
+        midiSongTimeSec={
+          loadedMidiBuffer
+            ? liveElapsedSec * Math.max(0.25, Math.min(4.0, bpm / (baseSongBpm || 125)))
+            : null
+        }
         onSeekPosition={(targetSeconds, ratio) => {
           pendingSeekRatioRef.current = ratio;
           setLiveElapsedSec(targetSeconds);
@@ -1090,7 +1205,7 @@ export default function App() {
       />
 
       {/* MAIN CONTAINER LAYOUT */}
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex flex-1 min-w-0 overflow-hidden">
         
         {/* SIDE BAR NAVIGATION MODULE */}
         <nav className="w-16 bg-zinc-950 border-r border-zinc-900 flex flex-col items-center py-4 justify-between flex-shrink-0">
@@ -1171,7 +1286,7 @@ export default function App() {
         </nav>
 
         {/* ACTIVE MAIN VIEWPORT CONTAINER */}
-        <main className="flex-1 overflow-y-auto p-4 relative bg-[radial-gradient(ellipse_at_center,_var(--tw-gradient-stops))] from-zinc-900/10 via-zinc-950/40 to-black">
+        <main className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-2 sm:p-4 relative bg-[radial-gradient(ellipse_at_center,_var(--tw-gradient-stops))] from-zinc-900/10 via-zinc-950/40 to-black">
           {driveMode && activeTab !== 'mixer' ? (
             <div className="flex items-center justify-center h-full text-zinc-500 flex-col gap-4 text-center">
                <AlertTriangle size={48} className="text-red-500/70 animate-pulse" />

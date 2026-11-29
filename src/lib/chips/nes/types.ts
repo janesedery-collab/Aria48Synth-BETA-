@@ -104,6 +104,7 @@ export interface FamiTrackerModule {
   copyright: string;
   machine: NesMachineStandard;
   engineSpeedHz: number;  // 0 = default (60 NTSC / 50 PAL)
+  speedSplitPoint?: number; // Fxx speed vs tempo boundary (default 32, 0CC/Dn can use higher)
   vibratoStyle: number;   // 0 = old, 1 = new
   expansionMask: number;
   expansions: ExpansionChipName[];

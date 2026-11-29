@@ -15,6 +15,23 @@ export const WEBSCOPE_ENGINE_ID = "webscope-oscilloscope-master.zip";
 
 export type WebScopePreset = 'protracker' | 'phosphor' | 'neon' | 'sunset' | 'cosmic' | 'copper';
 
+const NOTE_NAMES_SHARP = ['C-', 'C#', 'D-', 'D#', 'E-', 'F-', 'F#', 'G-', 'G#', 'A-', 'A#', 'B-'];
+
+export function midiNoteToName(midi: number): string {
+  if (!Number.isFinite(midi) || midi < 0 || midi > 127) return '---';
+  const m = Math.round(midi);
+  const name = NOTE_NAMES_SHARP[m % 12] || 'C-';
+  const oct = Math.floor(m / 12) - 1;
+  return `${name}${oct}`;
+}
+
+export function frequencyToNoteName(hz: number): string {
+  if (!Number.isFinite(hz) || hz < 14 || hz > 14000) return '---';
+  const midi = Math.round(69 + 12 * Math.log2(hz / 440));
+  if (midi < 12 || midi > 119) return '---';
+  return midiNoteToName(midi);
+}
+
 export interface WebScopeOptions {
   preset: WebScopePreset;
   scanlines: boolean;
@@ -90,7 +107,16 @@ class WebScopeEngine {
   private directAudioAnalysers: AnalyserNode[] = [];
   private directAudioPlaying = false;
 
+  private hostSampleRate = 44100;
+
+  public setHostSampleRate(sr: number) {
+    if (Number.isFinite(sr) && sr >= 8000) {
+      this.hostSampleRate = sr;
+    }
+  }
+
   public initDirectAudioMatrix(ctx: AudioContext) {
+    this.setHostSampleRate(ctx.sampleRate);
     if (this.directAudioAnalysers.length === 16) return;
     this.directAudioAnalysers = [];
     for (let i = 0; i < 16; i++) {
@@ -139,7 +165,7 @@ class WebScopeEngine {
   }
 
   /**
-   * Estimate fundamental frequency in Hz to dynamically govern unsynced horizontal phase drift
+   * Estimate fundamental frequency in Hz from time-domain waveform
    */
   private estimateFrequency(data: Float32Array): number {
     let firstCross = -1;
@@ -162,10 +188,10 @@ class WebScopeEngine {
     if (crossCount > 0) {
       const avgPeriodSamples = totalPeriod / crossCount;
       if (avgPeriodSamples > 0) {
-        return Math.max(25, Math.min(6000, 44100 / avgPeriodSamples));
+        return Math.max(25, Math.min(6000, this.hostSampleRate / avgPeriodSamples));
       }
     }
-    return 220;
+    return 0;
   }
 
   /**
@@ -177,9 +203,9 @@ class WebScopeEngine {
     channelIndex: number, // 0 to 15
     isPlaying: boolean,
     opts: Partial<WebScopeOptions> = {}
-  ): { peakLevel: number; rmsLevel: number } {
+  ): { peakLevel: number; rmsLevel: number; estimatedNote: string | null } {
     const ctx = canvas.getContext('2d');
-    if (!ctx) return { peakLevel: 0, rmsLevel: 0 };
+    if (!ctx) return { peakLevel: 0, rmsLevel: 0, estimatedNote: null };
 
     const width = canvas.width;
     const height = canvas.height;
@@ -325,12 +351,16 @@ class WebScopeEngine {
         triggerOffset = this.findTriggerIndex(this.timeDomainBuffer);
       } else {
         // Phase Sync OFF: Waveforms move left or right depending on the sound frequency
-        const freq = this.estimateFrequency(this.timeDomainBuffer);
+        const freq = this.estimateFrequency(this.timeDomainBuffer) || 220;
         // Frequency-scaled speed: higher pitches move faster, bass notes drift gently
         const driftSpeed = (freq * 0.045) + 0.12;
         triggerOffset = Math.floor((performance.now() * driftSpeed) % this.timeDomainBuffer.length);
       }
     }
+
+    const estimatedHz = hasSignal && peakLevel > 0.008 ? this.estimateFrequency(this.timeDomainBuffer) : 0;
+    const estName = estimatedHz > 0 ? frequencyToNoteName(estimatedHz) : '---';
+    const estimatedNote = estName !== '---' ? estName : null;
 
     const windowLength = Math.min(width, this.timeDomainBuffer.length);
 
@@ -389,7 +419,7 @@ class WebScopeEngine {
       }
     }
 
-    return { peakLevel, rmsLevel };
+    return { peakLevel, rmsLevel, estimatedNote };
   }
 }
 

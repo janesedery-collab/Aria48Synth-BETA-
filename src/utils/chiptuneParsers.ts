@@ -15,6 +15,7 @@ import {
   isFamiTrackerFileName,
   parseFamiTrackerBinary
 } from '../lib/chips/nes/famitrackerParser';
+import { parseFurModuleMetadataAndPatterns } from './furParser';
 
 // Exact ProTracker Period Table (Octaves 2 through 6)
 const AMIGA_PERIOD_TABLE: { p: number; n: string }[] = [
@@ -352,19 +353,39 @@ function parseFurnaceModulePlaceholder(
   arrayBuffer: ArrayBuffer,
   logs: string[]
 ): ChiptuneImportResult {
-  const pat = createEmptyPattern(10);
-  const title = fileName.replace(/\.[^/.]+$/, '') || 'Furnace Module';
-  return {
-    patterns: pat,
-    allPatterns: [pat],
-    bpm: 125,
-    chipType: 'Furnace (WASM Chip Core)',
-    title,
-    duration: '2:00',
-    channelsCount: 10,
-    rawFurnaceBuffer: arrayBuffer.slice(0),
-    log: [...logs, `[FURNACE] Registered .FUR module "${title}" for DivEngine WASM playback.`],
-  };
+  try {
+    const parsed = parseFurModuleMetadataAndPatterns(arrayBuffer, fileName);
+    const pats = parsed.trackerPatterns.length > 0 ? parsed.trackerPatterns : [createEmptyPattern(parsed.totalChannels)];
+    return {
+      patterns: pats[0],
+      allPatterns: pats,
+      bpm: parsed.bpm,
+      chipType: 'Furnace (WASM Chip Core)',
+      title: parsed.title,
+      duration: parsed.duration,
+      octaveRange: parsed.octaveRange,
+      channelsCount: parsed.totalChannels,
+      rawFurnaceBuffer: arrayBuffer.slice(0),
+      log: [
+        ...logs,
+        `[FURNACE] Decoded .FUR module "${parsed.title}" (${parsed.totalChannels} ch, ${parsed.ordersLen} orders, chips: ${parsed.chipNames.join(' + ') || 'Auto'}) for DivEngine WASM playback.`,
+      ],
+    };
+  } catch (err: any) {
+    const pat = createEmptyPattern(10);
+    const title = fileName.replace(/\.[^/.]+$/, '') || 'Furnace Module';
+    return {
+      patterns: pat,
+      allPatterns: [pat],
+      bpm: 125,
+      chipType: 'Furnace (WASM Chip Core)',
+      title,
+      duration: '2:00',
+      channelsCount: 10,
+      rawFurnaceBuffer: arrayBuffer.slice(0),
+      log: [...logs, `[FURNACE] Registered .FUR module "${title}" for DivEngine WASM playback (${err?.message || 'stream fallback'}).`],
+    };
+  }
 }
 
 /**

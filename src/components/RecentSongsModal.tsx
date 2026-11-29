@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { History, Play, Trash2, X, Music, Clock, Layers, Sparkles } from 'lucide-react';
-import { RecentSong, getRecentSongs, clearRecentSongs } from '../utils/recentSongsManager';
+import { RecentSong, getRecentSongs, getRecentSongsAsync, clearRecentSongs } from '../utils/recentSongsManager';
 
 interface RecentSongsModalProps {
   isOpen: boolean;
@@ -18,6 +18,13 @@ export default function RecentSongsModal({
   useEffect(() => {
     if (isOpen) {
       setSongs(getRecentSongs());
+      let cancelled = false;
+      void getRecentSongsAsync().then((hydrated) => {
+        if (!cancelled) setSongs(hydrated);
+      });
+      return () => {
+        cancelled = true;
+      };
     }
   }, [isOpen]);
 

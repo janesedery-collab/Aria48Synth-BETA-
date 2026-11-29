@@ -17,6 +17,7 @@ import {
   SOUNDFONT_ACCEPT_ATTR,
   deleteSavedSoundFont,
   getDefaultSoundFontId,
+  getLiveEngineChannelNotes,
   loadSoundFontIntoCoreAndLib,
   onDefaultSoundFontChange,
   setDefaultSoundFontId,
@@ -57,6 +58,145 @@ const SIXTEEN_CHANNEL_ROLES = [
   { id: 16, name: "Master Aux", full: "Sideband Modulator", category: "Aux", defaultFreq: "C-5" }
 ];
 
+type DeviceOscilloscopeType =
+  | 'mobile-portrait'
+  | 'mobile-landscape'
+  | 'tablet'
+  | 'desktop'
+  | 'ultrawide';
+
+type OscilloscopeSizePreset =
+  | 'very-small'
+  | 'small'
+  | 'medium'
+  | 'large'
+  | 'very-large';
+
+interface DeviceScopeSizeSpec {
+  colsClass: string;
+  heightPx: number;
+  canvasW: number;
+  canvasH: number;
+  paddingClass: string;
+}
+
+interface DeviceOscilloscopeProfile {
+  deviceType: DeviceOscilloscopeType;
+  label: string;
+  shortLabel: string;
+  isCompactMobile: boolean;
+  maxGridHeightPx: number;
+  layoutBySize: Record<OscilloscopeSizePreset, DeviceScopeSizeSpec>;
+}
+
+function detectDeviceOscilloscopeProfile(): DeviceOscilloscopeProfile {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const isCoarse =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(pointer: coarse)').matches
+      : false;
+
+  if (vw < 640) {
+    return {
+      deviceType: 'mobile-portrait',
+      label: 'Mobile Portrait',
+      shortLabel: 'Mobile',
+      isCompactMobile: true,
+      maxGridHeightPx: Math.max(320, Math.round(vh * 0.62)),
+      layoutBySize: {
+        'very-small': { colsClass: 'grid-cols-2', heightPx: 48, canvasW: 150, canvasH: 46, paddingClass: 'p-1.5' },
+        'small': { colsClass: 'grid-cols-2', heightPx: 72, canvasW: 165, canvasH: 68, paddingClass: 'p-1.5' },
+        'medium': { colsClass: 'grid-cols-1', heightPx: 112, canvasW: 280, canvasH: 108, paddingClass: 'p-2' },
+        'large': { colsClass: 'grid-cols-1', heightPx: 164, canvasW: 320, canvasH: 158, paddingClass: 'p-2.5' },
+        'very-large': { colsClass: 'grid-cols-1', heightPx: 224, canvasW: 340, canvasH: 218, paddingClass: 'p-2.5' }
+      }
+    };
+  }
+
+  if ((isCoarse && vh < 520) || (vw < 920 && vh < 500 && vw > vh)) {
+    return {
+      deviceType: 'mobile-landscape',
+      label: 'Mobile Landscape',
+      shortLabel: 'Mobile-L',
+      isCompactMobile: true,
+      maxGridHeightPx: Math.max(240, Math.round(vh * 0.64)),
+      layoutBySize: {
+        'very-small': { colsClass: 'grid-cols-4', heightPx: 44, canvasW: 150, canvasH: 42, paddingClass: 'p-1' },
+        'small': { colsClass: 'grid-cols-4', heightPx: 62, canvasW: 170, canvasH: 58, paddingClass: 'p-1.5' },
+        'medium': { colsClass: 'grid-cols-2', heightPx: 92, canvasW: 240, canvasH: 88, paddingClass: 'p-2' },
+        'large': { colsClass: 'grid-cols-2', heightPx: 128, canvasW: 280, canvasH: 122, paddingClass: 'p-2' },
+        'very-large': { colsClass: 'grid-cols-1', heightPx: 172, canvasW: 380, canvasH: 166, paddingClass: 'p-2.5' }
+      }
+    };
+  }
+
+  if (vw < 1024 || (isCoarse && vw < 1200)) {
+    return {
+      deviceType: 'tablet',
+      label: 'Tablet',
+      shortLabel: 'Tablet',
+      isCompactMobile: false,
+      maxGridHeightPx: Math.max(400, Math.round(vh * 0.65)),
+      layoutBySize: {
+        'very-small': { colsClass: 'grid-cols-4', heightPx: 50, canvasW: 170, canvasH: 48, paddingClass: 'p-1.5' },
+        'small': { colsClass: 'grid-cols-4', heightPx: 78, canvasW: 195, canvasH: 74, paddingClass: 'p-2' },
+        'medium': { colsClass: 'grid-cols-2', heightPx: 124, canvasW: 280, canvasH: 118, paddingClass: 'p-2.5' },
+        'large': { colsClass: 'grid-cols-2', heightPx: 184, canvasW: 330, canvasH: 178, paddingClass: 'p-3' },
+        'very-large': { colsClass: 'grid-cols-1', heightPx: 260, canvasW: 440, canvasH: 252, paddingClass: 'p-3' }
+      }
+    };
+  }
+
+  if (vw >= 1536) {
+    return {
+      deviceType: 'ultrawide',
+      label: 'Ultrawide',
+      shortLabel: 'Ultrawide',
+      isCompactMobile: false,
+      maxGridHeightPx: Math.max(540, Math.round(vh * 0.68)),
+      layoutBySize: {
+        'very-small': { colsClass: 'grid-cols-8', heightPx: 56, canvasW: 175, canvasH: 52, paddingClass: 'p-1.5' },
+        'small': { colsClass: 'grid-cols-8', heightPx: 86, canvasW: 200, canvasH: 82, paddingClass: 'p-2' },
+        'medium': { colsClass: 'grid-cols-4', heightPx: 136, canvasW: 280, canvasH: 130, paddingClass: 'p-2.5' },
+        'large': { colsClass: 'grid-cols-2', heightPx: 215, canvasW: 420, canvasH: 208, paddingClass: 'p-3' },
+        'very-large': { colsClass: 'grid-cols-2', heightPx: 315, canvasW: 520, canvasH: 306, paddingClass: 'p-3.5' }
+      }
+    };
+  }
+
+  return {
+    deviceType: 'desktop',
+    label: 'Desktop',
+    shortLabel: 'Desktop',
+    isCompactMobile: false,
+    maxGridHeightPx: Math.max(480, Math.round(vh * 0.66)),
+    layoutBySize: {
+      'very-small': { colsClass: 'grid-cols-8', heightPx: 50, canvasW: 150, canvasH: 48, paddingClass: 'p-1.5' },
+      'small': { colsClass: 'grid-cols-4', heightPx: 84, canvasW: 210, canvasH: 80, paddingClass: 'p-2' },
+      'medium': { colsClass: 'grid-cols-4', heightPx: 128, canvasW: 250, canvasH: 122, paddingClass: 'p-2.5' },
+      'large': { colsClass: 'grid-cols-2', heightPx: 196, canvasW: 360, canvasH: 190, paddingClass: 'p-3' },
+      'very-large': { colsClass: 'grid-cols-2', heightPx: 285, canvasW: 420, canvasH: 278, paddingClass: 'p-3.5' }
+    }
+  };
+}
+
+function useDeviceOscilloscopeProfile(): DeviceOscilloscopeProfile {
+  const [profile, setProfile] = useState<DeviceOscilloscopeProfile>(() => detectDeviceOscilloscopeProfile());
+
+  useEffect(() => {
+    const update = () => setProfile(detectDeviceOscilloscopeProfile());
+    window.addEventListener('resize', update);
+    window.addEventListener('orientationchange', update);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener('orientationchange', update);
+    };
+  }, []);
+
+  return profile;
+}
+
 // Single CRT Vector Oscilloscope Canvas powered by webscope-oscilloscope-master.zip
 function WebScopeCRT({
   channelIndex,
@@ -66,6 +206,8 @@ function WebScopeCRT({
   pitch,
   isMuted = false,
   midiProgramName,
+  sizeSpec,
+  isCompactMobile = false,
   onToggleMute
 }: {
   key?: React.Key;
@@ -76,29 +218,34 @@ function WebScopeCRT({
   pitch?: string;
   isMuted?: boolean;
   midiProgramName?: string;
+  sizeSpec: DeviceScopeSizeSpec;
+  isCompactMobile?: boolean;
   onToggleMute?: (channelIndex: number) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [meter, setMeter] = useState({ peak: 0, rms: 0 });
+  const [displayNote, setDisplayNote] = useState<string>('---');
   const lastMeterRef = useRef({ peak: 0, rms: 0, updatedAt: 0 });
+  const lastNoteRef = useRef({ note: '---', updatedAt: 0 });
 
-  const size = oscConfig?.size || 'medium';
+  const size = (oscConfig?.size || 'medium') as OscilloscopeSizePreset;
   const amplifier = oscConfig?.amplifier ?? 1.0;
-
-  // Distinct physical box height & canvas resolution for each size preset
-  const canvasHeight = size === 'very-small' ? 50 : size === 'small' ? 82 : size === 'medium' ? 125 : size === 'large' ? 195 : 285;
-  const boxHeightClass = size === 'very-small' ? 'h-[52px] min-h-[52px]' : size === 'small' ? 'h-[86px] min-h-[86px]' : size === 'medium' ? 'h-[130px] min-h-[130px]' : size === 'large' ? 'h-[200px] min-h-[200px]' : 'h-[290px] min-h-[290px]';
-  const cardPadding = size === 'very-small' ? 'p-1.5' : size === 'small' ? 'p-2' : size === 'medium' ? 'p-2.5' : size === 'large' ? 'p-3' : 'p-3.5';
 
   useEffect(() => {
     let animId: number;
 
     const renderLoop = () => {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const engineNotes = !isMuted ? getLiveEngineChannelNotes(16) : null;
+      const engineNote = engineNotes ? engineNotes[channelIndex] : null;
+      const explicitPitch = pitch && pitch !== '---' && pitch.trim() !== '' ? pitch.trim() : null;
+      const channelActive = !isMuted && (isPlaying || Boolean(engineNote) || Boolean(explicitPitch));
+
       if (canvasRef.current) {
         const stats = WebScope.renderChannel(
           canvasRef.current,
           channelIndex,
-          isPlaying && !isMuted,
+          channelActive,
           {
             preset: (oscConfig?.preset as WebScopePreset) || 'protracker',
             scanlines: oscConfig?.scanlines ?? true,
@@ -110,9 +257,18 @@ function WebScopeCRT({
             amplifier: amplifier
           }
         );
+
+        const scopeNote = channelActive && stats.peakLevel > 0.004 ? stats.estimatedNote : null;
+        const resolvedNote = isMuted ? '---' : (explicitPitch || engineNote || scopeNote || '---');
+        if (resolvedNote !== lastNoteRef.current.note) {
+          if (resolvedNote === '---' || lastNoteRef.current.note === '---' || now - lastNoteRef.current.updatedAt >= 28) {
+            lastNoteRef.current = { note: resolvedNote, updatedAt: now };
+            setDisplayNote(resolvedNote);
+          }
+        }
+
         const nextPeak = isMuted ? 0 : stats.peakLevel;
         const nextRms = isMuted ? 0 : stats.rmsLevel;
-        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const prev = lastMeterRef.current;
         const changedSignificantly =
           (nextPeak === 0 && prev.peak !== 0) ||
@@ -128,10 +284,11 @@ function WebScopeCRT({
 
     animId = requestAnimationFrame(renderLoop);
     return () => cancelAnimationFrame(animId);
-  }, [channelIndex, isPlaying, isMuted, oscConfig, amplifier, size]);
+  }, [channelIndex, isPlaying, isMuted, oscConfig, amplifier, size, pitch]);
 
   const presetStyle = WEBSCOPE_PRESETS[(oscConfig?.preset as WebScopePreset) || 'protracker'];
   const peakPct = isMuted ? 0 : Math.min(100, Math.round(meter.peak * 125));
+  const hideTinyMeterLabels = isCompactMobile && size === 'very-small';
 
   return (
     <div
@@ -151,17 +308,17 @@ function WebScopeCRT({
           ? `Channel ${role.id} is MUTED (${midiProgramName || role.full}) — Click to unmute`
           : `Click to MUTE Channel ${role.id} (${midiProgramName || role.full})`
       }
-      className={`rounded-lg flex flex-col relative overflow-hidden shadow-inner group transition-all cursor-pointer select-none focus:outline-none focus:ring-1 ${
+      className={`min-w-0 w-full rounded-lg flex flex-col relative overflow-hidden shadow-inner group transition-all cursor-pointer select-none focus:outline-none focus:ring-1 ${
         isMuted
           ? 'bg-red-950/20 border border-red-500/60 hover:border-red-400 focus:ring-red-400'
           : 'bg-black/95 border border-zinc-850 hover:border-zinc-600 focus:ring-amber-400'
-      } ${cardPadding}`}
+      } ${sizeSpec.paddingClass}`}
     >
       {/* Scope Header */}
-      <div className="flex items-center justify-between text-[8px] font-mono tracking-wider mb-1 z-10 gap-1">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span 
-            className="font-black px-1 py-0.5 rounded text-[8px] uppercase tracking-wider shrink-0"
+      <div className="flex items-center justify-between text-[8px] font-mono tracking-wider mb-1 z-10 gap-1 min-w-0">
+        <div className="flex items-center gap-1 min-w-0 flex-1">
+          <span
+            className="font-black px-1 py-0.5 rounded text-[7.5px] sm:text-[8px] uppercase tracking-wider shrink-0"
             style={
               isMuted
                 ? {
@@ -169,8 +326,8 @@ function WebScopeCRT({
                     color: '#fca5a5',
                     border: '1px solid rgba(239, 68, 68, 0.5)'
                   }
-                : { 
-                    backgroundColor: `${presetStyle.stroke}20`, 
+                : {
+                    backgroundColor: `${presetStyle.stroke}20`,
                     color: presetStyle.stroke,
                     border: `1px solid ${presetStyle.stroke}40`
                   }
@@ -179,7 +336,7 @@ function WebScopeCRT({
             CH {role.id.toString().padStart(2, '0')}
           </span>
           <span
-            className={`font-bold truncate max-w-[112px] ${isMuted ? 'text-zinc-500 line-through' : 'text-zinc-200'}`}
+            className={`font-bold truncate ${isMuted ? 'text-zinc-500 line-through' : 'text-zinc-200'}`}
             title={midiProgramName || role.full}
           >
             {midiProgramName || role.name}
@@ -190,32 +347,44 @@ function WebScopeCRT({
           {isMuted ? (
             <span className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-red-950/90 border border-red-500/60 text-red-300 font-black uppercase text-[7px] tracking-wider">
               <VolumeX size={9} className="text-red-400" />
-              MUTED
+              <span className={hideTinyMeterLabels ? 'hidden' : 'inline'}>MUTED</span>
             </span>
           ) : (
             <>
-              <span className="text-zinc-600 hidden sm:inline">{role.category}</span>
-              <span className="font-mono text-cyan-400 font-bold">{pitch || role.defaultFreq}</span>
-              <Volume2 size={9} className="text-zinc-600 group-hover:text-amber-400 transition-colors" />
+              <span className="text-zinc-600 hidden md:inline">{role.category}</span>
+              <span
+                className={`font-mono font-bold tabular-nums px-1 py-0.2 rounded text-[7.5px] sm:text-[8px] ${
+                  displayNote !== '---'
+                    ? 'text-cyan-300 bg-cyan-950/60 border border-cyan-500/40'
+                    : 'text-zinc-600'
+                }`}
+                title={displayNote !== '---' ? `Playing note: ${displayNote}` : 'No note playing'}
+              >
+                {displayNote}
+              </span>
+              <Volume2 size={9} className="text-zinc-600 group-hover:text-amber-400 transition-colors hidden sm:inline" />
             </>
           )}
         </div>
       </div>
 
-      {/* HTML5 CRT Vector Canvas (Box size physically scaled by size preset, while drawing height is amplified by amplifier) */}
-      <div className={`relative flex-1 ${boxHeightClass} bg-black rounded border ${isMuted ? 'border-red-900/60' : 'border-zinc-900/90'} overflow-hidden flex items-center justify-center`}>
-        <canvas 
-          ref={canvasRef} 
-          width={size === 'very-large' ? 360 : size === 'large' ? 280 : 220} 
-          height={canvasHeight} 
+      {/* HTML5 CRT Vector Canvas (Device-aware responsive physical height + amplifier waveform scaling) */}
+      <div
+        style={{ height: `${sizeSpec.heightPx}px`, minHeight: `${sizeSpec.heightPx}px` }}
+        className={`relative w-full bg-black rounded border ${isMuted ? 'border-red-900/60' : 'border-zinc-900/90'} overflow-hidden flex items-center justify-center`}
+      >
+        <canvas
+          ref={canvasRef}
+          width={sizeSpec.canvasW}
+          height={sizeSpec.canvasH}
           className={`w-full h-full block transition-opacity ${isMuted ? 'opacity-30' : 'opacity-100'}`}
         />
 
         {isMuted && (
           <div className="absolute inset-0 pointer-events-none flex items-center justify-center bg-black/35">
-            <span className="px-2 py-0.5 rounded bg-red-950/90 border border-red-500/60 text-red-200 font-mono font-black text-[8.5px] uppercase tracking-widest flex items-center gap-1 shadow">
-              <VolumeX size={10} className="text-red-400" />
-              CH {role.id.toString().padStart(2, '0')} MUTED
+            <span className="px-1.5 py-0.5 rounded bg-red-950/90 border border-red-500/60 text-red-200 font-mono font-black text-[7.5px] sm:text-[8.5px] uppercase tracking-wider flex items-center gap-1 shadow">
+              <VolumeX size={9} className="text-red-400 shrink-0" />
+              <span className="truncate">CH {role.id.toString().padStart(2, '0')} MUTED</span>
             </span>
           </div>
         )}
@@ -225,21 +394,23 @@ function WebScopeCRT({
       </div>
 
       {/* Live Peak / Signal Level Bar */}
-      <div className="mt-1 flex items-center gap-1.5 text-[7px] font-mono text-zinc-500">
-        <span className={isMuted ? 'text-red-400 font-bold' : 'text-zinc-600'}>
-          {isMuted ? 'MUTE' : 'PEAK'}
-        </span>
-        <div className="flex-1 h-1.5 bg-zinc-950 rounded border border-zinc-900 overflow-hidden flex gap-0.5 p-0.5">
-          <div 
+      <div className="mt-1 flex items-center gap-1.5 text-[7px] font-mono text-zinc-500 min-w-0">
+        {!hideTinyMeterLabels && (
+          <span className={isMuted ? 'text-red-400 font-bold shrink-0' : 'text-zinc-600 shrink-0'}>
+            {isMuted ? 'MUTE' : 'PEAK'}
+          </span>
+        )}
+        <div className="flex-1 min-w-0 h-1.5 bg-zinc-950 rounded border border-zinc-900 overflow-hidden flex gap-0.5 p-0.5">
+          <div
             className="h-full rounded-sm transition-all duration-75"
-            style={{ 
+            style={{
               width: `${peakPct}%`,
               backgroundColor: peakPct > 80 ? '#ef4444' : peakPct > 50 ? '#eab308' : presetStyle.stroke,
               boxShadow: peakPct > 10 ? `0 0 6px ${presetStyle.glow}` : 'none'
             }}
           />
         </div>
-        <span className={`font-bold min-w-[24px] text-right ${isMuted ? 'text-red-400' : 'text-zinc-400'}`}>
+        <span className={`font-bold min-w-[24px] text-right shrink-0 ${isMuted ? 'text-red-400' : 'text-zinc-400'}`}>
           {isMuted ? 'OFF' : meter.peak > 0.01 ? `${Math.round(meter.peak * 100)}%` : 'IDLE'}
         </span>
       </div>
@@ -284,6 +455,9 @@ export default function MixerEQ({
   );
   const [sidState, setSidState] = useState(() => TinyRsidBridge.getState());
   const [sunvoxState, setSunvoxState] = useState(() => SunVoxBridge.getState());
+  const deviceProfile = useDeviceOscilloscopeProfile();
+  const activeSizeKey = (oscConfig.size || 'medium') as OscilloscopeSizePreset;
+  const activeSizeSpec = deviceProfile.layoutBySize[activeSizeKey] || deviceProfile.layoutBySize.medium;
 
   const sfUploadInputRef = useRef<HTMLInputElement>(null);
 
@@ -438,10 +612,10 @@ export default function MixerEQ({
   };
 
   return (
-    <div className="h-full flex flex-col gap-4 font-mono select-none">
+    <div className="h-full w-full max-w-full min-w-0 overflow-x-hidden flex flex-col gap-3 sm:gap-4 font-mono select-none">
       
       {/* TOP ENGINE INTEGRATION DOCK */}
-      <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs shadow-sm">
+      <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-2.5 sm:p-3 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 text-xs shadow-sm min-w-0">
         <div className="flex flex-wrap items-center gap-2">
           {/* SpessaSynth Engine Pill */}
           <div className="flex items-center gap-1.5 px-2.5 py-1 bg-emerald-950/40 border border-emerald-600/40 text-emerald-300 rounded-lg text-[10px] font-bold">
@@ -662,27 +836,27 @@ export default function MixerEQ({
       )}
 
       {/* 16-OSCILLOSCOPE WALL MODULE */}
-      <div className="bg-zinc-900/90 border border-zinc-800 rounded-xl p-3 flex flex-col gap-3">
+      <div className="w-full max-w-full min-w-0 overflow-hidden bg-zinc-900/90 border border-zinc-800 rounded-xl p-2 sm:p-3 flex flex-col gap-2.5 sm:gap-3">
         
         {/* WALL TOOLBAR */}
-        <div className="flex flex-col gap-2.5 border-b border-zinc-800/80 pb-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 flex-wrap">
-              <Server size={14} className="text-amber-400" />
-              <h3 className="font-bold text-xs uppercase tracking-wider text-white">
+        <div className="flex flex-col gap-2.5 border-b border-zinc-800/80 pb-2.5 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 min-w-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap min-w-0">
+              <Server size={14} className="text-amber-400 shrink-0" />
+              <h3 className="font-bold text-[11px] sm:text-xs uppercase tracking-wider text-white">
                 16-Channel Vector Oscilloscope Matrix
               </h3>
-              <span className="text-[9px] px-2 py-0.5 bg-amber-950/60 border border-amber-600/40 text-amber-300 rounded font-bold">
+              <span className="text-[8.5px] sm:text-[9px] px-1.5 sm:px-2 py-0.5 bg-amber-950/60 border border-amber-600/40 text-amber-300 rounded font-bold">
                 16 CHANNELS LOCKED
               </span>
-              <span className="text-[9px] px-2 py-0.5 bg-zinc-950/80 border border-zinc-800 text-zinc-400 rounded font-sans">
+              <span className="text-[9px] px-2 py-0.5 bg-zinc-950/80 border border-zinc-800 text-zinc-400 rounded font-sans hidden sm:inline">
                 Click any oscilloscope to mute/unmute MIDI channel
               </span>
               {mutedChannelsCount > 0 && (
                 <button
                   id="osc-unmute-all-btn"
                   onClick={handleUnmuteAllMidiChannels}
-                  className="text-[9px] px-2 py-0.5 bg-red-950/70 hover:bg-red-900 border border-red-500/60 text-red-200 rounded font-bold flex items-center gap-1 transition cursor-pointer"
+                  className="text-[9px] px-2 py-0.5 bg-red-950/70 hover:bg-red-900 border border-red-500/60 text-red-200 rounded font-bold flex items-center gap-1 transition cursor-pointer shrink-0"
                   title="Unmute all muted MIDI channels"
                 >
                   <VolumeX size={10} className="text-red-400" />
@@ -692,33 +866,41 @@ export default function MixerEQ({
             </div>
 
             {/* SEPARATE BUTTON TO CONFIGURE OSCILLOSCOPE SIZE FOR ALL OSCILLOSCOPES */}
-            <div className="flex items-center gap-1.5 bg-zinc-950/90 border border-zinc-800 px-2 py-1 rounded-lg">
-              <span className="text-[9px] text-zinc-400 uppercase font-bold mr-1">Scope Size:</span>
+            <div className="flex flex-wrap items-center gap-1 sm:gap-1.5 bg-zinc-950/90 border border-zinc-800 px-2 py-1 rounded-lg max-w-full">
+              <span className="text-[9px] text-zinc-400 uppercase font-bold mr-0.5">Scope Size:</span>
               {(['very-small', 'small', 'medium', 'large', 'very-large'] as const).map(sz => (
                 <button
                   key={sz}
                   id={`osc-size-btn-${sz}`}
                   onClick={() => setOscConfig?.({ ...oscConfig, size: sz })}
-                  className={`px-2 py-0.5 rounded text-[8.5px] font-bold border transition cursor-pointer uppercase ${
-                    (oscConfig.size || 'medium') === sz
+                  className={`px-1.5 sm:px-2 py-0.5 rounded text-[8px] sm:text-[8.5px] font-bold border transition cursor-pointer uppercase ${
+                    activeSizeKey === sz
                       ? 'bg-amber-600 text-white border-amber-400 shadow-sm'
                       : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200'
                   }`}
-                  title={`Configure all 16 oscilloscopes to ${sz.replace('-', ' ')}`}
+                  title={`Configure all 16 oscilloscopes to ${sz.replace('-', ' ')} (auto-optimized for ${deviceProfile.label})`}
                 >
                   {sz === 'very-small' ? 'Very Small' : sz === 'small' ? 'Small' : sz === 'medium' ? 'Medium' : sz === 'large' ? 'Large' : 'Very Large'}
                 </button>
               ))}
+              {(activeSizeKey === 'medium' || activeSizeKey === 'large' || activeSizeKey === 'very-large') && (
+                <span
+                  className="text-[8px] px-1.5 py-0.5 rounded bg-cyan-950/60 border border-cyan-500/40 text-cyan-300 font-bold uppercase"
+                  title={`Layout and canvas resolution automatically optimized for detected device: ${deviceProfile.label}`}
+                >
+                  {deviceProfile.shortLabel} Opt
+                </span>
+              )}
             </div>
 
             {/* PALETTE PRESET BUTTONS */}
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1 max-w-full">
               <span className="text-[9px] text-zinc-500 uppercase font-bold mr-1 hidden sm:inline">CRT Color:</span>
               {(['protracker', 'phosphor', 'neon', 'sunset', 'cosmic', 'copper'] as WebScopePreset[]).map(p => (
                 <button
                   key={p}
                   onClick={() => setOscConfig?.({ ...oscConfig, preset: p as any })}
-                  className={`px-2 py-0.5 rounded text-[9px] font-bold border transition cursor-pointer uppercase ${
+                  className={`px-1.5 sm:px-2 py-0.5 rounded text-[8.5px] sm:text-[9px] font-bold border transition cursor-pointer uppercase ${
                     oscConfig.preset === p
                       ? 'bg-zinc-800 text-white border-zinc-500 shadow-sm'
                       : 'bg-zinc-950/80 text-zinc-500 border-zinc-850 hover:text-zinc-300'
@@ -732,11 +914,11 @@ export default function MixerEQ({
           </div>
 
           {/* ROW 2: AMPLIFIER (WAVEFORM HEIGHT MULTIPLIER) & DISPLAY SWITCHES */}
-          <div className="flex flex-wrap items-center justify-between gap-3 bg-zinc-950/60 p-2 rounded-lg border border-zinc-850">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 bg-zinc-950/60 p-2 rounded-lg border border-zinc-850 min-w-0">
             {/* AMPLIFIER CONTROL (Makes HTML5 drawing taller to your liking without making box bigger) */}
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap min-w-0">
               <div className="flex items-center gap-1.5 text-[9.5px] font-bold text-cyan-300 font-mono">
-                <Activity size={12} className="text-cyan-400 animate-pulse" />
+                <Activity size={12} className="text-cyan-400 animate-pulse shrink-0" />
                 <span>WAVEFORM AMPLIFIER:</span>
               </div>
               <span className="text-[9px] text-zinc-400 font-sans hidden md:inline">
@@ -744,7 +926,7 @@ export default function MixerEQ({
               </span>
 
               {/* Quick Multiplier Buttons */}
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1 max-w-full">
                 {[0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 8.0].map((mult) => (
                   <button
                     key={mult}
@@ -845,14 +1027,11 @@ export default function MixerEQ({
           </div>
         </div>
 
-        {/* 16 OSCILLOSCOPES GRID (Preserved 16 at all times with dynamic physical box dimensions) */}
-        <div className={`grid ${
-          oscConfig.size === 'very-small' ? 'grid-cols-2 sm:grid-cols-4 lg:grid-cols-8' :
-          oscConfig.size === 'small' ? 'grid-cols-2 sm:grid-cols-4 lg:grid-cols-4' :
-          oscConfig.size === 'large' ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-2' :
-          oscConfig.size === 'very-large' ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-2' :
-          'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4'
-        } gap-2 max-h-[640px] overflow-y-auto custom-scrollbar p-1`}>
+        {/* 16 OSCILLOSCOPES GRID (Preserved 16 at all times with device-aware responsive box dimensions) */}
+        <div
+          style={{ maxHeight: `${deviceProfile.maxGridHeightPx}px` }}
+          className={`grid ${activeSizeSpec.colsClass} gap-1.5 sm:gap-2 w-full min-w-0 overflow-y-auto overflow-x-hidden custom-scrollbar p-0.5 sm:p-1`}
+        >
           {SIXTEEN_CHANNEL_ROLES.map((role, idx) => {
             const midiState = midiChannelStates[idx];
             const workletState = workletChannelStates[idx];
@@ -881,14 +1060,12 @@ export default function MixerEQ({
             const roleForCard = isSidVoice
               ? {
                   ...role,
-                  category: sidChipModelLabel,
-                  defaultFreq: `SID${Math.floor(idx / 3) + 1} V${(idx % 3) + 1}`
+                  category: sidChipModelLabel
                 }
               : svMod
                 ? {
                     ...role,
-                    category: svMod.type,
-                    defaultFreq: `MOD#${svMod.id.toString().padStart(2, '0')}`
+                    category: svMod.type
                   }
                 : trackerCh?.label
                   ? {
@@ -907,6 +1084,8 @@ export default function MixerEQ({
                 pitch={livePitch}
                 isMuted={isMuted}
                 midiProgramName={syncedName}
+                sizeSpec={activeSizeSpec}
+                isCompactMobile={deviceProfile.isCompactMobile}
                 onToggleMute={handleToggleOscilloscopeChannelMute}
               />
             );
@@ -915,8 +1094,8 @@ export default function MixerEQ({
       </div>
 
       {/* MASTER VOLUME & REVERB STRIP */}
-      <div className="bg-zinc-950 border border-zinc-850 rounded-xl p-3 flex flex-wrap items-center justify-between gap-4 text-xs">
-        <div className="flex items-center gap-4 flex-1 max-w-md">
+      <div className="bg-zinc-950 border border-zinc-850 rounded-xl p-3 flex flex-wrap items-center justify-between gap-4 text-xs min-w-0">
+        <div className="flex items-center gap-3 sm:gap-4 flex-1 min-w-[200px] max-w-md">
           <div className="flex items-center gap-1.5 min-w-[120px]">
             <Volume2 size={14} className="text-cyan-400" />
             <span className="font-bold text-[10.5px] uppercase text-zinc-300">Master Level</span>
@@ -937,7 +1116,7 @@ export default function MixerEQ({
           />
         </div>
 
-        <div className="flex items-center gap-4 flex-1 max-w-md">
+        <div className="flex items-center gap-3 sm:gap-4 flex-1 min-w-[200px] max-w-md">
           <div className="flex items-center gap-1.5 min-w-[120px]">
             <Layers size={14} className="text-emerald-400" />
             <span className="font-bold text-[10.5px] uppercase text-zinc-300">Reverb / Ambience</span>

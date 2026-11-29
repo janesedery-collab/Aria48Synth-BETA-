@@ -1,9 +1,10 @@
-import React, { useRef, useState, useCallback, useEffect } from 'react';
+import React, { useRef, useState, useCallback, useEffect, useMemo } from 'react';
 import { 
   Play, Square, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, 
-  Clock, Hash, Layers, Sliders, SkipBack, SkipForward, Repeat
+  Clock, Captions, Volume2, VolumeX, List, X
 } from 'lucide-react';
 import { unlockAudioContextSync } from './AudioEngine';
+import { MidiSubtitleData, getActiveSubtitleState } from '../utils/midiSubtitles';
 
 interface TimeBarProps {
   isPlaying: boolean;
@@ -22,6 +23,9 @@ interface TimeBarProps {
   actualElapsedSeconds?: number | null;
   onSeekAudio?: (seconds: number) => void;
   onSeekPosition?: (seconds: number, ratio: number) => void;
+  midiSubtitles?: MidiSubtitleData | null;
+  hasMidiLoaded?: boolean;
+  midiSongTimeSec?: number | null;
 }
 
 export default function TimeBar({
@@ -40,11 +44,19 @@ export default function TimeBar({
   actualTotalSeconds,
   actualElapsedSeconds,
   onSeekAudio,
-  onSeekPosition
+  onSeekPosition,
+  midiSubtitles = null,
+  hasMidiLoaded = false,
+  midiSongTimeSec = null
 }: TimeBarProps) {
   const scrubberRef = useRef<HTMLDivElement | null>(null);
+  const activeSubtitleLineRef = useRef<HTMLButtonElement | null>(null);
+  const lastSpokenLineIdxRef = useRef<number>(-1);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [hoverInfo, setHoverInfo] = useState<{ x: number; pattern: number; row: number; timeStr: string } | null>(null);
+  const [subtitlesOpen, setSubtitlesOpen] = useState(false);
+  const [showAllSubtitleLines, setShowAllSubtitleLines] = useState(false);
+  const [speakSubtitles, setSpeakSubtitles] = useState(false);
 
   const totalPatterns = Math.max(1, songPatterns.length);
   const rowsPerPattern = 64;
@@ -161,6 +173,62 @@ export default function TimeBar({
     seekToGlobalRow(currentRowGlobal + delta);
   };
 
+  const hasDetectedSubtitles = Boolean(midiSubtitles?.hasSubtitles && midiSubtitles.lines.length > 0);
+  const effectiveSubTime =
+    midiSongTimeSec !== null && midiSongTimeSec !== undefined
+      ? midiSongTimeSec
+      : elapsedSeconds;
+
+  const activeSubtitle = useMemo(
+    () => getActiveSubtitleState(midiSubtitles, effectiveSubTime),
+    [midiSubtitles, effectiveSubTime]
+  );
+
+  // Reset spoken line tracking on new MIDI or toggle off
+  useEffect(() => {
+    lastSpokenLineIdxRef.current = -1;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try { window.speechSynthesis.cancel(); } catch {}
+    }
+  }, [midiSubtitles]);
+
+  useEffect(() => {
+    if (!speakSubtitles || !subtitlesOpen || !isPlaying || !hasDetectedSubtitles) {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try { window.speechSynthesis.cancel(); } catch {}
+      }
+      if (!isPlaying) lastSpokenLineIdxRef.current = -1;
+      return;
+    }
+    const curLine = activeSubtitle.currentLine;
+    if (!curLine || curLine.lineIndex === lastSpokenLineIdxRef.current) return;
+    lastSpokenLineIdxRef.current = curLine.lineIndex;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(curLine.fullText);
+        utter.rate = Math.max(0.85, Math.min(1.6, bpm / 120));
+        window.speechSynthesis.speak(utter);
+      } catch {
+        // Ignore speech synthesis failures on restricted browsers
+      }
+    }
+  }, [speakSubtitles, subtitlesOpen, isPlaying, hasDetectedSubtitles, activeSubtitle.currentLine, bpm]);
+
+  useEffect(() => {
+    if (subtitlesOpen && showAllSubtitleLines && activeSubtitleLineRef.current) {
+      try {
+        activeSubtitleLineRef.current.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      } catch {}
+    }
+  }, [subtitlesOpen, showAllSubtitleLines, activeSubtitle.currentLineIndex]);
+
+  const seekToSubtitleTimeSec = (targetNativeSec: number) => {
+    const baseDur = Math.max(1, midiSubtitles?.totalDurationSec || totalSeconds || 1);
+    const ratio = Math.max(0, Math.min(1, targetNativeSec / baseDur));
+    seekToGlobalRow(ratio * (totalRows - 1));
+  };
+
   return (
     <div className="bg-zinc-950/95 border-b border-zinc-800 px-3 py-2 flex flex-col gap-2 font-mono select-none shadow-md z-20">
       
@@ -246,6 +314,36 @@ export default function TimeBar({
             title="Jump to End"
           >
             <ChevronsRight size={13} />
+          </button>
+
+          {/* MIDI SUBTITLE READER BUTTON */}
+          <button
+            id="timebar-subtitles-btn"
+            onClick={() => setSubtitlesOpen((prev) => !prev)}
+            className={`px-2 py-1 rounded-lg border font-bold text-[9.5px] uppercase tracking-wider transition cursor-pointer flex items-center gap-1.5 ${
+              hasDetectedSubtitles
+                ? subtitlesOpen
+                  ? 'bg-emerald-600/90 border-emerald-400 text-white shadow-[0_0_10px_rgba(16,185,129,0.4)]'
+                  : 'bg-emerald-950/60 border-emerald-500/60 text-emerald-300 hover:bg-emerald-900/70'
+                : subtitlesOpen
+                  ? 'bg-zinc-800 border-zinc-600 text-zinc-200'
+                  : 'bg-zinc-900 border-zinc-800 text-zinc-500 hover:text-zinc-300 hover:border-zinc-700'
+            }`}
+            title={
+              hasDetectedSubtitles
+                ? `Detected ${midiSubtitles!.lines.length} MIDI subtitle lines (${midiSubtitles!.sourceType}) — click to read`
+                : hasMidiLoaded
+                  ? 'No subtitle or lyric data detected in this MIDI file'
+                  : 'Load a MIDI (.mid / .kar) file to detect and read subtitle data'
+            }
+          >
+            <Captions size={12} className={hasDetectedSubtitles ? 'text-emerald-300' : 'text-zinc-500'} />
+            <span>Subtitles</span>
+            {hasDetectedSubtitles && (
+              <span className="px-1 py-0.2 rounded bg-black/40 border border-emerald-400/40 text-[8px] font-black tabular-nums">
+                {midiSubtitles!.lines.length}
+              </span>
+            )}
           </button>
         </div>
 
@@ -377,6 +475,158 @@ export default function TimeBar({
           </div>
         )}
       </div>
+
+      {/* MIDI SUBTITLE READER PANEL (reads detected MIDI lyrics/subtitles in real time) */}
+      {subtitlesOpen && (
+        <div
+          id="midi-subtitles-panel"
+          className="bg-black/80 border border-zinc-800 rounded-lg px-3 py-2 flex flex-col gap-2 min-w-0"
+        >
+          {hasDetectedSubtitles && midiSubtitles ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[9px] border-b border-zinc-800/80 pb-1.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-950/70 border border-emerald-500/50 text-emerald-300 font-bold uppercase">
+                    <Captions size={10} />
+                    {midiSubtitles.sourceType === 'lyric'
+                      ? 'MIDI Lyrics (0x05)'
+                      : midiSubtitles.sourceType === 'karaoke-text'
+                        ? 'Karaoke Text (0x01)'
+                        : midiSubtitles.sourceType === 'cue'
+                          ? 'Cue Points (0x07)'
+                          : 'Markers (0x06)'}
+                  </span>
+                  <span className="text-zinc-400 font-mono">
+                    {activeSubtitle.currentLineIndex >= 0
+                      ? `Line ${activeSubtitle.currentLineIndex + 1} / ${midiSubtitles.lines.length}`
+                      : `0 / ${midiSubtitles.lines.length} lines`}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    id="midi-subtitles-speak-btn"
+                    type="button"
+                    onClick={() => setSpeakSubtitles((prev) => !prev)}
+                    className={`px-2 py-0.5 rounded border text-[8.5px] font-bold uppercase flex items-center gap-1 transition cursor-pointer ${
+                      speakSubtitles
+                        ? 'bg-cyan-950/80 border-cyan-400/70 text-cyan-200'
+                        : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                    title="Speak each detected subtitle line aloud using browser Speech Synthesis during playback"
+                  >
+                    {speakSubtitles ? <Volume2 size={10} className="text-cyan-300" /> : <VolumeX size={10} />}
+                    <span>{speakSubtitles ? 'Read Aloud: ON' : 'Read Aloud'}</span>
+                  </button>
+
+                  <button
+                    id="midi-subtitles-transcript-btn"
+                    type="button"
+                    onClick={() => setShowAllSubtitleLines((prev) => !prev)}
+                    className={`px-2 py-0.5 rounded border text-[8.5px] font-bold uppercase flex items-center gap-1 transition cursor-pointer ${
+                      showAllSubtitleLines
+                        ? 'bg-indigo-950/80 border-indigo-400/70 text-indigo-200'
+                        : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                    title="Toggle full scrollable subtitle transcript (click any line to seek)"
+                  >
+                    <List size={10} />
+                    <span>{showAllSubtitleLines ? 'Hide Script' : 'Full Script'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSubtitlesOpen(false)}
+                    className="p-0.5 text-zinc-500 hover:text-white rounded transition cursor-pointer"
+                    title="Close Subtitle Reader"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              </div>
+
+              {/* LIVE ACTIVE SUBTITLE LINE + UPCOMING LINE */}
+              <div className="flex flex-col items-center text-center gap-1 py-1 px-2">
+                {activeSubtitle.currentLine ? (
+                  <div className="text-xs sm:text-sm font-sans font-semibold tracking-wide leading-relaxed break-words max-w-full">
+                    {activeSubtitle.currentLine.cues.map((cue, cIdx) => {
+                      const isActiveCue = cIdx === activeSubtitle.activeCueIndexInLine;
+                      const isPastCue = cIdx < activeSubtitle.activeCueIndexInLine;
+                      return (
+                        <span
+                          key={cue.id}
+                          className={
+                            isActiveCue
+                              ? 'text-amber-300 bg-amber-500/15 px-0.5 rounded underline decoration-amber-400/70 underline-offset-4'
+                              : isPastCue
+                                ? 'text-cyan-200'
+                                : 'text-zinc-400'
+                          }
+                        >
+                          {cue.text}
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="text-[11px] font-sans italic text-zinc-500">
+                    ♪ Instrumental intro — waiting for first subtitle cue...
+                  </div>
+                )}
+
+                {activeSubtitle.nextLine && (
+                  <div className="text-[10px] font-sans text-zinc-500 truncate max-w-full">
+                    Next: {activeSubtitle.nextLine.fullText}
+                  </div>
+                )}
+              </div>
+
+              {/* EXPANDABLE FULL TIMESTAMPED SUBTITLE SCRIPT */}
+              {showAllSubtitleLines && (
+                <div className="max-h-36 overflow-y-auto custom-scrollbar border-t border-zinc-800/80 pt-1.5 flex flex-col gap-0.5">
+                  {midiSubtitles.lines.map((line) => {
+                    const isCurrent = line.lineIndex === activeSubtitle.currentLineIndex;
+                    return (
+                      <button
+                        key={line.lineIndex}
+                        ref={isCurrent ? activeSubtitleLineRef : null}
+                        type="button"
+                        onClick={() => seekToSubtitleTimeSec(line.startTimeSec)}
+                        className={`w-full text-left px-2 py-1 rounded text-[10.5px] font-sans flex items-baseline gap-2 transition cursor-pointer ${
+                          isCurrent
+                            ? 'bg-cyan-950/60 border border-cyan-500/40 text-cyan-200 font-semibold'
+                            : 'hover:bg-zinc-900 text-zinc-400'
+                        }`}
+                      >
+                        <span className="font-mono text-[9px] text-zinc-500 shrink-0 tabular-nums">
+                          {formatTime(line.startTimeSec)}
+                        </span>
+                        <span className="truncate">{line.fullText}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-400 font-sans py-0.5">
+              <span>
+                {hasMidiLoaded
+                  ? 'No subtitle or lyric events (0xFF 0x05 / 0x01 / 0x07) were detected in this MIDI file.'
+                  : 'No MIDI file loaded yet. Import a .mid or .kar file with embedded lyrics/subtitles to read them here.'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setSubtitlesOpen(false)}
+                className="p-0.5 text-zinc-500 hover:text-white rounded transition cursor-pointer shrink-0"
+                title="Close"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
     </div>
   );

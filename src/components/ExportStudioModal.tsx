@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   Download, Video, Disc3, FileAudio, CheckCircle2,
   X, Film, Square, RefreshCw, Cloud, Music2, AlertTriangle
@@ -55,7 +55,7 @@ const DURATION_PRESETS = [
   { sec: 15, label: '15s', desc: 'Standard Reel/Shorts' },
   { sec: 30, label: '30s', desc: 'Medium showcase' },
   { sec: 60, label: '60s', desc: 'Extended clip' },
-  { sec: 0, label: 'Full Song', desc: 'Export entire song / manual stop' }
+  { sec: 0, label: 'Full Song', desc: 'Record entire detected song duration (no time limit)' }
 ];
 
 const FPS_QUICK_PRESETS = [24, 30, 60, 120, 240, 365];
@@ -86,7 +86,7 @@ export default function ExportStudioModal({
   const [selectedVideoFormat, setSelectedVideoFormat] = useState<VideoContainerFormat>('mp4');
   const [selectedQuality, setSelectedQuality] = useState<VideoQualityPreset>('1080p');
   const [selectedFps, setSelectedFps] = useState<number>(60);
-  const [selectedDuration, setSelectedDuration] = useState<number>(15);
+  const [selectedDuration, setSelectedDuration] = useState<number>(0);
   const [backgroundSeparateMode, setBackgroundSeparateMode] = useState<boolean>(true);
   const [autoStartAudio, setAutoStartAudio] = useState(true);
 
@@ -248,6 +248,18 @@ export default function ExportStudioModal({
     const ms = Math.floor((s % 1) * 10);
     return `${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}.${ms}`;
   };
+
+  const formatMmSs = (s: number) => {
+    const total = Math.max(0, Math.round(s));
+    const m = Math.floor(total / 60);
+    const sec = total % 60;
+    return `${m}:${sec.toString().padStart(2, '0')}`;
+  };
+
+  const estimatedFullDuration = useMemo(
+    () => VideoRecorder.getEstimatedSongDurationSeconds(),
+    [isOpen, songPatterns, bpm, trackTitle, channels, sequenceMeta]
+  );
 
   const isBusyVideo = videoStatus.isRecording || videoStatus.isProcessing || videoStatus.isBackgroundJob;
   const qSpec = VIDEO_QUALITY_PRESETS[selectedQuality];
@@ -471,7 +483,10 @@ export default function ExportStudioModal({
             ) : videoStatus.isRecording ? (
               <span className="flex items-center gap-1.5 text-red-400 text-[10px] font-bold animate-pulse">
                 <span className="h-2 w-2 rounded-full bg-red-500"></span>
-                <span>REC {formatSecs(videoStatus.durationSeconds)}</span>
+                <span>
+                  REC {formatSecs(videoStatus.durationSeconds)}
+                  {videoStatus.targetDurationSeconds > 0 ? ` / ${formatMmSs(videoStatus.targetDurationSeconds)}` : ''}
+                </span>
               </span>
             ) : (
               <label
@@ -610,9 +625,11 @@ export default function ExportStudioModal({
                       ? 'bg-amber-500/20 border-amber-500 text-amber-300 font-bold'
                       : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
                   } ${isBusyVideo ? 'opacity-40 cursor-not-allowed' : ''}`}
-                  title={dp.desc}
+                  title={dp.sec === 0 ? `${dp.desc} (~${formatMmSs(estimatedFullDuration)})` : dp.desc}
                 >
-                  <div className="text-[9px] font-bold">{dp.label}</div>
+                  <div className="text-[9px] font-bold">
+                    {dp.sec === 0 ? `Full (${formatMmSs(estimatedFullDuration)})` : dp.label}
+                  </div>
                 </button>
               ))}
             </div>

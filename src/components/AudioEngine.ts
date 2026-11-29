@@ -11,7 +11,7 @@ import { TinySynthBridge } from '../engines/TinySynthBridge';
 import { SpessaSynthAdapter } from '../engines/SpessaSynthBridge';
 import { onInterpolationModeChange } from '../engines/soundFontInterpolation';
 import { BasicMIDI } from 'spessasynth_core';
-import { WebScope, WEBSCOPE_ENGINE_ID, WEBSCOPE_PRESETS } from '../engines/webscopeOscilloscope';
+import { WebScope, WEBSCOPE_ENGINE_ID, WEBSCOPE_PRESETS, frequencyToNoteName, midiNoteToName } from '../engines/webscopeOscilloscope';
 import { getGmProgramForPreset } from '../utils/soundFontEngine';
 import {
   getActiveSoundFontCookie,
@@ -422,9 +422,26 @@ export function setSoundEnginesConfig(config: Partial<SoundEnginesConfig>) {
     SpessaSynth.allNotesOff();
   }
   if (!activeEnginesConfig.tinySynth && tinySynthInstance) {
+    tinySynthParallelMode = false;
     try {
+      tinySynthInstance.stopMIDI?.();
       for (let ch = 0; ch < 16; ch++) tinySynthInstance.allSoundOff?.(ch);
     } catch(e) {}
+  } else if (
+    activeEnginesConfig.tinySynth &&
+    isMidiPlayingInternal &&
+    useWorkletSequencerActive &&
+    !tinySynthParallelMode &&
+    activeMidiBufferCache
+  ) {
+    const prog = WorkletSynthBridge.getSequencerProgress(1);
+    startTinySynthParallelPlayback(
+      activeMidiBufferCache,
+      activeSequenceFileNameCache,
+      activeMidiTargetBpmCache,
+      activeMidiBaseSongBpmCache,
+      prog.ratio
+    );
   }
 
   engineChangeListeners.forEach(cb => cb({ ...activeEnginesConfig }));
@@ -465,6 +482,10 @@ const MAX_SYNTHETIC_VOICES = 64;
 const activeSyntheticVoices: ActiveOscVoice[] = [];
 let isTinySynthHooked = false;
 let suppressHookForward = false;
+let tinySynthParallelMode = false;
+let activeMidiBufferCache: ArrayBuffer | null = null;
+let activeMidiBaseSongBpmCache = 120;
+let activeMidiTargetBpmCache: number | undefined = undefined;
 let midiPlaybackWatchdogTimer: any = null;
 let midiEndTailTimer: any = null;
 let midiPlaybackGeneration = 0;
@@ -472,6 +493,89 @@ const scheduledForwardTimers = new Set<ReturnType<typeof setTimeout>>();
 const scheduledNoteOffTimers = new Set<ReturnType<typeof setTimeout>>();
 const furChannelLastInst = new Map<number, number>();
 const furChannelOffTimers = new Map<number, ReturnType<typeof setTimeout>>();
+const liveMidiChannelNotes: number[][] = Array.from({ length: 16 }, () => []);
+
+function recordLiveChannelNoteOn(ch0to15: number, midiNote: number) {
+  const ch = ch0to15 & 0x0f;
+  const arr = liveMidiChannelNotes[ch];
+  if (!arr) return;
+  const idx = arr.indexOf(midiNote);
+  if (idx !== -1) arr.splice(idx, 1);
+  arr.push(midiNote);
+  if (arr.length > 16) arr.shift();
+}
+
+function recordLiveChannelNoteOff(ch0to15: number, midiNote?: number) {
+  const ch = ch0to15 & 0x0f;
+  const arr = liveMidiChannelNotes[ch];
+  if (!arr) return;
+  if (midiNote === undefined) {
+    arr.length = 0;
+    return;
+  }
+  const idx = arr.indexOf(midiNote);
+  if (idx !== -1) arr.splice(idx, 1);
+}
+
+export function getLiveEngineChannelNotes(maxChannels = 16): Array<string | null> {
+  const count = Math.max(1, Math.min(16, Math.floor(maxChannels)));
+  const out = new Array<string | null>(count).fill(null);
+
+  // 1. Furnace / FamiTracker WASM voices
+  const furnaceState = FurnaceBridge.getState();
+  if (furnaceState.engineEnabled && FurnaceBridge.isWasmReady()) {
+    const furNotes = FurnaceBridge.getChannelNoteStates(count);
+    for (let ch = 0; ch < count && ch < furNotes.length; ch++) {
+      const fn = furNotes[ch];
+      if (!fn || fn.muted || !fn.active) continue;
+      if (fn.chipKind === 4) {
+        const noiseStep = fn.midiNote >= 12 ? (fn.midiNote - 12) & 0x0f : Math.max(0, fn.midiNote) & 0x0f;
+        out[ch] = `N-${noiseStep.toString(16).toUpperCase()}`;
+      } else if (fn.chipKind === 5) {
+        const lbl = midiNoteToName(fn.midiNote);
+        out[ch] = lbl !== '---' ? lbl : 'DMC';
+      } else {
+        const fromHz = fn.curHz > 0 ? frequencyToNoteName(fn.curHz) : '---';
+        const fromMidi = midiNoteToName(fn.midiNote);
+        out[ch] = fromHz !== '---' ? fromHz : fromMidi !== '---' ? fromMidi : null;
+      }
+    }
+  }
+
+  // 2. WorkletSynthesizer (Sequencer + Direct SF2) active notes
+  const workletNotes = WorkletSynthBridge.getActiveNotesPerChannel(count);
+  for (let ch = 0; ch < count; ch++) {
+    if (out[ch]) continue;
+    const wn = workletNotes[ch];
+    if (wn !== undefined && wn >= 0) {
+      const lbl = midiNoteToName(wn);
+      if (lbl !== '---') out[ch] = lbl;
+    }
+  }
+
+  // 3. SpessaSynthCore active notes
+  const spessaNotes = SpessaSynth.getActiveNotesPerChannel();
+  for (let ch = 0; ch < count; ch++) {
+    if (out[ch]) continue;
+    const sn = spessaNotes[ch];
+    if (sn !== undefined && sn >= 0 && !SpessaSynth.isChannelMuted(ch)) {
+      const lbl = midiNoteToName(sn);
+      if (lbl !== '---') out[ch] = lbl;
+    }
+  }
+
+  // 4. TinySynth / hook / manual trigger live note stack
+  for (let ch = 0; ch < count; ch++) {
+    if (out[ch]) continue;
+    const arr = liveMidiChannelNotes[ch];
+    if (arr && arr.length > 0 && !SpessaSynth.isChannelMuted(ch) && !WorkletSynthBridge.isChannelMuted(ch)) {
+      const lbl = midiNoteToName(arr[arr.length - 1]);
+      if (lbl !== '---') out[ch] = lbl;
+    }
+  }
+
+  return out;
+}
 
 // TinySynth burst rate-limiter state (prevents WebAudioTinySynth 64-voice sort/prune lockup under 10,000 notes/sec)
 const TS_BURST_WINDOW_MS = 50;
@@ -495,6 +599,10 @@ function cancelAllScheduledNotesAndSilence(options?: { keepMidiPlayingFlag?: boo
   furChannelLastInst.clear();
 
   tsLastNoteAt.fill(0);
+  tinySynthParallelMode = false;
+  for (let ch = 0; ch < 16; ch++) {
+    liveMidiChannelNotes[ch].length = 0;
+  }
 
   if (tinySynthInstance) {
     try {
@@ -531,8 +639,11 @@ export function setMidiChannelMuted(channelIndex: number, isMuted: boolean): boo
   const ch = Math.max(0, Math.min(15, Math.floor(channelIndex)));
   SpessaSynth.setChannelMute(ch, isMuted);
   WorkletSynthBridge.muteChannel(ch, isMuted);
+  FurnaceBridge.setChannelMute(ch, isMuted);
 
   if (isMuted) {
+    FurnaceBridge.noteOff(ch);
+    liveMidiChannelNotes[ch] = [];
     if (tinySynthInstance) {
       try {
         tinySynthInstance.allSoundOff?.(ch);
@@ -567,6 +678,7 @@ export function syncChannelMuteSolo(channels: Channel[]) {
   }
   TinyRsidBridge.syncChannelStates(channels);
   SunVoxBridge.syncChannelStates(channels);
+  FurnaceBridge.syncChannelStates(channels);
 }
 
 /**
@@ -589,6 +701,14 @@ export function hookTinySynthEvents(synth: any) {
     // Suppress Note-On on muted MIDI channels across TinySynth, WorkletSynthesizer, and SpessaSynth
     if (isNoteOn && (SpessaSynth.isChannelMuted(ch) || WorkletSynthBridge.isChannelMuted(ch))) {
       return;
+    }
+
+    if (isNoteOn) {
+      recordLiveChannelNoteOn(ch, msg[1] & 0x7f);
+    } else if (isNoteOff) {
+      recordLiveChannelNoteOff(ch, msg[1] & 0x7f);
+    } else if (cmd === 0xb0 && (msg[1] === 120 || msg[1] === 123)) {
+      recordLiveChannelNoteOff(ch);
     }
 
     // 1. Process TinySynth voice synthesis only when enabled, with burst protection under Rush E density
@@ -617,7 +737,7 @@ export function hookTinySynthEvents(synth: any) {
     }
 
     // 2. Forward full MIDI stream synchronously to WorkletSynthesizer (spessaSynth) & SpessaSynthCore (spessaSynthCore)
-    if (!suppressHookForward && (activeEnginesConfig.spessaSynth || activeEnginesConfig.spessaSynthCore) && msg && msg.length > 0) {
+    if (!suppressHookForward && !tinySynthParallelMode && (activeEnginesConfig.spessaSynth || activeEnginesConfig.spessaSynthCore) && msg && msg.length > 0) {
       const workletPrimary = shouldUseWorkletPrimary() && activeEnginesConfig.spessaSynth;
 
       if (activeEnginesConfig.spessaSynth && WorkletSynthBridge.isReadySync()) {
@@ -762,7 +882,12 @@ export function initTinySynth(ctx: AudioContext) {
       tinySynthInstance.setMasterVol(0.55);
       shapeTinySynthNoiseBuffer(tinySynthInstance, ctx.sampleRate);
       hookTinySynthEvents(tinySynthInstance);
-      TinySynthBridge.bindExisting(tinySynthInstance, tinySynthMasterGain, ctx, MasterAudioRouter.getEngineInput('TINYSYNTH') || undefined);
+      TinySynthBridge.bindExisting(
+        tinySynthInstance,
+        tinySynthMasterGain,
+        ctx,
+        tinySynthLimiter || MasterAudioRouter.getEngineInput('TINYSYNTH') || undefined
+      );
     }
   } catch (err) {
     console.warn("TinySynth initialization note:", err);
@@ -801,11 +926,18 @@ export function getAudioContext(): AudioContext | null {
       audioCtx = new AudioContextClass();
       (window as any)._gPlayerAudioCtx = audioCtx;
       MasterAudioRouter.init(audioCtx);
+      MasterAudioRouter.setEngineEnabled('FURNACE', activeEnginesConfig.furnace);
+      MasterAudioRouter.setEngineEnabled('TINYSYNTH', activeEnginesConfig.tinySynth);
+      MasterAudioRouter.setEngineEnabled('SF2/SFE', activeEnginesConfig.spessaSynth || activeEnginesConfig.spessaSynthCore);
+      MasterAudioRouter.setEngineEnabled('TINYRSID', activeEnginesConfig.tinyRSid);
+      MasterAudioRouter.setEngineEnabled('SUNVOX', activeEnginesConfig.sunvox);
       SpessaSynth.init(audioCtx);
       void WorkletSynthBridge.init(audioCtx);
       initTinySynth(audioCtx);
       initSyntheticEngine(audioCtx);
       SunVoxBridge.setHostAudioContext(audioCtx);
+      FurnaceBridge.setHostAudioContext(audioCtx);
+      WebScope.setHostSampleRate(audioCtx.sampleRate);
     }
   }
   return audioCtx;
@@ -815,6 +947,8 @@ export function unlockAudioContextSync(): AudioContext | null {
   const ctx = getAudioContext();
   if (ctx) {
     SunVoxBridge.setHostAudioContext(ctx);
+    FurnaceBridge.setHostAudioContext(ctx);
+    WebScope.setHostSampleRate(ctx.sampleRate);
     if (ctx.state === 'suspended') {
       try {
         void ctx.resume();
@@ -964,6 +1098,69 @@ export function syncInitialMidiInstruments(arrayBuffer: ArrayBuffer, fileName = 
   }
 }
 
+function toStandardMidiArrayBuffer(arrayBuffer: ArrayBuffer, fileName = 'sequence.mid'): ArrayBuffer {
+  try {
+    const u8 = new Uint8Array(arrayBuffer);
+    if (
+      u8.length >= 14 &&
+      u8[0] === 0x4d && u8[1] === 0x54 && u8[2] === 0x68 && u8[3] === 0x64
+    ) {
+      return arrayBuffer;
+    }
+    const midi = BasicMIDI.fromArrayBuffer(arrayBuffer.slice(0), fileName);
+    const written: unknown = midi.writeMIDI();
+    if (written instanceof Uint8Array) {
+      return written.buffer.slice(written.byteOffset, written.byteOffset + written.byteLength) as ArrayBuffer;
+    }
+    return written as ArrayBuffer;
+  } catch {
+    return arrayBuffer;
+  }
+}
+
+function startTinySynthParallelPlayback(
+  arrayBuffer: ArrayBuffer,
+  fileName: string,
+  targetBpm?: number,
+  baseSongBpm?: number,
+  initialSeekRatio = 0
+) {
+  const synth = getTinySynth();
+  if (!synth) return;
+  hookTinySynthEvents(synth);
+  const smfBuffer = toStandardMidiArrayBuffer(arrayBuffer, fileName);
+  tinySynthParallelMode = true;
+  try {
+    synth.loadMIDI(smfBuffer);
+    if (synth.song) {
+      (synth as any).__ariaBaseTimebase = synth.song.timebase || 1920;
+      const firstTempoEv = Array.isArray(synth.song.ev)
+        ? synth.song.ev.find((ev: any) => ev?.m?.[0] === 0xff51)
+        : null;
+      (synth as any).__ariaBaseBpm = baseSongBpm || firstTempoEv?.m?.[1] || synth.song.tempo || 120;
+    }
+    const status = synth.getPlayStatus?.();
+    midiMaxTickCache = Math.max(1, status?.maxTick || synth.maxTick || 1);
+    midiBaseDurationSecCache = computeMidiBaseDurationSec(synth);
+    if (initialSeekRatio > 0) {
+      const startTick = Math.round(Math.max(0, Math.min(0.995, initialSeekRatio)) * midiMaxTickCache);
+      suppressHookForward = true;
+      try {
+        synth.locateMIDI?.(startTick);
+      } finally {
+        suppressHookForward = false;
+      }
+    }
+    synth.playMIDI();
+    if (targetBpm) {
+      setMidiTempoBpm(targetBpm, baseSongBpm);
+    }
+  } catch (err) {
+    console.warn('TinySynth parallel playback note:', err);
+    tinySynthParallelMode = false;
+  }
+}
+
 function playMidiViaTinySynthFallback(
   arrayBuffer: ArrayBuffer,
   onEnded?: () => void,
@@ -975,11 +1172,13 @@ function playMidiViaTinySynthFallback(
   if (!synth) return;
   hookTinySynthEvents(synth);
 
+  tinySynthParallelMode = false;
   SpessaSynth.sendGMReset(true);
   WorkletSynthBridge.stopAll(true);
+  const smfBuffer = toStandardMidiArrayBuffer(arrayBuffer, activeSequenceFileNameCache);
   syncInitialMidiInstruments(arrayBuffer, activeSequenceFileNameCache);
 
-  synth.loadMIDI(arrayBuffer);
+  synth.loadMIDI(smfBuffer);
   if (synth.song) {
     (synth as any).__ariaBaseTimebase = synth.song.timebase || 1920;
     const firstTempoEv = Array.isArray(synth.song.ev)
@@ -1069,12 +1268,15 @@ export function playMidiBuffer(
 
     const resolvedFileName = fileName || WorkletSynthBridge.getCurrentOriginalFileName() || activeSequenceFileNameCache || 'sequence.mid';
     activeSequenceFileNameCache = resolvedFileName;
+    activeMidiBufferCache = arrayBuffer;
+    activeMidiTargetBpmCache = targetBpm;
 
     const genAtStart = ++midiPlaybackGeneration;
     isMidiPlayingInternal = true;
 
     const lowerName = resolvedFileName.toLowerCase();
     const meta = WorkletSynthBridge.getSequenceMetadata();
+    activeMidiBaseSongBpmCache = Math.max(30, meta?.bpm || baseSongBpm || 120);
     const isTrackerModule =
       lowerName.endsWith('.mod') ||
       lowerName.endsWith('.xm') ||
@@ -1100,6 +1302,10 @@ export function playMidiBuffer(
     SpessaSynth.sendGMReset(true);
     WorkletSynthBridge.stopAll(true);
 
+    if (activeEnginesConfig.tinySynth) {
+      startTinySynthParallelPlayback(arrayBuffer, resolvedFileName, targetBpm, baseBpm, initialSeekRatio);
+    }
+
     void WorkletSynthBridge.init(ctx).then(async () => {
       if (midiPlaybackGeneration !== genAtStart || !isMidiPlayingInternal) return;
 
@@ -1112,6 +1318,8 @@ export function playMidiBuffer(
           if (midiPlaybackGeneration === genAtStart) {
             isMidiPlayingInternal = false;
             useWorkletSequencerActive = false;
+            tinySynthParallelMode = false;
+            tinySynthInstance?.stopMIDI?.();
             SpessaSynth.allNotesOff();
             onEnded?.();
           }
@@ -1120,6 +1328,7 @@ export function playMidiBuffer(
 
       if (!started && midiPlaybackGeneration === genAtStart && isMidiPlayingInternal) {
         useWorkletSequencerActive = false;
+        tinySynthParallelMode = false;
         playMidiViaTinySynthFallback(arrayBuffer, onEnded, targetBpm, baseSongBpm, initialSeekRatio);
       }
     });
@@ -1131,6 +1340,20 @@ export function playMidiBuffer(
 export function seekMidiPlayback(ratio0to1: number, targetBpm?: number, baseSongBpm?: number) {
   if (useWorkletSequencerActive) {
     WorkletSynthBridge.seekSequencer(ratio0to1);
+    if (tinySynthParallelMode && tinySynthInstance?.song) {
+      const clampedTs = Math.max(0, Math.min(0.995, ratio0to1));
+      const stTs = tinySynthInstance.getPlayStatus?.();
+      const maxTickTs = Math.max(1, stTs?.maxTick || tinySynthInstance.maxTick || midiMaxTickCache || 1);
+      suppressHookForward = true;
+      try {
+        tinySynthInstance.locateMIDI?.(Math.round(clampedTs * maxTickTs));
+        for (let ch = 0; ch < 16; ch++) {
+          tinySynthInstance.setSustain?.(ch, 0);
+        }
+      } finally {
+        suppressHookForward = false;
+      }
+    }
     if (targetBpm) {
       setMidiTempoBpm(targetBpm, baseSongBpm);
     }
@@ -1416,7 +1639,11 @@ export function playNote(
     const freq = midiNoteToFrequency(midiNum);
     const targetEngine = MasterAudioRouter.detectEngineForChannel({ chip, soundFontPreset });
 
-    if (SpessaSynth.isChannelMuted(chIdx) || WorkletSynthBridge.isChannelMuted(workletChIdx)) return;
+    if (targetEngine === 'FURNACE' || targetEngine === 'TINYRSID') {
+      if (FurnaceBridge.isChannelMuted(workletChIdx)) return;
+    } else if (SpessaSynth.isChannelMuted(chIdx) || WorkletSynthBridge.isChannelMuted(workletChIdx)) {
+      return;
+    }
 
     // CRITICAL: Precise 5ms lookahead audio timestamp ensures all sound engines
     // (WorkletSynthesizer / SpessaSynth, WebAudioTinySynth, and Synthetic Oscillators)
@@ -1426,6 +1653,13 @@ export function playNote(
     const gmProg = getGmProgramForPreset(soundFontPreset);
     const noteGen = midiPlaybackGeneration;
     const durMs = Math.max(30, Math.round(duration * 1000));
+    recordLiveChannelNoteOn(chIdx, midiNum);
+    const liveClearTimer = setTimeout(() => {
+      scheduledNoteOffTimers.delete(liveClearTimer);
+      if (noteGen !== midiPlaybackGeneration) return;
+      recordLiveChannelNoteOff(chIdx, midiNum);
+    }, durMs);
+    scheduledNoteOffTimers.add(liveClearTimer);
 
     // Strict Furnace WASM / retro-chip isolation:
     // Never replace Furnace's retro sound chips with generic Web Audio OscillatorNode fallbacks!
@@ -1527,6 +1761,7 @@ export function stopChannelSound(channelId: number) {
   }
   FurnaceBridge.noteOff(workletChIdx);
   SpessaSynth.noteOff(chIdx);
+  liveMidiChannelNotes[chIdx] = [];
   for (let n = 0; n < 128; n++) {
     // Only turn off active sounding notes tracked on this WorkletSynthesizer channel
     if (WorkletSynthBridge.getChannelState(workletChIdx).activeNotes.includes(n)) {

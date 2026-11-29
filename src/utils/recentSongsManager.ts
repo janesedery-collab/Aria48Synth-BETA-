@@ -1,9 +1,11 @@
 /**
  * recentSongsManager.ts
  * Manages persistent storage of:
- * 1. Last played / imported songs history (localStorage + session fallback)
+ * 1. Last played / imported songs history (IndexedDB for full song patterns + compact localStorage metadata fallback)
  * 2. Selected SoundFont preset preference persistence
  */
+
+import { getCookie, setCookie } from './cookieStorage';
 
 export interface RecentSong {
   id: string;
@@ -21,6 +23,12 @@ export interface RecentSong {
 
 const STORAGE_KEY_RECENT_SONGS = 'aria48_recent_songs';
 const STORAGE_KEY_SELECTED_SOUNDFONT = 'aria48_selected_soundfont';
+const IDB_NAME = 'aria48_recent_songs_db';
+const IDB_STORE = 'history';
+const IDB_KEY = 'songs';
+const MAX_RECENT_SONGS = 20;
+const MAX_LOCAL_SONGS = 15;
+const MAX_INLINE_PATTERNS_CHARS = 24_000;
 
 const DEFAULT_SAMPLE_HISTORY: RecentSong[] = [
   {
@@ -31,7 +39,7 @@ const DEFAULT_SAMPLE_HISTORY: RecentSong[] = [
     bpm: 130,
     channelsCount: 16,
     octaveRange: 'C-2 - G-5',
-    playedAt: Date.now() - 1000 * 60 * 15, // 15 mins ago
+    playedAt: Date.now() - 1000 * 60 * 15,
     patterns: [],
     channelSoundFonts: { 1: 'gm_lead', 2: 'gm_bass', 10: 'gm_drums' }
   },
@@ -43,25 +51,219 @@ const DEFAULT_SAMPLE_HISTORY: RecentSong[] = [
     bpm: 125,
     channelsCount: 4,
     octaveRange: 'C-3 - B-4',
-    playedAt: Date.now() - 1000 * 60 * 90, // 90 mins ago
+    playedAt: Date.now() - 1000 * 60 * 90,
     patterns: []
   }
 ];
 
-export function getRecentSongs(): RecentSong[] {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return DEFAULT_SAMPLE_HISTORY;
-    const raw = localStorage.getItem(STORAGE_KEY_RECENT_SONGS);
-    if (!raw) {
-      localStorage.setItem(STORAGE_KEY_RECENT_SONGS, JSON.stringify(DEFAULT_SAMPLE_HISTORY));
-      return DEFAULT_SAMPLE_HISTORY;
-    }
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : DEFAULT_SAMPLE_HISTORY;
-  } catch (err) {
-    console.warn("Failed reading recent songs history:", err);
-    return DEFAULT_SAMPLE_HISTORY;
+let recentSongsMemoryCache: RecentSong[] | null = null;
+let idbHydrationPromise: Promise<RecentSong[] | null> | null = null;
+
+function openRecentSongsDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !('indexedDB' in window) || !window.indexedDB) {
+    return Promise.resolve(null);
   }
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function loadRecentSongsFromIndexedDB(): Promise<RecentSong[] | null> {
+  const db = await openRecentSongsDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.get(IDB_KEY);
+      req.onsuccess = () => {
+        const res = req.result;
+        resolve(Array.isArray(res) ? res : null);
+      };
+      req.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function saveRecentSongsToIndexedDB(songs: RecentSong[]): Promise<void> {
+  const db = await openRecentSongsDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      store.put(songs.slice(0, MAX_RECENT_SONGS), IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function clearRecentSongsFromIndexedDB(): Promise<void> {
+  const db = await openRecentSongsDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).delete(IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function mergeSongLists(primary: RecentSong[], secondary: RecentSong[]): RecentSong[] {
+  const byTitle = new Map<string, RecentSong>();
+  for (const s of [...primary, ...secondary]) {
+    if (!s || !s.title) continue;
+    const existing = byTitle.get(s.title);
+    if (!existing) {
+      byTitle.set(s.title, s);
+      continue;
+    }
+    const sHasData = (s.allPatterns && s.allPatterns.length > 0) || (s.patterns && s.patterns.length > 0);
+    const existingHasData =
+      (existing.allPatterns && existing.allPatterns.length > 0) ||
+      (existing.patterns && existing.patterns.length > 0);
+    if (s.playedAt > existing.playedAt) {
+      byTitle.set(s.title, !sHasData && existingHasData ? { ...s, patterns: existing.patterns, allPatterns: existing.allPatterns } : s);
+    } else if (!existingHasData && sHasData) {
+      byTitle.set(s.title, { ...existing, patterns: s.patterns, allPatterns: s.allPatterns });
+    }
+  }
+  return Array.from(byTitle.values())
+    .sort((a, b) => (b.playedAt || 0) - (a.playedAt || 0))
+    .slice(0, MAX_RECENT_SONGS);
+}
+
+function hydrateRecentSongsFromIndexedDB(): Promise<RecentSong[] | null> {
+  if (!idbHydrationPromise) {
+    idbHydrationPromise = loadRecentSongsFromIndexedDB().then((idbSongs) => {
+      if (idbSongs && idbSongs.length > 0) {
+        const base = recentSongsMemoryCache || readLocalStorageRecentSongsRaw() || [];
+        recentSongsMemoryCache = mergeSongLists(idbSongs, base);
+      }
+      return recentSongsMemoryCache;
+    }).catch(() => recentSongsMemoryCache);
+  }
+  return idbHydrationPromise;
+}
+
+if (typeof window !== 'undefined') {
+  void hydrateRecentSongsFromIndexedDB();
+}
+
+function readLocalStorageRecentSongsRaw(): RecentSong[] | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = localStorage.getItem(STORAGE_KEY_RECENT_SONGS);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function toCompactLocalSong(song: RecentSong, allowSmallPatterns: boolean): RecentSong {
+  let compactPatterns: any[] = [];
+  if (allowSmallPatterns && Array.isArray(song.patterns) && song.patterns.length > 0) {
+    try {
+      const serialized = JSON.stringify(song.patterns);
+      if (serialized.length <= MAX_INLINE_PATTERNS_CHARS) {
+        compactPatterns = song.patterns;
+      }
+    } catch {
+      compactPatterns = [];
+    }
+  }
+  return {
+    id: song.id,
+    title: song.title,
+    chipType: song.chipType,
+    duration: song.duration,
+    bpm: song.bpm,
+    channelsCount: song.channelsCount,
+    octaveRange: song.octaveRange,
+    playedAt: song.playedAt,
+    patterns: compactPatterns,
+    channelSoundFonts: song.channelSoundFonts
+  };
+}
+
+function persistRecentSongsToLocalStorage(songs: RecentSong[]): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+
+  const candidates: Array<() => RecentSong[]> = [
+    () => songs.slice(0, MAX_LOCAL_SONGS).map((s, idx) => toCompactLocalSong(s, idx < 5)),
+    () => songs.slice(0, MAX_LOCAL_SONGS).map((s) => toCompactLocalSong(s, false)),
+    () => songs.slice(0, 8).map((s) => toCompactLocalSong(s, false)),
+    () => songs.slice(0, 3).map((s) => toCompactLocalSong(s, false)),
+    () => songs.slice(0, 1).map((s) => toCompactLocalSong(s, false))
+  ];
+
+  for (const buildCandidate of candidates) {
+    try {
+      localStorage.setItem(STORAGE_KEY_RECENT_SONGS, JSON.stringify(buildCandidate()));
+      return;
+    } catch {
+      // Retry with smaller metadata-only tier if browser storage quota is tight
+    }
+  }
+}
+
+export function getRecentSongs(): RecentSong[] {
+  if (recentSongsMemoryCache !== null) {
+    return recentSongsMemoryCache;
+  }
+  try {
+    const localSongs = readLocalStorageRecentSongsRaw();
+    if (localSongs) {
+      recentSongsMemoryCache = localSongs;
+      return localSongs;
+    }
+    recentSongsMemoryCache = [...DEFAULT_SAMPLE_HISTORY];
+    persistRecentSongsToLocalStorage(recentSongsMemoryCache);
+    return recentSongsMemoryCache;
+  } catch {
+    return recentSongsMemoryCache || DEFAULT_SAMPLE_HISTORY;
+  }
+}
+
+export async function getRecentSongsAsync(): Promise<RecentSong[]> {
+  const syncList = getRecentSongs();
+  const idbSongs = await loadRecentSongsFromIndexedDB();
+  if (idbSongs && idbSongs.length > 0) {
+    recentSongsMemoryCache = mergeSongLists(idbSongs, syncList);
+    return recentSongsMemoryCache;
+  }
+  return syncList;
 }
 
 export function addRecentSong(entry: {
@@ -90,32 +292,29 @@ export function addRecentSong(entry: {
     channelSoundFonts: entry.channelSoundFonts
   };
 
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const current = getRecentSongs();
-      // Remove any existing entry with identical title to keep top fresh
-      const filtered = current.filter(s => s.title !== songTitle);
-      const updated = [newSong, ...filtered].slice(0, 20); // Keep top 20
-      localStorage.setItem(STORAGE_KEY_RECENT_SONGS, JSON.stringify(updated));
-    }
-  } catch (err) {
-    console.warn("Failed writing recent song history:", err);
-  }
+  const current = getRecentSongs();
+  const filtered = current.filter(s => s.title !== songTitle);
+  const updated = [newSong, ...filtered].slice(0, MAX_RECENT_SONGS);
+  recentSongsMemoryCache = updated;
+
+  persistRecentSongsToLocalStorage(updated);
+  void saveRecentSongsToIndexedDB(updated);
 
   return newSong;
 }
 
 export function clearRecentSongs(): void {
+  recentSongsMemoryCache = [];
+  idbHydrationPromise = Promise.resolve([]);
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      localStorage.removeItem(STORAGE_KEY_RECENT_SONGS);
+      localStorage.setItem(STORAGE_KEY_RECENT_SONGS, '[]');
     }
-  } catch (err) {
-    console.warn("Failed clearing recent songs history:", err);
+  } catch {
+    // ignore storage errors
   }
+  void clearRecentSongsFromIndexedDB();
 }
-
-import { getCookie, setCookie } from './cookieStorage';
 
 const COOKIE_SELECTED_PRESET_KEY = "aria48_selected_preset";
 
@@ -130,8 +329,8 @@ export function saveSelectedSoundFont(presetId: string): void {
     if (typeof window !== 'undefined' && window.localStorage && presetId) {
       localStorage.setItem(STORAGE_KEY_SELECTED_SOUNDFONT, presetId);
     }
-  } catch (err) {
-    console.warn("Failed saving selected soundfont preference:", err);
+  } catch {
+    // ignore quota errors for preference mirror
   }
 }
 
@@ -143,8 +342,8 @@ export function getSavedSelectedSoundFont(): string {
       const saved = localStorage.getItem(STORAGE_KEY_SELECTED_SOUNDFONT);
       if (saved) return saved;
     }
-  } catch (err) {
-    console.warn("Failed reading selected soundfont preference:", err);
+  } catch {
+    // ignore
   }
   return "gm_piano";
 }

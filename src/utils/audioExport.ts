@@ -36,6 +36,7 @@ export interface OfflineSongSnapshot {
   bpm: number;
   baseSongBpm: number;
   trackTitle?: string | null;
+  knownDurationSeconds?: number | null;
   loadedAudioBuffer?: AudioBuffer | null;
   loadedMidiBuffer?: ArrayBuffer | null;
   soundBankBuffer?: ArrayBuffer | null;
@@ -47,6 +48,7 @@ export interface RenderedAudioData {
   sampleRate: number;
   durationSeconds: number;
   channelSignals: Float32Array[];
+  channelSignalSampleRate: number;
   channelLabels: string[];
 }
 
@@ -65,8 +67,26 @@ function softLimitBuffer(buf: Float32Array) {
   }
 }
 
+function countSnapshotPatternRows(songPatterns?: any[][]): number {
+  if (!songPatterns || songPatterns.length === 0) return 64;
+  let total = 0;
+  for (let i = 0; i < songPatterns.length; i++) {
+    const p = songPatterns[i];
+    total += Array.isArray(p) && p.length > 0 ? p.length : 64;
+  }
+  return Math.max(1, total);
+}
+
+function getScopeStrideForDuration(durationSeconds: number, includeChannelSignals: boolean): number {
+  if (!includeChannelSignals) return 0;
+  if (durationSeconds <= 120) return 1;
+  if (durationSeconds <= 300) return 4;
+  if (durationSeconds <= 600) return 6;
+  return 8;
+}
+
 /**
- * Estimate duration of an audio buffer or tracker sequence in seconds
+ * Estimate duration of an audio buffer, MIDI, or tracker sequence in seconds (uncapped)
  */
 export function estimateSnapshotDurationSeconds(snapshot: OfflineSongSnapshot): number {
   const rate = Math.max(0.25, Math.min(4.0, (snapshot.bpm || 125) / (snapshot.baseSongBpm || 125)));
@@ -76,15 +96,20 @@ export function estimateSnapshotDurationSeconds(snapshot: OfflineSongSnapshot): 
   if (snapshot.loadedMidiBuffer) {
     try {
       const midi = BasicMIDI.fromArrayBuffer(snapshot.loadedMidiBuffer.slice(0));
-      const baseDur = midi.midiTicksToSeconds(Math.max(1, midi.lastVoiceEventTick || 480));
+      const baseDur = midi.duration > 0
+        ? midi.duration
+        : midi.midiTicksToSeconds(Math.max(1, midi.lastVoiceEventTick || 480));
       return Math.max(1, baseDur / rate);
     } catch {
       // fall through
     }
   }
-  const pats = Math.max(1, snapshot.songPatterns?.length || 1);
+  if (snapshot.knownDurationSeconds && snapshot.knownDurationSeconds > 0) {
+    return Math.max(1, snapshot.knownDurationSeconds);
+  }
+  const totalRows = countSnapshotPatternRows(snapshot.songPatterns);
   const secPerRow = 60 / Math.max(30, snapshot.bpm || 125) / 4;
-  return Math.max(1, pats * 64 * secPerRow);
+  return Math.max(1, totalRows * secPerRow);
 }
 
 /**
@@ -94,7 +119,8 @@ export async function renderSongSnapshotOffline(
   snapshot: OfflineSongSnapshot,
   targetDurationSeconds = 0,
   onProgress?: (pct: number, stage: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  includeChannelSignals = true
 ): Promise<RenderedAudioData> {
   const sampleRate = EXPORT_SAMPLE_RATE;
   const rate = Math.max(0.25, Math.min(4.0, (snapshot.bpm || 125) / (snapshot.baseSongBpm || 125)));
@@ -114,13 +140,17 @@ export async function renderSongSnapshotOffline(
 
     const fullDur = srcBuf.duration / rate;
     const finalDur = targetDurationSeconds > 0
-      ? Math.max(0.5, Math.min(600, targetDurationSeconds))
-      : Math.max(0.5, Math.min(600, fullDur));
+      ? Math.max(0.5, targetDurationSeconds)
+      : Math.max(0.5, fullDur);
     const totalSamples = Math.floor(finalDur * sampleRate);
+
+    const scopeStride = getScopeStrideForDuration(finalDur, includeChannelSignals);
+    const scopeRate = scopeStride > 0 ? sampleRate / scopeStride : sampleRate;
+    const scopeSamples = scopeStride > 0 ? Math.max(1, Math.ceil(totalSamples / scopeStride)) : 0;
 
     const outL = new Float32Array(totalSamples);
     const outR = new Float32Array(totalSamples);
-    const channelSignals = Array.from({ length: 16 }, () => new Float32Array(totalSamples));
+    const channelSignals = Array.from({ length: 16 }, () => new Float32Array(scopeSamples));
 
     const srcStep = (srcRate / sampleRate) * rate;
     const srcLen = srcL.length;
@@ -143,14 +173,21 @@ export async function renderSongSnapshotOffline(
       outL[i] = lVal;
       outR[i] = rVal;
 
-      const mono = (lVal + rVal) * 0.5;
-      lp = lp * 0.96 + mono * 0.04;
-      bp = bp * 0.8 + (mono - lp) * 0.2;
-      const hi = mono - lp - bp;
-      for (let ch = 0; ch < 16; ch++) {
-        if (snapshot.channels[ch]?.mute) continue;
-        const band = ch % 3 === 0 ? lp * 1.4 : ch % 3 === 1 ? bp * 1.6 : hi * 1.8;
-        channelSignals[ch][i] = band;
+      if (scopeStride > 0) {
+        const mono = (lVal + rVal) * 0.5;
+        lp = lp * 0.96 + mono * 0.04;
+        bp = bp * 0.8 + (mono - lp) * 0.2;
+        if (i % scopeStride === 0) {
+          const si = (i / scopeStride) | 0;
+          if (si < scopeSamples) {
+            const hi = mono - lp - bp;
+            for (let ch = 0; ch < 16; ch++) {
+              if (snapshot.channels[ch]?.mute) continue;
+              const band = ch % 3 === 0 ? lp * 1.4 : ch % 3 === 1 ? bp * 1.6 : hi * 1.8;
+              channelSignals[ch][si] = band;
+            }
+          }
+        }
       }
     }
 
@@ -166,6 +203,7 @@ export async function renderSongSnapshotOffline(
       sampleRate,
       durationSeconds: finalDur,
       channelSignals,
+      channelSignalSampleRate: scopeRate,
       channelLabels
     };
   }
@@ -212,15 +250,19 @@ export async function renderSongSnapshotOffline(
       }
     }
 
-    const songDur = Math.max(1, (seq.duration || 10) / rate);
+    const songDur = Math.max(1, (seq.duration || estimateSnapshotDurationSeconds(snapshot) || 10) / rate);
     const finalDur = targetDurationSeconds > 0
-      ? Math.max(0.5, Math.min(600, targetDurationSeconds))
-      : Math.max(1, Math.min(600, songDur + 0.6));
+      ? Math.max(0.5, targetDurationSeconds)
+      : Math.max(1, songDur + 0.6);
     const totalSamples = Math.floor(finalDur * sampleRate);
+
+    const scopeStride = getScopeStrideForDuration(finalDur, includeChannelSignals);
+    const scopeRate = scopeStride > 0 ? sampleRate / scopeStride : sampleRate;
+    const scopeSamples = scopeStride > 0 ? Math.max(1, Math.ceil(totalSamples / scopeStride)) : 0;
 
     const outL = new Float32Array(totalSamples);
     const outR = new Float32Array(totalSamples);
-    const channelSignals = Array.from({ length: 16 }, () => new Float32Array(totalSamples));
+    const channelSignals = Array.from({ length: 16 }, () => new Float32Array(scopeSamples));
 
     const channelLabels = Array.from({ length: 16 }, (_, idx) => `CH${idx + 1}`);
 
@@ -244,16 +286,33 @@ export async function renderSongSnapshotOffline(
         outR[offset + i] = blockR[i];
       }
 
-      for (let c = 0; c < 16; c++) {
-        const dst = channelSignals[c];
-        const chL = channelOutputs[c][0];
-        const chR = channelOutputs[c][1];
-        for (let i = 0; i < count; i++) {
-          dst[offset + i] = (chL[i] + chR[i]) * 0.5;
+      if (scopeStride > 0) {
+        for (let c = 0; c < 16; c++) {
+          const dst = channelSignals[c];
+          const chL = channelOutputs[c][0];
+          const chR = channelOutputs[c][1];
+          for (let i = 0; i < count; i++) {
+            const absIdx = offset + i;
+            if (absIdx % scopeStride === 0) {
+              const si = (absIdx / scopeStride) | 0;
+              if (si < scopeSamples) {
+                dst[si] = (chL[i] + chR[i]) * 0.5;
+              }
+            }
+          }
+          if (yieldCounter === 0) {
+            const presetName = synth.midiChannels[c]?.preset?.name;
+            if (presetName) {
+              channelLabels[c] = presetName;
+            }
+          }
         }
-        const presetName = synth.midiChannels[c]?.preset?.name;
-        if (presetName) {
-          channelLabels[c] = presetName;
+      } else if (yieldCounter === 0) {
+        for (let c = 0; c < 16; c++) {
+          const presetName = synth.midiChannels[c]?.preset?.name;
+          if (presetName) {
+            channelLabels[c] = presetName;
+          }
         }
       }
 
@@ -275,6 +334,7 @@ export async function renderSongSnapshotOffline(
       sampleRate,
       durationSeconds: finalDur,
       channelSignals,
+      channelSignalSampleRate: scopeRate,
       channelLabels
     };
   }
@@ -285,16 +345,23 @@ export async function renderSongSnapshotOffline(
     : [[]];
   const secPerRow = 60 / Math.max(30, snapshot.bpm || 125) / 4;
   const samplesPerRow = Math.max(128, Math.round(secPerRow * sampleRate));
-  const totalSequenceRows = Math.max(64, patterns.length * 64);
-  const fullDur = (totalSequenceRows * samplesPerRow) / sampleRate;
+  const totalSequenceRows = countSnapshotPatternRows(patterns);
+  const patternDur = (totalSequenceRows * samplesPerRow) / sampleRate;
+  const fullDur = snapshot.knownDurationSeconds && snapshot.knownDurationSeconds > patternDur
+    ? snapshot.knownDurationSeconds
+    : patternDur;
   const finalDur = targetDurationSeconds > 0
-    ? Math.max(0.5, Math.min(600, targetDurationSeconds))
-    : Math.max(1, Math.min(600, fullDur + 0.5));
+    ? Math.max(0.5, targetDurationSeconds)
+    : Math.max(1, fullDur + 0.5);
   const totalSamples = Math.floor(finalDur * sampleRate);
+
+  const scopeStride = getScopeStrideForDuration(finalDur, includeChannelSignals);
+  const scopeRate = scopeStride > 0 ? sampleRate / scopeStride : sampleRate;
+  const scopeSamples = scopeStride > 0 ? Math.max(1, Math.ceil(totalSamples / scopeStride)) : 0;
 
   const outL = new Float32Array(totalSamples);
   const outR = new Float32Array(totalSamples);
-  const channelSignals = Array.from({ length: 16 }, () => new Float32Array(totalSamples));
+  const channelSignals = Array.from({ length: 16 }, () => new Float32Array(scopeSamples));
 
   for (let ch = 0; ch < 16; ch++) {
     const chMeta = snapshot.channels[ch];
@@ -364,12 +431,20 @@ export async function renderSongSnapshotOffline(
       outR[offset + i] = blockR[i];
     }
 
-    for (let c = 0; c < 16; c++) {
-      const dst = channelSignals[c];
-      const chL = channelOutputs[c][0];
-      const chR = channelOutputs[c][1];
-      for (let i = 0; i < count; i++) {
-        dst[offset + i] = (chL[i] + chR[i]) * 0.5;
+    if (scopeStride > 0) {
+      for (let c = 0; c < 16; c++) {
+        const dst = channelSignals[c];
+        const chL = channelOutputs[c][0];
+        const chR = channelOutputs[c][1];
+        for (let i = 0; i < count; i++) {
+          const absIdx = offset + i;
+          if (absIdx % scopeStride === 0) {
+            const si = (absIdx / scopeStride) | 0;
+            if (si < scopeSamples) {
+              dst[si] = (chL[i] + chR[i]) * 0.5;
+            }
+          }
+        }
       }
     }
 
@@ -397,6 +472,7 @@ export async function renderSongSnapshotOffline(
     sampleRate,
     durationSeconds: finalDur,
     channelSignals,
+    channelSignalSampleRate: scopeRate,
     channelLabels
   };
 }
@@ -870,7 +946,8 @@ export async function exportSnapshotToAudioFile(
     snapshot,
     0,
     (pct, stage) => onProgress?.(Math.round(pct * 0.6), stage),
-    signal
+    signal,
+    false
   );
 
   let blob: Blob;

@@ -65,6 +65,7 @@ export interface LiveTrackerRecorderState {
   bpm: number;
   baseSongBpm?: number;
   trackTitle?: string | null;
+  knownDurationSeconds?: number | null;
   isPlaying: boolean;
   loadedAudioBuffer?: AudioBuffer | null;
   loadedMidiBuffer?: ArrayBuffer | null;
@@ -195,10 +196,15 @@ class VideoRecorderService {
       bpm: ls.bpm || 125,
       baseSongBpm: ls.baseSongBpm || ls.bpm || 125,
       trackTitle: ls.trackTitle,
+      knownDurationSeconds: ls.knownDurationSeconds ?? null,
       loadedAudioBuffer: ls.loadedAudioBuffer || null,
       loadedMidiBuffer: ls.loadedMidiBuffer ? ls.loadedMidiBuffer.slice(0) : null,
       soundBankBuffer: WorkletSynthBridge.getActiveSoundBankBuffer()
     };
+  }
+
+  public getEstimatedSongDurationSeconds(): number {
+    return estimateSnapshotDurationSeconds(this.getCurrentSongSnapshot());
   }
 
   public isRecording(): boolean {
@@ -291,6 +297,7 @@ class VideoRecorderService {
           bpm: options.liveState.bpm || 125,
           baseSongBpm: options.liveState.baseSongBpm || options.liveState.bpm || 125,
           trackTitle: options.liveState.trackTitle,
+          knownDurationSeconds: options.liveState.knownDurationSeconds ?? null,
           loadedAudioBuffer: options.liveState.loadedAudioBuffer || null,
           loadedMidiBuffer: options.liveState.loadedMidiBuffer ? options.liveState.loadedMidiBuffer.slice(0) : null,
           soundBankBuffer: WorkletSynthBridge.getActiveSoundBankBuffer()
@@ -298,9 +305,9 @@ class VideoRecorderService {
       : this.getCurrentSongSnapshot();
 
     const estDur = estimateSnapshotDurationSeconds(snapshot);
-    const exportDur = options.targetDurationSeconds && options.targetDurationSeconds > 0
-      ? options.targetDurationSeconds
-      : Math.min(120, Math.max(4, estDur));
+    const isFullSong = !options.targetDurationSeconds || options.targetDurationSeconds <= 0;
+    const requestedRenderDur = isFullSong ? 0 : options.targetDurationSeconds!;
+    const exportDur = isFullSong ? Math.max(1, estDur) : options.targetDurationSeconds!;
 
     this.bgAbortController = new AbortController();
     const signal = this.bgAbortController.signal;
@@ -325,14 +332,17 @@ class VideoRecorderService {
       // 1. Offline Audio + 16-Channel Signal Snapshot Rendering (100% separate from live playback)
       const renderedAudio = await renderSongSnapshotOffline(
         snapshot,
-        exportDur,
+        requestedRenderDur,
         (pct, stage) => {
           this.bgProgressPercent = Math.max(1, Math.min(28, Math.round(pct * 0.28)));
           this.stageLabel = stage;
           this.notifyStatus();
         },
-        signal
+        signal,
+        true
       );
+      this.targetDuration = renderedAudio.durationSeconds;
+      this.notifyStatus();
 
       if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
 
@@ -366,7 +376,7 @@ class VideoRecorderService {
 
       // 3. Negotiate AudioEncoder codec (AAC / Opus for MP4, Opus for WebM)
       const audioNeg = await this.negotiateAudioCodec(format);
-      const audioPcm = audioNeg
+      let audioPcm: { left: Float32Array; right: Float32Array } | null = audioNeg
         ? resampleStereoPcm(
             renderedAudio.left,
             renderedAudio.right,
@@ -469,6 +479,10 @@ class VideoRecorderService {
         await audioEncoder.flush();
         audioEncoder.close();
       }
+      // Free full-rate stereo PCM buffers immediately once encoded into the muxer
+      audioPcm = null;
+      renderedAudio.left = new Float32Array(0);
+      renderedAudio.right = new Float32Array(0);
 
       // 6. Setup Detached Offline Render Canvas (vector-scaled to requested resolution up to 8K)
       const canvas = document.createElement('canvas');
@@ -515,7 +529,9 @@ class VideoRecorderService {
         if (encoderErr) throw encoderErr;
 
         const tSec = frameIdx / fps;
-        const songRatio = Math.min(0.9999, (tSec % songEstDur) / songEstDur);
+        const songRatio = isFullSong
+          ? Math.min(0.9999, tSec / songEstDur)
+          : Math.min(0.9999, (tSec % songEstDur) / songEstDur);
         const globalRow = Math.floor(songRatio * songTotalRows);
         const curPatIdx = Math.floor(globalRow / 64) % Math.max(1, snapshot.songPatterns?.length || 1);
         const curRowIdx = globalRow % 64;
@@ -545,7 +561,7 @@ class VideoRecorderService {
 
         // Backpressure control & UI yield so main app/audio keeps running smoothly in foreground
         if (videoEncoder.encodeQueueSize > 12) {
-          while (videoEncoder.encodeQueueSize > 6 && !signal.aborted) {
+          while (videoEncoder.encodeQueueSize > 6 && !signal.aborted && !encoderErr) {
             await yieldBackground();
           }
         } else if (frameIdx % Math.max(2, Math.min(12, Math.round(fps / 15))) === 0) {
@@ -733,12 +749,16 @@ class VideoRecorderService {
       const quality = options.quality || '720p';
       const qSpec = VIDEO_QUALITY_PRESETS[quality] || VIDEO_QUALITY_PRESETS['720p'];
 
+      const snapshotForDur = this.getCurrentSongSnapshot();
+      const estFullDur = estimateSnapshotDurationSeconds(snapshotForDur);
+      const isFullSongCapture = !options.targetDurationSeconds || options.targetDurationSeconds <= 0;
+
       this.currentFormat = format;
       this.currentFps = fps;
       this.currentQuality = quality;
       this.resolutionLabel = `${qSpec.width}x${qSpec.height}`;
       this.stageLabel = 'Live capture recording';
-      this.targetDuration = options.targetDurationSeconds || 0;
+      this.targetDuration = isFullSongCapture ? estFullDur : options.targetDurationSeconds!;
       this.onCompleteCallback = options.onComplete;
       this.onAutoStopCallback = options.onAutoStop;
       const activePreset = options.activePreset || this.liveState.oscPreset || 'protracker';
@@ -825,11 +845,24 @@ class VideoRecorderService {
       const scaleX = qSpec.width / logicalW;
       const scaleY = qSpec.height / logicalH;
       const snapshot = this.getCurrentSongSnapshot();
+      let sawLivePlayback = false;
 
       const drawLoop = () => {
         if (!this.isRecordingInternal || !ctx || !this.recordingCanvas) return;
         const elapsedSecs = (Date.now() - this.startTime) / 1000;
-        if (this.targetDuration > 0 && elapsedSecs >= this.targetDuration) {
+        const currentlyPlaying =
+          this.liveState.isPlaying ||
+          isMidiPlaying() ||
+          SpessaSynth.isMidiPlaying() ||
+          WebScope.isDirectAudioPlaying() ||
+          getDirectAudioProgress().playing;
+        if (currentlyPlaying) {
+          sawLivePlayback = true;
+        }
+        if (
+          (this.targetDuration > 0 && elapsedSecs >= this.targetDuration) ||
+          (isFullSongCapture && sawLivePlayback && !currentlyPlaying && elapsedSecs > 1.0)
+        ) {
           this.onAutoStopCallback?.();
           this.stopRecording();
           return;
@@ -1030,7 +1063,11 @@ class VideoRecorderService {
 
     ctx.fillStyle = '#fafafa';
     ctx.font = 'bold 11px monospace';
-    const targetStr = targetDur > 0 ? ` / ${Math.round(targetDur)}s` : '';
+    const tMins = Math.floor(targetDur / 60);
+    const tSecs = Math.floor(targetDur % 60);
+    const targetStr = targetDur > 0
+      ? ` / ${tMins.toString().padStart(2, '0')}:${tSecs.toString().padStart(2, '0')}`
+      : '';
     ctx.fillText(`REC ${timeStr}${targetStr} · ${fpsLabel}`, 32, 23);
 
     const title = (snapshot.trackTitle || 'Aria48 Sequence').slice(0, 34);
@@ -1327,7 +1364,7 @@ class VideoRecorderService {
             scopeW,
             scopeH,
             offlineAudio.channelSignals[idx],
-            offlineAudio.sampleRate,
+            offlineAudio.channelSignalSampleRate || offlineAudio.sampleRate,
             elapsedSecs,
             Boolean(chMeta?.mute),
             amplifier,
@@ -1413,8 +1450,11 @@ class VideoRecorderService {
 
     if (signal && signal.length > 0 && !isMuted) {
       const centerSample = Math.floor(elapsedSecs * sampleRate);
-      const winLen = 768;
-      const baseStart = Math.max(0, Math.min(signal.length - winLen, centerSample - 256));
+      const winLen = Math.max(64, Math.round(sampleRate * 0.018));
+      const lookback = Math.max(16, Math.round(sampleRate * 0.006));
+      const searchSpan = Math.max(32, Math.round(sampleRate * 0.009));
+      const targetDraw = Math.max(48, Math.round(sampleRate * 0.009));
+      const baseStart = Math.max(0, Math.min(Math.max(0, signal.length - winLen), centerSample - lookback));
       const scanEnd = Math.min(signal.length, baseStart + winLen);
       for (let i = baseStart; i < scanEnd; i++) {
         const av = Math.abs(signal[i]);
@@ -1425,7 +1465,7 @@ class VideoRecorderService {
         hasActiveSignal = true;
         // Rising zero-crossing trigger lock for stable CRT trace
         let trig = baseStart;
-        const searchEnd = Math.min(signal.length - 1, baseStart + 384);
+        const searchEnd = Math.min(signal.length - 1, baseStart + searchSpan);
         const trigThresh = Math.min(0.008, peak * 0.15);
         for (let i = baseStart + 1; i < searchEnd; i++) {
           if (signal[i - 1] <= 0 && signal[i] > trigThresh) {
@@ -1434,7 +1474,7 @@ class VideoRecorderService {
           }
         }
 
-        const drawSamples = Math.min(384, signal.length - trig);
+        const drawSamples = Math.min(targetDraw, signal.length - trig);
         const autoBoost = peak < 0.08 ? 2.4 : peak < 0.25 ? 1.8 : 1.35;
         const effectiveGain = autoBoost * Math.max(0.2, amplifier);
 

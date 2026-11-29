@@ -381,6 +381,23 @@ class SpessaSynthEngine {
     return this.channelStates;
   }
 
+  public getActiveNotesPerChannel(): number[] {
+    const out = new Array<number>(16).fill(-1);
+    const nowTime = this.audioCtx?.currentTime ?? 0;
+    for (let ch = 0; ch < 16; ch++) {
+      const list = this.activeOscillators[ch];
+      if (!list || list.length === 0) continue;
+      for (let i = list.length - 1; i >= 0; i--) {
+        const rec = list[i];
+        if (!rec.isDisposed && !rec.hasScheduledStop && (!this.audioCtx || rec.startTime <= nowTime + 0.05)) {
+          out[ch] = rec.baseNote;
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
   public isChannelMuted(channel: number): boolean {
     const ch = Math.max(0, Math.min(15, channel));
     return Boolean(this.channelStates[ch]?.isMuted);

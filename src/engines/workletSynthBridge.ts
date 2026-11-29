@@ -421,6 +421,18 @@ class WorkletSynthController {
     };
   }
 
+  public getActiveNotesPerChannel(limit = 16): number[] {
+    const maxCh = Math.max(1, Math.min(48, Math.floor(limit)));
+    const out = new Array<number>(maxCh).fill(-1);
+    for (let ch = 0; ch < maxCh; ch++) {
+      const notes = this.channelStates[ch]?.activeNotes;
+      if (notes && notes.length > 0 && !this.channelStates[ch]?.isMuted) {
+        out[ch] = notes[notes.length - 1];
+      }
+    }
+    return out;
+  }
+
   public getChannelAnalyser(channelIndex: number): AnalyserNode | null {
     const idx = Math.max(0, Math.min(15, Math.floor(channelIndex)));
     return this.channelAnalysers[idx] || null;

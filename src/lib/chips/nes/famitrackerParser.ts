@@ -316,6 +316,7 @@ export function parseFamiTrackerBinary(
   let expansionMask = 0;
   let machine: NesMachineStandard = 'NTSC';
   let engineSpeedHz = 0;
+  let speedSplitPoint = 32;
   let vibratoStyle = 1;
   let n163Channels = 1;
   let parsedChannelsCount = 5;
@@ -457,7 +458,10 @@ export function parseFamiTrackerBinary(
               n163Channels = Math.max(1, Math.min(8, cur.u32Read() || 1));
             }
             if (blockVersion >= 6) {
-              cur.u32Read(); // speed split point
+              const ssp = cur.u32Read();
+              if (ssp > 0 && ssp <= 255) {
+                speedSplitPoint = ssp;
+              }
             }
           }
           parseNotes.push(
@@ -931,6 +935,7 @@ export function parseFamiTrackerBinary(
     copyright,
     machine,
     engineSpeedHz,
+    speedSplitPoint,
     vibratoStyle,
     expansionMask,
     expansions,
