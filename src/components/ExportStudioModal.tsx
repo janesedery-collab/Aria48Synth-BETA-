@@ -125,6 +125,15 @@ export default function ExportStudioModal({
     };
   }, []);
 
+  const estimatedFullDuration = useMemo(() => {
+    if (!isOpen) return 0;
+    try {
+      return VideoRecorder.getEstimatedSongDurationSeconds();
+    } catch {
+      return 0;
+    }
+  }, [isOpen, songPatterns, bpm, trackTitle, channels, sequenceMeta]);
+
   if (!isOpen) return null;
 
   const handleChiptuneModeSelect = (modeId: string) => {
@@ -255,11 +264,6 @@ export default function ExportStudioModal({
     const sec = total % 60;
     return `${m}:${sec.toString().padStart(2, '0')}`;
   };
-
-  const estimatedFullDuration = useMemo(
-    () => VideoRecorder.getEstimatedSongDurationSeconds(),
-    [isOpen, songPatterns, bpm, trackTitle, channels, sequenceMeta]
-  );
 
   const isBusyVideo = videoStatus.isRecording || videoStatus.isProcessing || videoStatus.isBackgroundJob;
   const qSpec = VIDEO_QUALITY_PRESETS[selectedQuality];
