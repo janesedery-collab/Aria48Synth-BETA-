@@ -188,9 +188,24 @@ export default function PianoView({
   seekRatio
 }: PianoViewProps) {
   const [lookaheadSec, setLookaheadSec] = useState<number>(2.5);
+  const [slideLineMode, setSlideLineMode] = useState<'curved' | 'smooth'>(() => {
+    try {
+      const saved = localStorage.getItem('aria48_piano_slide_mode');
+      return saved === 'smooth' ? 'smooth' : 'curved';
+    } catch {
+      return 'curved';
+    }
+  });
   const [showScopes, setShowScopes] = useState<boolean>(true);
   const [showDrums, setShowDrums] = useState<boolean>(true);
   const [showKeyLabels, setShowKeyLabels] = useState<boolean>(true);
+
+  const handleSetSlideLineMode = (mode: 'curved' | 'smooth') => {
+    setSlideLineMode(mode);
+    try {
+      localStorage.setItem('aria48_piano_slide_mode', mode);
+    } catch {}
+  };
 
   const canvasContainerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -223,6 +238,7 @@ export default function PianoView({
     liveElapsedSec,
     seekRatio,
     lookaheadSec,
+    slideLineMode,
     showDrums,
     showKeyLabels,
     showScopes,
@@ -247,6 +263,7 @@ export default function PianoView({
       liveElapsedSec,
       seekRatio,
       lookaheadSec,
+      slideLineMode,
       showDrums,
       showKeyLabels,
       showScopes,
@@ -265,6 +282,7 @@ export default function PianoView({
     liveElapsedSec,
     seekRatio,
     lookaheadSec,
+    slideLineMode,
     showDrums,
     showKeyLabels,
     showScopes,
@@ -469,8 +487,12 @@ export default function PianoView({
         const halfW = barW * 0.5;
         const sliding = hasRealPitchSlide(note);
 
-        if (!sliding) {
-          const xCenter = midiToCanvasX(note.midiNote, centers);
+        if (!sliding || st.slideLineMode === 'smooth') {
+          // Straight, non-curved falling bar; when actively sliding in Smooth mode, slide the whole straight bar smoothly across keys
+          const refMidi = sliding
+            ? note.midiNote + getNoteBendAtTime(note, isActiveNow ? curTime : note.startSec)
+            : note.midiNote;
+          const xCenter = midiToCanvasX(refMidi, centers);
           const xLeft = xCenter - halfW;
           const yBottom = hitLineY - (visStart - curTime) * pxPerSec;
           const yTop = hitLineY - (visEnd - curTime) * pxPerSec;
@@ -493,16 +515,23 @@ export default function PianoView({
           ctx.globalAlpha = 1;
 
           if (isActiveNow) {
-            const snapped = Math.max(MIN_PIANO_MIDI, Math.min(MAX_PIANO_MIDI, Math.round(note.midiNote)));
+            const snapped = Math.max(MIN_PIANO_MIDI, Math.min(MAX_PIANO_MIDI, Math.round(refMidi)));
             activeKeyMap.set(snapped, {
               color,
               channel: note.channel,
               exactX: xCenter,
-              isSliding: false
+              isSliding: sliding
             });
+            if (sliding) {
+              slideCursors.push({
+                x: xCenter,
+                color,
+                midiLabel: midiNoteToName(snapped)
+              });
+            }
           }
         } else {
-          // Physically sliding ribbon polygon built from bend trajectory inside [visStart, visEnd]
+          // Curved pitch-bend ribbon mode built from bend trajectory inside [visStart, visEnd]
           const pts: Array<{ t: number; x: number; y: number; midi: number }> = [];
 
           const startMidi = note.midiNote + getNoteBendAtTime(note, visStart);
@@ -534,36 +563,33 @@ export default function PianoView({
             midi: endMidi
           });
 
-          // Filled ribbon polygon tracing bottom->top on left, top->bottom on right
+          // Uniform-thickness curved path with rounded joins so rapid horizontal jumps never collapse into thin wire streaks
           ctx.save();
-          ctx.beginPath();
-          ctx.moveTo(pts[0].x - halfW, pts[0].y);
-          for (let p = 1; p < pts.length; p++) {
-            ctx.lineTo(pts[p].x - halfW, pts[p].y);
-          }
-          for (let p = pts.length - 1; p >= 0; p--) {
-            ctx.lineTo(pts[p].x + halfW, pts[p].y);
-          }
-          ctx.closePath();
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
 
-          ctx.globalAlpha = isActiveNow ? 0.94 : 0.82;
-          ctx.fillStyle = color;
-          ctx.fill();
-
-          ctx.globalAlpha = isActiveNow ? 0.95 : 0.55;
-          ctx.strokeStyle = isActiveNow ? '#ffffff' : 'rgba(255,255,255,0.32)';
-          ctx.lineWidth = isActiveNow ? 1.3 : 0.9;
-          ctx.stroke();
-
-          // Bright center glide trajectory spine
           ctx.beginPath();
           ctx.moveTo(pts[0].x, pts[0].y);
           for (let p = 1; p < pts.length; p++) {
             ctx.lineTo(pts[p].x, pts[p].y);
           }
-          ctx.globalAlpha = 0.55;
+
+          // Crisp outer edge outline
+          ctx.globalAlpha = isActiveNow ? 0.92 : 0.45;
+          ctx.strokeStyle = isActiveNow ? '#ffffff' : 'rgba(255,255,255,0.35)';
+          ctx.lineWidth = barW + 2;
+          ctx.stroke();
+
+          // Filled curved note body
+          ctx.globalAlpha = isActiveNow ? 0.96 : 0.84;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = Math.max(2, barW - 0.5);
+          ctx.stroke();
+
+          // Bright center glide trajectory spine
+          ctx.globalAlpha = 0.48;
           ctx.strokeStyle = '#ffffff';
-          ctx.lineWidth = 1.4;
+          ctx.lineWidth = 1.3;
           ctx.stroke();
           ctx.restore();
 
@@ -845,6 +871,34 @@ export default function PianoView({
         </div>
 
         <div className="flex items-center gap-1.5 flex-wrap">
+          <div
+            className="flex items-center bg-zinc-900/90 border border-zinc-800 rounded-lg p-0.5 text-[10px] font-mono"
+            title="Toggle sliding note line style: Curved pitch-bend ribbons or Smooth straight sliding bars"
+          >
+            <button
+              id="piano-slide-mode-curved"
+              onClick={() => handleSetSlideLineMode('curved')}
+              className={`px-2 py-1 rounded-md transition cursor-pointer whitespace-nowrap ${
+                slideLineMode === 'curved'
+                  ? 'bg-amber-500/20 text-amber-300 font-bold'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Curved
+            </button>
+            <button
+              id="piano-slide-mode-smooth"
+              onClick={() => handleSetSlideLineMode('smooth')}
+              className={`px-2 py-1 rounded-md transition cursor-pointer whitespace-nowrap ${
+                slideLineMode === 'smooth'
+                  ? 'bg-cyan-500/20 text-cyan-300 font-bold'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Smooth
+            </button>
+          </div>
+
           <div className="flex items-center bg-zinc-900/90 border border-zinc-800 rounded-lg p-0.5 text-[10px] font-mono">
             {[
               { label: 'Fast', val: 1.5 },
