@@ -17,6 +17,7 @@ import FileConverterUI from './components/FileConverterUI';
 import HardwareConnectionScript from './components/HardwareConnectionScript';
 import ChiptuneRevolutionsHub from './components/ChiptuneRevolutionsHub';
 import ShareApkModal from './components/ShareApkModal';
+import PianoView from './components/PianoView';
 import { 
   playNote, 
   stopChannelSound,
@@ -1219,6 +1220,21 @@ export default function App() {
               disabled={driveMode} 
             />
             <NavBtn 
+              icon={<PianoIcon />} 
+              tab="piano" 
+              active={activeTab} 
+              setTab={setActiveTab} 
+              label="Piano View" 
+              disabled={driveMode} 
+            />
+            <NavBtn 
+              icon={<Settings />} 
+              tab="mixer" 
+              active={activeTab} 
+              setTab={setActiveTab} 
+              label="EQ & FX" 
+            />
+            <NavBtn 
               icon={<Cpu />} 
               tab="chips" 
               active={activeTab} 
@@ -1233,13 +1249,6 @@ export default function App() {
               setTab={setActiveTab} 
               label="Furnace" 
               disabled={driveMode} 
-            />
-            <NavBtn 
-              icon={<Settings />} 
-              tab="mixer" 
-              active={activeTab} 
-              setTab={setActiveTab} 
-              label="EQ & FX" 
             />
             <NavBtn 
               icon={<FileAudio />} 
@@ -1263,7 +1272,7 @@ export default function App() {
               active={activeTab} 
               setTab={setActiveTab} 
               label="CR Hub" 
-              disabled={driveMode}
+              disabled={driveMode} 
             />
           </div>
 
@@ -1358,6 +1367,27 @@ export default function App() {
                       rawFurnaceBuffer
                     );
                   }}
+                />
+              )}
+              {activeTab === 'piano' && (
+                <PianoView
+                  isPlaying={isPlaying}
+                  setIsPlaying={setIsPlaying}
+                  bpm={bpm}
+                  baseSongBpm={baseSongBpm}
+                  songPatterns={songPatterns}
+                  currentPatternIndex={currentPatternIndex}
+                  activeRow={activeRow}
+                  channels={channels}
+                  setChannels={setChannels}
+                  trackTitle={trackTitle}
+                  trackChipType={trackChipType}
+                  loadedMidiBuffer={loadedMidiBuffer}
+                  loadedMidiFileName={loadedMidiFileName}
+                  loadedFurBuffer={loadedFurBuffer}
+                  loadedFtmDiverted={loadedFtmDiverted}
+                  liveElapsedSec={liveElapsedSec ?? 0}
+                  seekRatio={pendingSeekRatioRef.current}
                 />
               )}
               {activeTab === 'chips' && (
@@ -1473,8 +1503,16 @@ function NavBtn({ icon, tab, active, setTab, label, disabled = false, glow = fal
       }`}
       title={label}
     >
-      {React.cloneElement(icon as React.ReactElement, { size: 16 })}
-      <span className="text-[8px] uppercase tracking-wider font-semibold truncate max-w-[50px]">{label}</span>
+      {React.cloneElement(icon as React.ReactElement<{ size?: number }>, { size: 16 })}
+      <span
+        className={`uppercase font-semibold whitespace-nowrap text-center leading-tight ${
+          label.length > 8
+            ? 'text-[7px] tracking-tight max-w-[54px]'
+            : 'text-[8px] tracking-wider truncate max-w-[50px]'
+        }`}
+      >
+        {label}
+      </span>
       {glow && (
         <span className="absolute -top-0.5 -right-0.5 flex h-1.5 w-1.5">
           <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
@@ -1482,5 +1520,29 @@ function NavBtn({ icon, tab, active, setTab, label, disabled = false, glow = fal
         </span>
       )}
     </button>
+  );
+}
+
+function PianoIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.85}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="2" y="4" width="20" height="16" rx="2" />
+      <path d="M7 14v6" />
+      <path d="M12 14v6" />
+      <path d="M17 14v6" />
+      <path d="M5.5 4v10h3V4" fill="currentColor" stroke="none" />
+      <path d="M10.5 4v10h3V4" fill="currentColor" stroke="none" />
+      <path d="M15.5 4v10h3V4" fill="currentColor" stroke="none" />
+    </svg>
   );
 }
