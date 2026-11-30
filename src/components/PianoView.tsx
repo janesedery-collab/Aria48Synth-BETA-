@@ -191,9 +191,9 @@ export default function PianoView({
   const [slideLineMode, setSlideLineMode] = useState<'curved' | 'smooth'>(() => {
     try {
       const saved = localStorage.getItem('aria48_piano_slide_mode');
-      return saved === 'smooth' ? 'smooth' : 'curved';
+      return saved === 'curved' ? 'curved' : 'smooth';
     } catch {
-      return 'curved';
+      return 'smooth';
     }
   });
   const [showScopes, setShowScopes] = useState<boolean>(true);
