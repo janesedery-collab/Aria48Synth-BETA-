@@ -105,8 +105,12 @@ export default function TimeBar({
     onSeekAudio?.(targetSeconds);
   }, [totalRows, rowsPerPattern, setCurrentPatternIndex, setActiveRow, setPatterns, songPatterns, totalSeconds, onSeekAudio, onSeekPosition]);
 
-  const handleScrubberMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handleScrubberPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     unlockAudioContextSync();
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
     setIsScrubbing(true);
     updateScrubPosition(e.clientX);
   };
@@ -120,28 +124,30 @@ export default function TimeBar({
   };
 
   useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
+    const handlePointerMove = (e: PointerEvent) => {
       if (isScrubbing) {
         updateScrubPosition(e.clientX);
       }
     };
-    const handleMouseUp = () => {
+    const handlePointerUp = () => {
       if (isScrubbing) {
         setIsScrubbing(false);
       }
     };
 
     if (isScrubbing) {
-      window.addEventListener('mousemove', handleMouseMove);
-      window.addEventListener('mouseup', handleMouseUp);
+      window.addEventListener('pointermove', handlePointerMove);
+      window.addEventListener('pointerup', handlePointerUp);
+      window.addEventListener('pointercancel', handlePointerUp);
     }
     return () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
     };
   }, [isScrubbing]);
 
-  const handleScrubberHover = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handleScrubberHover = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!scrubberRef.current) return;
     const rect = scrubberRef.current.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
@@ -414,10 +420,10 @@ export default function TimeBar({
       <div className="relative">
         <div
           ref={scrubberRef}
-          onMouseDown={handleScrubberMouseDown}
-          onMouseMove={handleScrubberHover}
-          onMouseLeave={() => setHoverInfo(null)}
-          className="relative h-4 bg-zinc-900/90 border border-zinc-800 hover:border-zinc-700 rounded-md cursor-pointer overflow-hidden flex items-center group transition"
+          onPointerDown={handleScrubberPointerDown}
+          onPointerMove={handleScrubberHover}
+          onPointerLeave={() => setHoverInfo(null)}
+          className="relative h-5 sm:h-4 bg-zinc-900/90 border border-zinc-800 hover:border-zinc-700 rounded-md cursor-pointer overflow-hidden flex items-center group transition touch-none"
           title="Click or drag to scrub timeline and seek between patterns and rows"
         >
           {/* Pattern Block Division Lines */}

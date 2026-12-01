@@ -8,6 +8,12 @@
 html, body {
   touch-action: manipulation;
   overflow-anchor: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button, [role="button"], a, input, select, textarea, label, summary, [data-clickable] {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
 
 /* Apply Android default font (Roboto) globally to all text and interface widgets */

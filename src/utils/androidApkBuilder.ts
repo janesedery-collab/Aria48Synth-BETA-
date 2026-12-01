@@ -712,11 +712,20 @@ export function buildClassesDex(packageName: string): Uint8Array {
     'openFileChooser',
     'parseResult',
     'put',
+    'requestFocus',
+    'setAllowContentAccess',
     'setAllowFileAccess',
+    'setBuiltInZoomControls',
+    'setClickable',
     'setContentView',
+    'setDatabaseEnabled',
     'setDomStorageEnabled',
+    'setFocusable',
+    'setFocusableInTouchMode',
+    'setJavaScriptCanOpenWindowsAutomatically',
     'setJavaScriptEnabled',
     'setMediaPlaybackRequiresUserGesture',
+    'setSupportZoom',
     'setType',
     'setVolumeControlStream',
     'setWebChromeClient',
@@ -895,16 +904,25 @@ export function buildClassesDex(packageName: string): Uint8Array {
     { cls: 'Landroid/content/res/AssetManager;', name: 'open', ret: 'Ljava/io/InputStream;', params: ['Ljava/lang/String;'] },
     { cls: 'Landroid/net/Uri;', name: 'getHost', ret: 'Ljava/lang/String;', params: [] },
     { cls: 'Landroid/net/Uri;', name: 'getPath', ret: 'Ljava/lang/String;', params: [] },
+    { cls: 'Landroid/view/View;', name: 'requestFocus', ret: 'Z', params: [] },
+    { cls: 'Landroid/view/View;', name: 'setClickable', ret: 'V', params: ['Z'] },
+    { cls: 'Landroid/view/View;', name: 'setFocusable', ret: 'V', params: ['Z'] },
+    { cls: 'Landroid/view/View;', name: 'setFocusableInTouchMode', ret: 'V', params: ['Z'] },
     { cls: 'Landroid/webkit/ValueCallback;', name: 'onReceiveValue', ret: 'V', params: ['Ljava/lang/Object;'] },
     { cls: 'Landroid/webkit/WebChromeClient$FileChooserParams;', name: 'createIntent', ret: 'Landroid/content/Intent;', params: [] },
     { cls: 'Landroid/webkit/WebChromeClient$FileChooserParams;', name: 'parseResult', ret: '[Landroid/net/Uri;', params: ['I', 'Landroid/content/Intent;'] },
     { cls: 'Landroid/webkit/WebChromeClient;', name: '<init>', ret: 'V', params: [] },
     { cls: 'Landroid/webkit/WebResourceRequest;', name: 'getUrl', ret: 'Landroid/net/Uri;', params: [] },
     { cls: 'Landroid/webkit/WebResourceResponse;', name: '<init>', ret: 'V', params: ['Ljava/lang/String;', 'Ljava/lang/String;', 'I', 'Ljava/lang/String;', 'Ljava/util/Map;', 'Ljava/io/InputStream;'] },
+    { cls: 'Landroid/webkit/WebSettings;', name: 'setAllowContentAccess', ret: 'V', params: ['Z'] },
     { cls: 'Landroid/webkit/WebSettings;', name: 'setAllowFileAccess', ret: 'V', params: ['Z'] },
+    { cls: 'Landroid/webkit/WebSettings;', name: 'setBuiltInZoomControls', ret: 'V', params: ['Z'] },
+    { cls: 'Landroid/webkit/WebSettings;', name: 'setDatabaseEnabled', ret: 'V', params: ['Z'] },
     { cls: 'Landroid/webkit/WebSettings;', name: 'setDomStorageEnabled', ret: 'V', params: ['Z'] },
+    { cls: 'Landroid/webkit/WebSettings;', name: 'setJavaScriptCanOpenWindowsAutomatically', ret: 'V', params: ['Z'] },
     { cls: 'Landroid/webkit/WebSettings;', name: 'setJavaScriptEnabled', ret: 'V', params: ['Z'] },
     { cls: 'Landroid/webkit/WebSettings;', name: 'setMediaPlaybackRequiresUserGesture', ret: 'V', params: ['Z'] },
+    { cls: 'Landroid/webkit/WebSettings;', name: 'setSupportZoom', ret: 'V', params: ['Z'] },
     { cls: 'Landroid/webkit/WebView;', name: '<init>', ret: 'V', params: ['Landroid/content/Context;'] },
     { cls: 'Landroid/webkit/WebView;', name: 'canGoBack', ret: 'Z', params: [] },
     { cls: 'Landroid/webkit/WebView;', name: 'getSettings', ret: 'Landroid/webkit/WebSettings;', params: [] },
@@ -1106,8 +1124,16 @@ export function buildClassesDex(packageName: string): Uint8Array {
   mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/webkit/WebSettings;', 'setJavaScriptEnabled', 'V', ['Z']), [1, 2]);
   mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/webkit/WebSettings;', 'setDomStorageEnabled', 'V', ['Z']), [1, 2]);
   mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/webkit/WebSettings;', 'setAllowFileAccess', 'V', ['Z']), [1, 2]);
+  mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/webkit/WebSettings;', 'setAllowContentAccess', 'V', ['Z']), [1, 2]);
+  mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/webkit/WebSettings;', 'setDatabaseEnabled', 'V', ['Z']), [1, 2]);
+  mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/webkit/WebSettings;', 'setJavaScriptCanOpenWindowsAutomatically', 'V', ['Z']), [1, 2]);
+  mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/view/View;', 'setClickable', 'V', ['Z']), [0, 2]);
+  mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/view/View;', 'setFocusable', 'V', ['Z']), [0, 2]);
+  mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/view/View;', 'setFocusableInTouchMode', 'V', ['Z']), [0, 2]);
   mainOnCreateB.emit((0 << 12) | (2 << 8) | 0x12); // const/4 v2, 0
   mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/webkit/WebSettings;', 'setMediaPlaybackRequiresUserGesture', 'V', ['Z']), [1, 2]);
+  mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/webkit/WebSettings;', 'setSupportZoom', 'V', ['Z']), [1, 2]);
+  mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/webkit/WebSettings;', 'setBuiltInZoomControls', 'V', ['Z']), [1, 2]);
   mainOnCreateB.emit((2 << 8) | 0x22, tIdx(clientClass)); // new-instance v2, OfflineClient
   mainOnCreateB.invoke35c(0x70, mIdx(clientClass, '<init>', 'V', ['Landroid/content/Context;']), [2, 4]);
   mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/webkit/WebView;', 'setWebViewClient', 'V', ['Landroid/webkit/WebViewClient;']), [0, 2]);
@@ -1115,6 +1141,7 @@ export function buildClassesDex(packageName: string): Uint8Array {
   mainOnCreateB.invoke35c(0x70, mIdx(chromeClass, '<init>', 'V', [mainClass]), [2, 4]);
   mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/webkit/WebView;', 'setWebChromeClient', 'V', ['Landroid/webkit/WebChromeClient;']), [0, 2]);
   mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/app/Activity;', 'setContentView', 'V', ['Landroid/view/View;']), [4, 0]);
+  mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/view/View;', 'requestFocus', 'Z', []), [0]);
   mainOnCreateB.emit((2 << 8) | 0x1a, sIdx('https://appassets.androidplatform.net/index.html'));
   mainOnCreateB.invoke35c(0x6e, mIdx('Landroid/webkit/WebView;', 'loadUrl', 'V', ['Ljava/lang/String;']), [0, 2]);
   mainOnCreateB.emit(0x000e);
@@ -1871,8 +1898,8 @@ export async function buildSignedAria48Apk(input: ApkBuildInput): Promise<{
 
   const packageName = input.packageName || 'com.aria48.tracker';
   const appName = input.appName || 'Aria48 Tracker';
-  const versionName = input.versionName || '2.4.0';
-  const versionCode = input.versionCode || 240;
+  const versionName = input.versionName || '2.5.0';
+  const versionCode = input.versionCode || 250;
 
   const iconEntryPath = 'res/mipmap-xxhdpi-v4/ic_launcher.png';
   const manifestXml = buildBinaryAndroidManifest({
