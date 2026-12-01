@@ -12,6 +12,7 @@ import {
   Play,
   Radio,
   RotateCcw,
+  Search,
   Sliders,
   Sparkles,
   Star,
@@ -19,7 +20,8 @@ import {
   Unlock,
   Volume2,
   VolumeX,
-  Waves
+  Waves,
+  X
 } from 'lucide-react';
 import { MIDIPatchFull } from 'spessasynth_core';
 import {
@@ -258,6 +260,7 @@ export default function SpessaMidiMixerPanel({
   );
   const [defaultSoundFontId, setDefaultSoundFontState] = useState<string>(() => getDefaultSoundFontId());
   const [selectedPresetFilter, setSelectedPresetFilter] = useState<'auto' | 'all' | 'melodic' | 'drums'>('auto');
+  const [presetSearchQuery, setPresetSearchQuery] = useState<string>('');
   const [holdPitchWheel, setHoldPitchWheel] = useState<boolean>(false);
   const [systemLog, setSystemLog] = useState<string>(
     WorkletSynthBridge.isReadySync()
@@ -326,6 +329,29 @@ export default function SpessaMidiMixerPanel({
     if (mode === 'drums') return presetList.filter((p) => p.isDrum);
     return presetList.filter((p) => !p.isDrum);
   }, [presetList, selectedPresetFilter, currentCh.isDrum]);
+
+  const filteredPresets = useMemo(() => {
+    const q = presetSearchQuery.trim().toLowerCase();
+    if (!q) return visiblePresets;
+    return visiblePresets.filter((p) => {
+      const msb = p.bankMSB.toString().padStart(3, '0');
+      const lsb = p.bankLSB.toString().padStart(3, '0');
+      const progPad = p.program.toString().padStart(3, '0');
+      const hay = `${msb}:${lsb} p${progPad} p${p.program} ${p.program} ${p.name} ${p.isDrum ? 'drum' : ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [visiblePresets, presetSearchQuery]);
+
+  const filteredDefaultPrograms = useMemo(() => {
+    const q = presetSearchQuery.trim().toLowerCase();
+    return DEFAULT_GM_PROGRAMS
+      .map((name, pIdx) => ({ name, pIdx }))
+      .filter(({ name, pIdx }) => {
+        if (!q) return true;
+        const progPad = pIdx.toString().padStart(3, '0');
+        return `000:000 p${progPad} p${pIdx} ${pIdx} ${name}`.toLowerCase().includes(q);
+      });
+  }, [presetSearchQuery]);
 
   const currentPresetKey = useMemo(() => {
     const match =
@@ -801,36 +827,87 @@ export default function SpessaMidiMixerPanel({
               </div>
             </div>
 
-            {visiblePresets.length > 0 ? (
-              <select
-                id="midi-preset-selector"
-                value={currentPresetKey}
-                onChange={(e) => {
-                  const [msbStr, lsbStr, progStr, drumStr] = e.target.value.split(':');
-                  WorkletSynthBridge.selectPreset(
-                    selectedChannel,
-                    parseInt(msbStr, 10) || 0,
-                    parseInt(lsbStr, 10) || 0,
-                    parseInt(progStr, 10) || 0,
-                    drumStr === '1'
-                  );
+            <div className="relative">
+              <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500 pointer-events-none" />
+              <input
+                id="midi-preset-search"
+                type="text"
+                value={presetSearchQuery}
+                onChange={(e) => setPresetSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && presetSearchQuery) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.nativeEvent.stopImmediatePropagation?.();
+                    setPresetSearchQuery('');
+                  }
                 }}
-                className="w-full bg-black border border-zinc-750 text-cyan-200 rounded-lg p-2 text-[10.5px] font-mono focus:outline-none focus:border-cyan-500 cursor-pointer"
-                size={6}
-              >
-                {visiblePresets.map((p) => {
-                  const key = `${p.bankMSB}:${p.bankLSB}:${p.program}:${p.isDrum ? 1 : 0}`;
-                  const msbLabel = p.bankMSB.toString().padStart(3, '0');
-                  const lsbLabel = p.bankLSB.toString().padStart(3, '0');
-                  const progLabel = p.program.toString().padStart(3, '0');
-                  return (
-                    <option key={key} value={key} className="py-0.5 bg-zinc-950 text-zinc-200">
-                      [{msbLabel}:{lsbLabel} P{progLabel}] {p.isDrum ? '🥁 ' : ''}{p.name}
-                    </option>
-                  );
-                })}
-              </select>
-            ) : (
+                placeholder="Search instruments, presets, or program # (e.g. piano, bass, 048)..."
+                aria-label="Search MIDI instrument presets"
+                className="w-full bg-zinc-950 border border-zinc-800 focus:border-cyan-500 rounded-lg pl-7 pr-20 py-1.5 text-[10.5px] font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none transition"
+              />
+              <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
+                <span className="text-[9px] font-mono tabular-nums text-zinc-500">
+                  {visiblePresets.length > 0
+                    ? `${filteredPresets.length}/${visiblePresets.length}`
+                    : `${filteredDefaultPrograms.length}/${DEFAULT_GM_PROGRAMS.length}`}
+                </span>
+                {presetSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setPresetSearchQuery('')}
+                    aria-label="Clear instrument search"
+                    className="p-0.5 rounded text-zinc-400 hover:text-white hover:bg-zinc-800 transition cursor-pointer"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {visiblePresets.length > 0 ? (
+              filteredPresets.length > 0 ? (
+                <select
+                  id="midi-preset-selector"
+                  value={currentPresetKey}
+                  onChange={(e) => {
+                    const [msbStr, lsbStr, progStr, drumStr] = e.target.value.split(':');
+                    WorkletSynthBridge.selectPreset(
+                      selectedChannel,
+                      parseInt(msbStr, 10) || 0,
+                      parseInt(lsbStr, 10) || 0,
+                      parseInt(progStr, 10) || 0,
+                      drumStr === '1'
+                    );
+                  }}
+                  className="w-full bg-black border border-zinc-750 text-cyan-200 rounded-lg p-2 text-[10.5px] font-mono focus:outline-none focus:border-cyan-500 cursor-pointer"
+                  size={6}
+                >
+                  {filteredPresets.map((p) => {
+                    const key = `${p.bankMSB}:${p.bankLSB}:${p.program}:${p.isDrum ? 1 : 0}`;
+                    const msbLabel = p.bankMSB.toString().padStart(3, '0');
+                    const lsbLabel = p.bankLSB.toString().padStart(3, '0');
+                    const progLabel = p.program.toString().padStart(3, '0');
+                    return (
+                      <option key={key} value={key} className="py-0.5 bg-zinc-950 text-zinc-200">
+                        [{msbLabel}:{lsbLabel} P{progLabel}] {p.isDrum ? '🥁 ' : ''}{p.name}
+                      </option>
+                    );
+                  })}
+                </select>
+              ) : (
+                <div className="w-full bg-black border border-zinc-800 rounded-lg p-4 text-center text-[10.5px] font-mono text-zinc-500">
+                  No instruments matching &ldquo;{presetSearchQuery}&rdquo;{' '}
+                  <button
+                    type="button"
+                    onClick={() => setPresetSearchQuery('')}
+                    className="ml-1.5 text-cyan-400 hover:text-cyan-300 underline cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+              )
+            ) : filteredDefaultPrograms.length > 0 ? (
               <select
                 value={currentCh.program}
                 onChange={(e) =>
@@ -845,12 +922,23 @@ export default function SpessaMidiMixerPanel({
                 className="w-full bg-black border border-zinc-750 text-zinc-200 rounded-lg p-2 text-[10.5px] font-mono focus:outline-none focus:border-cyan-500 cursor-pointer"
                 size={6}
               >
-                {DEFAULT_GM_PROGRAMS.map((name, pIdx) => (
+                {filteredDefaultPrograms.map(({ name, pIdx }) => (
                   <option key={pIdx} value={pIdx} className="py-0.5 bg-zinc-950 text-zinc-200">
                     [000:000 P{pIdx.toString().padStart(3, '0')}] {name}
                   </option>
                 ))}
               </select>
+            ) : (
+              <div className="w-full bg-black border border-zinc-800 rounded-lg p-4 text-center text-[10.5px] font-mono text-zinc-500">
+                No GM instruments matching &ldquo;{presetSearchQuery}&rdquo;{' '}
+                <button
+                  type="button"
+                  onClick={() => setPresetSearchQuery('')}
+                  className="ml-1.5 text-cyan-400 hover:text-cyan-300 underline cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
             )}
 
             {/* PRESET LOCK + DRUMS + MUTE + SOLO + AUDITION */}
