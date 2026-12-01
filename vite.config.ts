@@ -243,6 +243,10 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    build: {
+      target: ['es2022', 'chrome120', 'edge120', 'firefox120', 'safari17.4'],
+      cssTarget: ['chrome120', 'edge120', 'firefox120', 'safari17.4'],
+    },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
