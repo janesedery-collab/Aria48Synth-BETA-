@@ -96,12 +96,12 @@ export default function WasmEngineManagerModal({ isOpen, onClose }: WasmEngineMa
           </button>
         </div>
 
-        {/* 5-Engine MasterAudioRouter Status Grid */}
+        {/* 6-Engine MasterAudioRouter Status Grid */}
         <div>
           <div className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider mb-2">
-            MasterAudioRouter 5-Engine Bus
+            MasterAudioRouter 6-Engine Bus
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
             {busList.map((bus) => (
               <div
                 key={bus.kind}

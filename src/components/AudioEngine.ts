@@ -6,10 +6,11 @@ import { WorkletSynthBridge } from '../engines/workletSynthBridge';
 import { TinyRsidBridge, TINYRSID_ENGINE_ID } from '../engines/tinyRsidBridge';
 import { SunVoxBridge, SUNVOX_ENGINE_ID } from '../engines/sunvoxBridge';
 import { FurnaceBridge, FURNACE_ENGINE_ID } from '../engines/FurnaceBridge';
+import { ImpulseTrackerBridge } from '../engines/ImpulseTrackerBridge';
 import { MasterAudioRouter } from '../engines/MasterAudioRouter';
 import { TinySynthBridge } from '../engines/TinySynthBridge';
 import { SpessaSynthAdapter } from '../engines/SpessaSynthBridge';
-import { onInterpolationModeChange } from '../engines/soundFontInterpolation';
+import { getInterpolationMode, onInterpolationModeChange } from '../engines/soundFontInterpolation';
 import { BasicMIDI } from 'spessasynth_core';
 import { WebScope, WEBSCOPE_ENGINE_ID, WEBSCOPE_PRESETS, frequencyToNoteName, midiNoteToName } from '../engines/webscopeOscilloscope';
 import { getGmProgramForPreset } from '../utils/soundFontEngine';
@@ -29,6 +30,8 @@ export { WorkletSynthBridge };
 export { TinyRsidBridge, TINYRSID_ENGINE_ID };
 export { SunVoxBridge, SUNVOX_ENGINE_ID };
 export { FurnaceBridge, FURNACE_ENGINE_ID };
+export { ImpulseTrackerBridge };
+export const IMPULSE_TRACKER_ENGINE_ID = 'impulse-tracker';
 export { MasterAudioRouter, TinySynthBridge, SpessaSynthAdapter };
 export {
   SpessaSynthCore,
@@ -335,6 +338,7 @@ if (typeof window !== 'undefined') {
   });
   onInterpolationModeChange((mode) => {
     WorkletSynthBridge.setInterpolationMode(mode);
+    ImpulseTrackerBridge.setInterpolationMode(mode);
   });
 }
 
@@ -346,6 +350,7 @@ export const DEFAULT_SOUND_ENGINES: SoundEnginesConfig = {
   tinyRSid: true,
   sunvox: true,
   furnace: true,
+  impulseTracker: true,
 };
 
 let activeEnginesConfig: SoundEnginesConfig = (() => {
@@ -361,6 +366,7 @@ let activeEnginesConfig: SoundEnginesConfig = (() => {
         tinyRSid: typeof parsed.tinyRSid === 'boolean' ? parsed.tinyRSid : DEFAULT_SOUND_ENGINES.tinyRSid,
         sunvox: typeof parsed.sunvox === 'boolean' ? parsed.sunvox : DEFAULT_SOUND_ENGINES.sunvox,
         furnace: typeof parsed.furnace === 'boolean' ? parsed.furnace : DEFAULT_SOUND_ENGINES.furnace,
+        impulseTracker: typeof parsed.impulseTracker === 'boolean' ? parsed.impulseTracker : DEFAULT_SOUND_ENGINES.impulseTracker,
       };
     }
   } catch (e) {}
@@ -371,6 +377,7 @@ if (typeof window !== 'undefined') {
   TinyRsidBridge.setEngineEnabled(activeEnginesConfig.tinyRSid);
   SunVoxBridge.setEngineEnabled(activeEnginesConfig.sunvox);
   FurnaceBridge.setEngineEnabled(activeEnginesConfig.furnace);
+  ImpulseTrackerBridge.setEngineEnabled(activeEnginesConfig.impulseTracker);
 }
 
 const engineChangeListeners: ((config: SoundEnginesConfig) => void)[] = [];
@@ -388,6 +395,7 @@ export function setSoundEnginesConfig(config: Partial<SoundEnginesConfig>) {
     tinyRSid: config.tinyRSid ?? activeEnginesConfig.tinyRSid,
     sunvox: config.sunvox ?? activeEnginesConfig.sunvox,
     furnace: config.furnace ?? activeEnginesConfig.furnace,
+    impulseTracker: config.impulseTracker ?? activeEnginesConfig.impulseTracker,
   };
   
   if (tinySynthMasterGain && audioCtx) {
@@ -404,12 +412,14 @@ export function setSoundEnginesConfig(config: Partial<SoundEnginesConfig>) {
   TinyRsidBridge.setEngineEnabled(activeEnginesConfig.tinyRSid);
   SunVoxBridge.setEngineEnabled(activeEnginesConfig.sunvox);
   FurnaceBridge.setEngineEnabled(activeEnginesConfig.furnace);
+  ImpulseTrackerBridge.setEngineEnabled(activeEnginesConfig.impulseTracker);
   TinySynthBridge.setEnabled(activeEnginesConfig.tinySynth);
   MasterAudioRouter.setEngineEnabled('FURNACE', activeEnginesConfig.furnace);
   MasterAudioRouter.setEngineEnabled('TINYSYNTH', activeEnginesConfig.tinySynth);
   MasterAudioRouter.setEngineEnabled('SF2/SFE', activeEnginesConfig.spessaSynth || activeEnginesConfig.spessaSynthCore);
   MasterAudioRouter.setEngineEnabled('TINYRSID', activeEnginesConfig.tinyRSid);
   MasterAudioRouter.setEngineEnabled('SUNVOX', activeEnginesConfig.sunvox);
+  MasterAudioRouter.setEngineEnabled('IMPULSE', activeEnginesConfig.impulseTracker);
 
   if (!activeEnginesConfig.syntheticOsc) {
     activeSyntheticVoices.forEach(v => { try { v.stop(); } catch(e) {} });
@@ -493,6 +503,7 @@ const scheduledForwardTimers = new Set<ReturnType<typeof setTimeout>>();
 const scheduledNoteOffTimers = new Set<ReturnType<typeof setTimeout>>();
 const furChannelLastInst = new Map<number, number>();
 const furChannelOffTimers = new Map<number, ReturnType<typeof setTimeout>>();
+const itChannelOffTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const liveMidiChannelNotes: number[][] = Array.from({ length: 16 }, () => []);
 
 function recordLiveChannelNoteOn(ch0to15: number, midiNote: number) {
@@ -539,6 +550,20 @@ export function getLiveEngineChannelNotes(maxChannels = 16): Array<string | null
         const fromMidi = midiNoteToName(fn.midiNote);
         out[ch] = fromHz !== '---' ? fromHz : fromMidi !== '---' ? fromMidi : null;
       }
+    }
+  }
+
+  // 1b. Impulse Tracker Mixer active channel voices
+  const itState = ImpulseTrackerBridge.getState();
+  if (activeEnginesConfig.impulseTracker && (itState.isLoaded || itState.isPlaying)) {
+    const itNotes = ImpulseTrackerBridge.getChannelNoteStates();
+    for (let ch = 0; ch < count && ch < itNotes.length; ch++) {
+      if (out[ch]) continue;
+      const itn = itNotes[ch];
+      if (!itn || itn.midiNote < 0) continue;
+      const fromHz = itn.freq > 0 ? frequencyToNoteName(itn.freq) : '---';
+      const fromMidi = midiNoteToName(itn.midiNote);
+      out[ch] = fromHz !== '---' ? fromHz : fromMidi !== '---' ? fromMidi : null;
     }
   }
 
@@ -597,6 +622,8 @@ function cancelAllScheduledNotesAndSilence(options?: { keepMidiPlayingFlag?: boo
   furChannelOffTimers.forEach((timerId) => clearTimeout(timerId));
   furChannelOffTimers.clear();
   furChannelLastInst.clear();
+  itChannelOffTimers.forEach((timerId) => clearTimeout(timerId));
+  itChannelOffTimers.clear();
 
   tsLastNoteAt.fill(0);
   tinySynthParallelMode = false;
@@ -679,6 +706,7 @@ export function syncChannelMuteSolo(channels: Channel[]) {
   TinyRsidBridge.syncChannelStates(channels);
   SunVoxBridge.syncChannelStates(channels);
   FurnaceBridge.syncChannelStates(channels);
+  ImpulseTrackerBridge.syncChannelStates(channels);
 }
 
 /**
@@ -931,6 +959,7 @@ export function getAudioContext(): AudioContext | null {
       MasterAudioRouter.setEngineEnabled('SF2/SFE', activeEnginesConfig.spessaSynth || activeEnginesConfig.spessaSynthCore);
       MasterAudioRouter.setEngineEnabled('TINYRSID', activeEnginesConfig.tinyRSid);
       MasterAudioRouter.setEngineEnabled('SUNVOX', activeEnginesConfig.sunvox);
+      MasterAudioRouter.setEngineEnabled('IMPULSE', activeEnginesConfig.impulseTracker);
       SpessaSynth.init(audioCtx);
       void WorkletSynthBridge.init(audioCtx);
       initTinySynth(audioCtx);
@@ -1257,6 +1286,7 @@ export function playMidiBuffer(
     SunVoxBridge.stop();
     TinyRsidBridge.stop();
     FurnaceBridge.pause();
+    ImpulseTrackerBridge.pause();
     stopMidiPlayback();
     stopDirectAudio();
 
@@ -1641,6 +1671,8 @@ export function playNote(
 
     if (targetEngine === 'FURNACE' || targetEngine === 'TINYRSID') {
       if (FurnaceBridge.isChannelMuted(workletChIdx)) return;
+    } else if (targetEngine === 'IMPULSE') {
+      if (!activeEnginesConfig.impulseTracker || ImpulseTrackerBridge.isChannelMuted(workletChIdx)) return;
     } else if (SpessaSynth.isChannelMuted(chIdx) || WorkletSynthBridge.isChannelMuted(workletChIdx)) {
       return;
     }
@@ -1660,6 +1692,30 @@ export function playNote(
       recordLiveChannelNoteOff(chIdx, midiNum);
     }, durMs);
     scheduledNoteOffTimers.add(liveClearTimer);
+
+    // Impulse Tracker AudioWorklet note auditioning
+    if (targetEngine === 'IMPULSE') {
+      const itCh = Math.max(0, Math.min(63, channelId - 1));
+      const itInst = typeof instrumentIndex === 'number' && !Number.isNaN(instrumentIndex) && instrumentIndex > 0 ? instrumentIndex : 1;
+      const prevItTimer = itChannelOffTimers.get(itCh);
+      if (prevItTimer !== undefined) {
+        clearTimeout(prevItTimer);
+        scheduledNoteOffTimers.delete(prevItTimer);
+        itChannelOffTimers.delete(itCh);
+      }
+      ImpulseTrackerBridge.noteOn(itCh, midiNum, volNorm, itInst);
+      const itOffTimer = setTimeout(() => {
+        scheduledNoteOffTimers.delete(itOffTimer);
+        if (itChannelOffTimers.get(itCh) === itOffTimer) {
+          itChannelOffTimers.delete(itCh);
+        }
+        if (noteGen !== midiPlaybackGeneration) return;
+        ImpulseTrackerBridge.noteOff(itCh);
+      }, durMs);
+      itChannelOffTimers.set(itCh, itOffTimer);
+      scheduledNoteOffTimers.add(itOffTimer);
+      return;
+    }
 
     // Strict Furnace WASM / retro-chip isolation:
     // Never replace Furnace's retro sound chips with generic Web Audio OscillatorNode fallbacks!
@@ -1759,7 +1815,14 @@ export function stopChannelSound(channelId: number) {
     scheduledNoteOffTimers.delete(pendingFurOff);
     furChannelOffTimers.delete(workletChIdx);
   }
+  const pendingItOff = itChannelOffTimers.get(workletChIdx);
+  if (pendingItOff !== undefined) {
+    clearTimeout(pendingItOff);
+    scheduledNoteOffTimers.delete(pendingItOff);
+    itChannelOffTimers.delete(workletChIdx);
+  }
   FurnaceBridge.noteOff(workletChIdx);
+  ImpulseTrackerBridge.noteOff(workletChIdx);
   SpessaSynth.noteOff(chIdx);
   liveMidiChannelNotes[chIdx] = [];
   for (let n = 0; n < 128; n++) {
@@ -1787,8 +1850,10 @@ export function stopAllChannelsSound() {
   TinyRsidBridge.pause();
   SunVoxBridge.pause();
   FurnaceBridge.pause();
+  ImpulseTrackerBridge.pause();
   for (let ch = 0; ch < 48; ch++) {
     FurnaceBridge.noteOff(ch);
+    ImpulseTrackerBridge.noteOff(ch);
   }
   cancelAllScheduledNotesAndSilence();
 }
@@ -1809,6 +1874,7 @@ export async function playSidBuffer(
   try {
     SunVoxBridge.stop();
     FurnaceBridge.pause();
+    ImpulseTrackerBridge.pause();
     stopDirectAudio();
     stopMidiPlayback();
     cancelAllScheduledNotesAndSilence();
@@ -1861,6 +1927,7 @@ export async function playSunVoxBuffer(
   try {
     TinyRsidBridge.stop();
     FurnaceBridge.pause();
+    ImpulseTrackerBridge.pause();
     stopDirectAudio();
     stopMidiPlayback();
     cancelAllScheduledNotesAndSilence();
@@ -1907,6 +1974,49 @@ export function stopFurnacePlayback() {
 }
 
 /**
+ * Impulse Tracker (.IT) 64-Voice AudioWorklet Engine Playback Controls
+ */
+export async function playItBuffer(
+  arrayBuffer: ArrayBuffer,
+  fileName?: string,
+  options?: { tempoScale?: number; startOffsetSeconds?: number }
+): Promise<boolean> {
+  try {
+    SunVoxBridge.stop();
+    TinyRsidBridge.stop();
+    FurnaceBridge.pause();
+    stopDirectAudio();
+    stopMidiPlayback();
+    cancelAllScheduledNotesAndSilence();
+    const ctx = unlockAudioContextSync();
+    if (ctx && ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch {}
+    }
+    ImpulseTrackerBridge.setInterpolationMode(getInterpolationMode());
+    return await ImpulseTrackerBridge.playItBuffer(arrayBuffer, fileName, options);
+  } catch (err) {
+    console.warn('Impulse Tracker playback error:', err);
+    return false;
+  }
+}
+
+export function pauseItPlayback() {
+  ImpulseTrackerBridge.pause();
+}
+
+export function stopItPlayback() {
+  ImpulseTrackerBridge.stop();
+}
+
+export function seekItPlayback(ratio: number) {
+  ImpulseTrackerBridge.seekToRatio(ratio);
+}
+
+export function getItPlaybackProgress() {
+  return ImpulseTrackerBridge.getPlaybackProgress();
+}
+
+/**
  * Play decoded direct audio stream (WAV, MP3, OGG)
  * Routes through native Web Audio master gain and feeds the 16-channel WebScope visualizer
  */
@@ -1919,6 +2029,7 @@ export function playDirectAudio(buffer: AudioBuffer, startOffset = 0, onEnded?: 
     SunVoxBridge.stop();
     TinyRsidBridge.stop();
     FurnaceBridge.pause();
+    ImpulseTrackerBridge.pause();
     stopDirectAudio();
 
     const safeOffset = Math.max(0, Math.min(Math.max(0, buffer.duration - 0.05), startOffset));

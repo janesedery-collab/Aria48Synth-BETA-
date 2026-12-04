@@ -36,10 +36,14 @@ import {
   pauseSunVoxPlayback,
   seekSunVoxPlayback,
   getSunVoxPlaybackProgress,
+  playItBuffer,
+  pauseItPlayback,
+  seekItPlayback,
   pauseFurnacePlayback,
   SunVoxBridge,
   TinyRsidBridge,
   FurnaceBridge,
+  ImpulseTrackerBridge,
   MasterAudioRouter,
   setSoundEnginesConfig,
   syncChannelMuteSolo,
@@ -153,11 +157,55 @@ export default function App() {
   const [loadedFtmDiverted, setLoadedFtmDiverted] = useState<boolean>(false);
   const [furnaceLiveTotalSec, setFurnaceLiveTotalSec] = useState<number | null>(null);
   const furWasActiveRef = useRef<boolean>(false);
+  const [loadedItBuffer, setLoadedItBuffer] = useState<ArrayBuffer | null>(null);
+  const [loadedItFileName, setLoadedItFileName] = useState<string>('module.it');
+  const [loadedItMessage, setLoadedItMessage] = useState<string | null>(null);
+  const [itLiveTotalSec, setItLiveTotalSec] = useState<number | null>(null);
+  const itWasActiveRef = useRef<boolean>(false);
   const lastSequencerStepRef = useRef<string>('');
-  const midiSubtitles = useMemo(
-    () => (loadedMidiBuffer ? extractMidiSubtitles(loadedMidiBuffer, loadedMidiFileName) : null),
-    [loadedMidiBuffer, loadedMidiFileName]
-  );
+  const midiSubtitles = useMemo(() => {
+    if (loadedMidiBuffer) {
+      return extractMidiSubtitles(loadedMidiBuffer, loadedMidiFileName);
+    }
+    if (loadedItBuffer && loadedItMessage && loadedItMessage.trim().length > 0) {
+      const rawLines = loadedItMessage.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (rawLines.length > 0) {
+        const dur = Math.max(10, itLiveTotalSec || 60);
+        const step = dur / rawLines.length;
+        const lines = rawLines.map((text, idx) => {
+          const start = idx * step;
+          const end = Math.min(dur, (idx + 1) * step);
+          const cue = {
+            id: `it_msg_${idx}`,
+            tick: idx * 64,
+            timeSec: start,
+            endTimeSec: end,
+            text,
+            rawText: text,
+            type: 'marker' as const,
+            lineIndex: idx,
+            isLineBreakStart: true,
+          };
+          return {
+            lineIndex: idx,
+            startTimeSec: start,
+            endTimeSec: end,
+            fullText: text,
+            cues: [cue],
+          };
+        });
+        return {
+          hasSubtitles: true,
+          sourceType: 'marker' as const,
+          lines,
+          cues: lines.map((l) => l.cues[0]),
+          totalDurationSec: dur,
+          metadataTags: ['Impulse Tracker Song Message'],
+        };
+      }
+    }
+    return null;
+  }, [loadedMidiBuffer, loadedMidiFileName, loadedItBuffer, loadedItMessage, itLiveTotalSec]);
 
   // Loaded Track Metadata for exact duration and song length tracking
   const [trackTitle, setTrackTitle] = useState<string | null>(null);
@@ -197,6 +245,13 @@ export default function App() {
         enabled: idx < 16,
         chip: 'General MIDI (SoundFont)',
         soundFontPreset: idx === 9 ? 'gm_drums' : idx === 0 ? 'gm_piano' : idx === 1 ? 'gm_epiano' : 'gm_strings'
+      })));
+    } else if (mode === 'it') {
+      setChannels(prev => prev.map((ch, idx) => ({
+        ...ch,
+        enabled: idx < 16,
+        chip: 'Impulse Tracker (IT Mixer)',
+        soundFontPreset: undefined
       })));
     }
   };
@@ -387,6 +442,11 @@ export default function App() {
         furnaceLiveTotalSec && furnaceLiveTotalSec > 0
           ? furnaceLiveTotalSec
           : parseDurationStringSec(trackDuration);
+    } else if (loadedItBuffer) {
+      knownDurationSeconds =
+        itLiveTotalSec && itLiveTotalSec > 0
+          ? itLiveTotalSec / rate
+          : parseDurationStringSec(trackDuration);
     } else if (loadedAudioBuffer) {
       knownDurationSeconds = loadedAudioBuffer.duration / rate;
     } else if (loadedMidiBuffer) {
@@ -428,11 +488,13 @@ export default function App() {
     sidRuntime.durationSeconds,
     sunvoxRuntime.durationSeconds,
     furnaceLiveTotalSec,
+    itLiveTotalSec,
     midiLiveTotalSec,
     loadedSidBuffer,
     loadedSunVoxBuffer,
     loadedFurBuffer,
     loadedFtmDiverted,
+    loadedItBuffer,
     isPlaying,
     loadedAudioBuffer,
     loadedMidiBuffer,
@@ -491,6 +553,34 @@ export default function App() {
         return () => {
           cancelled = true;
         };
+      } else if (loadedItBuffer) {
+        itWasActiveRef.current = false;
+        let cancelled = false;
+        unlockAudioContextSync();
+        const rate = Math.max(0.25, Math.min(4.0, bpm / (baseSongBpm || 125)));
+        const startIt = async () => {
+          const itState = ImpulseTrackerBridge.getState();
+          if (itState.isLoaded && ImpulseTrackerBridge.getParsedModule()) {
+            ImpulseTrackerBridge.setTempoScale(rate);
+            if (pendingSeekRatioRef.current > 0) {
+              ImpulseTrackerBridge.seekToRatio(pendingSeekRatioRef.current);
+            }
+            ImpulseTrackerBridge.syncChannelStates(channels);
+            await ImpulseTrackerBridge.resume();
+          } else {
+            await playItBuffer(loadedItBuffer, loadedItFileName, {
+              tempoScale: rate,
+              startOffsetSeconds: pendingSeekRatioRef.current * (itLiveTotalSec || itState.totalSeconds || 0)
+            });
+            if (!cancelled) {
+              ImpulseTrackerBridge.syncChannelStates(channels);
+            }
+          }
+        };
+        void startIt();
+        return () => {
+          cancelled = true;
+        };
       } else if (loadedMidiBuffer) {
         playMidiBuffer(
           loadedMidiBuffer,
@@ -525,14 +615,16 @@ export default function App() {
       }
     } else {
       furWasActiveRef.current = false;
+      itWasActiveRef.current = false;
       pauseSidPlayback();
       pauseSunVoxPlayback();
       pauseFurnacePlayback();
+      pauseItPlayback();
       stopDirectAudio();
       stopMidiPlayback();
       stopAllChannelsSound();
     }
-  }, [isPlaying, loadedAudioBuffer, loadedMidiBuffer, loadedSidBuffer, loadedSunVoxBuffer, loadedFurBuffer, loadedFtmDiverted]);
+  }, [isPlaying, loadedAudioBuffer, loadedMidiBuffer, loadedSidBuffer, loadedSunVoxBuffer, loadedFurBuffer, loadedFtmDiverted, loadedItBuffer]);
 
   // Dynamic Audio Playback Rate / Tempo Scaling on BPM changes (does NOT restart the song!)
   useEffect(() => {
@@ -549,13 +641,17 @@ export default function App() {
       const rate = bpm / (baseSongBpm || 150);
       FurnaceBridge.setTempoScale(rate);
     }
-  }, [bpm, baseSongBpm, isPlaying, loadedAudioBuffer, loadedMidiBuffer, loadedFurBuffer, loadedFtmDiverted]);
+    if (loadedItBuffer) {
+      const rate = bpm / (baseSongBpm || 125);
+      ImpulseTrackerBridge.setTempoScale(rate);
+    }
+  }, [bpm, baseSongBpm, isPlaying, loadedAudioBuffer, loadedMidiBuffer, loadedFurBuffer, loadedFtmDiverted, loadedItBuffer]);
 
   // Clock-Locked Tracker Row & Pattern Synchronization (SID / SunVox / MIDI / AudioBuffer / Pattern Sequencer)
   useEffect(() => {
     if (!isPlaying) return;
 
-    if (loadedSidBuffer || loadedSunVoxBuffer || loadedFurBuffer || loadedFtmDiverted || loadedMidiBuffer || loadedAudioBuffer) {
+    if (loadedSidBuffer || loadedSunVoxBuffer || loadedFurBuffer || loadedFtmDiverted || loadedItBuffer || loadedMidiBuffer || loadedAudioBuffer) {
       const syncTimer = setInterval(() => {
         const pats = songPatterns;
         const rowsPerPat = Math.max(1, pats[0]?.length || 64);
@@ -571,6 +667,31 @@ export default function App() {
           const prog = getSunVoxPlaybackProgress();
           ratio = prog.ratio;
           elapsed = prog.elapsedSeconds;
+        } else if (loadedItBuffer) {
+          const prog = ImpulseTrackerBridge.getPlaybackProgress();
+          if (prog.isPlaying) {
+            itWasActiveRef.current = true;
+          }
+          if (prog.totalSeconds > 0) {
+            setItLiveTotalSec(prog.totalSeconds);
+          }
+          const rate = Math.max(0.25, Math.min(4.0, bpm / (baseSongBpm || 125)));
+          pendingSeekRatioRef.current = prog.ratio;
+          setLiveElapsedSec(prog.elapsedSeconds / rate);
+          const targetPat = Math.max(0, Math.min(pats.length - 1, Math.floor((prog.ratio * totalRows) / rowsPerPat)));
+          const patRows = pats[targetPat];
+          const targetRow = Math.max(0, Math.min((patRows?.length || rowsPerPat) - 1, prog.rowIdx % rowsPerPat));
+          setCurrentPatternIndex((prevPat) => (prevPat !== targetPat ? targetPat : prevPat));
+          if (patRows) {
+            setPatterns((prevRows) => (prevRows === patRows ? prevRows : patRows));
+          }
+          setActiveRow(targetRow);
+          if (itWasActiveRef.current && !prog.isPlaying) {
+            pendingSeekRatioRef.current = 0;
+            setLiveElapsedSec(0);
+            setIsPlaying(false);
+          }
+          return;
         } else if (loadedFurBuffer || loadedFtmDiverted) {
           const prog = FurnaceBridge.getPlaybackProgress();
           if (prog.isPlaying) {
@@ -624,7 +745,7 @@ export default function App() {
       return () => clearInterval(syncTimer);
     }
 
-    // Pattern Sequencer mode (manual pattern editing without loaded audio/MIDI/SID/SunVox/Furnace/FTM)
+    // Pattern Sequencer mode (manual pattern editing without loaded audio/MIDI/SID/SunVox/Furnace/FTM/IT)
     const maxRowIndex = Math.max(0, (patterns?.length || 64) - 1);
     const msPerRow = Math.max(15, (60 / Math.max(30, bpm) / 4) * 1000);
     const timer = setInterval(() => {
@@ -648,7 +769,7 @@ export default function App() {
     return () => {
       clearInterval(timer);
     };
-  }, [isPlaying, bpm, baseSongBpm, playMode, songPatterns, loadedMidiBuffer, loadedAudioBuffer, loadedSidBuffer, loadedSunVoxBuffer, loadedFurBuffer, loadedFtmDiverted]);
+  }, [isPlaying, bpm, baseSongBpm, playMode, songPatterns, loadedMidiBuffer, loadedAudioBuffer, loadedSidBuffer, loadedSunVoxBuffer, loadedFurBuffer, loadedFtmDiverted, loadedItBuffer]);
 
   // Real-time Note Triggering for manual pattern sequencer only
   useEffect(() => {
@@ -656,7 +777,7 @@ export default function App() {
       lastSequencerStepRef.current = '';
       return;
     }
-    if (!loadedAudioBuffer && !loadedMidiBuffer && !loadedSidBuffer && !loadedSunVoxBuffer && !loadedFurBuffer && !loadedFtmDiverted) {
+    if (!loadedAudioBuffer && !loadedMidiBuffer && !loadedSidBuffer && !loadedSunVoxBuffer && !loadedFurBuffer && !loadedFtmDiverted && !loadedItBuffer) {
       const stepKey = `${currentPatternIndex}:${activeRow}`;
       if (lastSequencerStepRef.current === stepKey) return;
       lastSequencerStepRef.current = stepKey;
@@ -709,7 +830,7 @@ export default function App() {
         }
       }
     }
-  }, [activeRow, isPlaying, loadedAudioBuffer, loadedMidiBuffer, loadedSidBuffer, loadedSunVoxBuffer, loadedFurBuffer, loadedFtmDiverted, currentPatternIndex, songPatterns, patterns, channels, bpm]);
+  }, [activeRow, isPlaying, loadedAudioBuffer, loadedMidiBuffer, loadedSidBuffer, loadedSunVoxBuffer, loadedFurBuffer, loadedFtmDiverted, loadedItBuffer, currentPatternIndex, songPatterns, patterns, channels, bpm]);
 
   const handleLoadTrack = (tracksJson: string, trackBpm: number) => {
     try {
@@ -717,6 +838,10 @@ export default function App() {
       setLoadedFurBuffer(null);
       setFurnaceLiveTotalSec(null);
       FurnaceBridge.clearLoadedSong();
+      setLoadedItBuffer(null);
+      setLoadedItMessage(null);
+      setItLiveTotalSec(null);
+      ImpulseTrackerBridge.clearLoadedSong();
       if (!tracksJson || tracksJson === '{}') {
         setChannels(prev => prev.map((ch, idx) => ({
           ...ch,
@@ -759,33 +884,55 @@ export default function App() {
     rawSidBuffer?: ArrayBuffer,
     sidMetadata?: SidHeaderMetadata,
     rawSunVoxBuffer?: ArrayBuffer,
-    rawFurnaceBuffer?: ArrayBuffer
+    rawFurnaceBuffer?: ArrayBuffer,
+    rawItBuffer?: ArrayBuffer,
+    itSongMessage?: string
   ) => {
     const finalAllPatterns = (allPatterns && allPatterns.length > 0) ? allPatterns : [importedPatterns];
     const resolvedName =
       fileName ||
       (title
-        ? `${title}.${rawSidBuffer ? 'sid' : rawSunVoxBuffer ? 'sunvox' : rawFurnaceBuffer ? 'fur' : 'mid'}`
+        ? `${title}.${rawSidBuffer ? 'sid' : rawSunVoxBuffer ? 'sunvox' : rawFurnaceBuffer ? 'fur' : rawItBuffer ? 'it' : 'mid'}`
         : 'sequence.mid');
     const isFamiTrackerDiverted = Boolean(rawFurnaceBuffer && isFamiTrackerFileName(resolvedName));
     const isFurNative = Boolean(rawFurnaceBuffer && !isFamiTrackerDiverted);
     pendingSeekRatioRef.current = 0;
     setMidiLiveTotalSec(null);
     setFurnaceLiveTotalSec(null);
+    setItLiveTotalSec(null);
     setLiveElapsedSec(0);
     setActiveRow(0);
     setSongPatterns(finalAllPatterns);
     setPatterns(importedPatterns || finalAllPatterns[0]);
     setCurrentPatternIndex(0);
-    setLoadedAudioBuffer((rawSidBuffer || rawSunVoxBuffer || rawFurnaceBuffer) ? null : (audioBuffer || null));
-    setLoadedMidiBuffer((rawSidBuffer || rawSunVoxBuffer || rawFurnaceBuffer) ? null : (rawMidiBuffer || null));
+    setLoadedAudioBuffer((rawSidBuffer || rawSunVoxBuffer || rawFurnaceBuffer || rawItBuffer) ? null : (audioBuffer || null));
+    setLoadedMidiBuffer((rawSidBuffer || rawSunVoxBuffer || rawFurnaceBuffer || rawItBuffer) ? null : (rawMidiBuffer || null));
     setLoadedSidBuffer(rawSidBuffer || null);
     setLoadedSunVoxBuffer(rawSunVoxBuffer || null);
     setLoadedFurBuffer(isFurNative ? rawFurnaceBuffer! : null);
     setLoadedFtmDiverted(isFamiTrackerDiverted);
+    setLoadedItBuffer(rawItBuffer || null);
+    setLoadedItFileName(resolvedName);
+    setLoadedItMessage(itSongMessage || null);
 
     let loadedFtMod: FamiTrackerModule | null = null;
-    if (rawFurnaceBuffer) {
+    if (rawItBuffer) {
+      unlockAudioContextSync();
+      setChiptuneMode('it');
+      SunVoxBridge.clearLoadedSunVox();
+      TinyRsidBridge.clearLoadedSid();
+      FurnaceBridge.clearLoadedSong();
+      WorkletSynthBridge.clearCurrentSequence();
+      setSoundEnginesConfig({ impulseTracker: true });
+      void ImpulseTrackerBridge.loadItBuffer(rawItBuffer, resolvedName).then((loadedMod) => {
+        if (loadedMod.durationSeconds > 0) {
+          setItLiveTotalSec(loadedMod.durationSeconds);
+        }
+        if (loadedMod.songMessage && !itSongMessage) {
+          setLoadedItMessage(loadedMod.songMessage);
+        }
+      });
+    } else if (rawFurnaceBuffer) {
       const ctx = unlockAudioContextSync();
       if (ctx) {
         const furBus = MasterAudioRouter.getEngineInput('FURNACE') || ctx.destination;
@@ -793,6 +940,7 @@ export default function App() {
       }
       SunVoxBridge.clearLoadedSunVox();
       TinyRsidBridge.clearLoadedSid();
+      ImpulseTrackerBridge.clearLoadedSong();
       WorkletSynthBridge.clearCurrentSequence();
       setSoundEnginesConfig({ furnace: true });
       if (isFamiTrackerDiverted) {
@@ -841,6 +989,7 @@ export default function App() {
       setLoadedSunVoxFileName(resolvedName);
       FurnaceBridge.clearLoadedSong();
       TinyRsidBridge.clearLoadedSid();
+      ImpulseTrackerBridge.clearLoadedSong();
       WorkletSynthBridge.clearCurrentSequence();
       setSoundEnginesConfig({ sunvox: true });
       const registeredSv = SunVoxBridge.registerSunVoxFile(rawSunVoxBuffer, resolvedName);
@@ -848,6 +997,7 @@ export default function App() {
     } else if (rawSidBuffer) {
       SunVoxBridge.clearLoadedSunVox();
       FurnaceBridge.clearLoadedSong();
+      ImpulseTrackerBridge.clearLoadedSong();
       setLoadedSidFileName(resolvedName);
       WorkletSynthBridge.clearCurrentSequence();
       const registered = TinyRsidBridge.registerSidFile(rawSidBuffer, resolvedName, sidMetadata?.startSong);
@@ -856,6 +1006,7 @@ export default function App() {
       SunVoxBridge.clearLoadedSunVox();
       TinyRsidBridge.clearLoadedSid();
       FurnaceBridge.clearLoadedSong();
+      ImpulseTrackerBridge.clearLoadedSong();
       if (rawMidiBuffer) {
         setLoadedMidiFileName(resolvedName);
         WorkletSynthBridge.registerLoadedSequence(
@@ -954,6 +1105,12 @@ export default function App() {
               panTag = sidChipIdx === 0 ? 'L' : sidChipIdx === 1 ? 'C' : 'R';
             }
             assignedLabel = `SID${sidChipIdx + 1} V${voiceNum} · ${panTag}`;
+          }
+        } else if (rawItBuffer || chipType?.includes('Impulse Tracker')) {
+          assignedChip = 'Impulse Tracker (IT Mixer)';
+          assignedPreset = undefined;
+          if (isEnabled) {
+            assignedLabel = `IT Ch ${idx + 1}`;
           }
         } else if (rawSunVoxBuffer || chipType?.includes('SunVox')) {
           assignedChip = 'Virtual DAC (SunVox 2.1.4 WASM)';
@@ -1076,7 +1233,9 @@ export default function App() {
           res.rawSidBuffer,
           res.sidMetadata,
           res.rawSunVoxBuffer,
-          res.rawFurnaceBuffer
+          res.rawFurnaceBuffer,
+          res.rawItBuffer,
+          res.itSongMessage
         );
       } catch (err) {
         console.warn('Global song drop parse error:', err);
@@ -1147,6 +1306,10 @@ export default function App() {
             if (furnaceLiveTotalSec && furnaceLiveTotalSec > 0) return furnaceLiveTotalSec;
           }
           const rate = Math.max(0.25, Math.min(4.0, bpm / (baseSongBpm || 125)));
+          if (loadedItBuffer) {
+            const itTotal = itLiveTotalSec || ImpulseTrackerBridge.getState().totalSeconds;
+            if (itTotal && itTotal > 0) return itTotal / rate;
+          }
           if (loadedAudioBuffer) {
             return loadedAudioBuffer.duration / rate;
           }
@@ -1157,12 +1320,12 @@ export default function App() {
           }
           return null;
         })()}
-        actualElapsedSeconds={loadedAudioBuffer || loadedMidiBuffer || loadedSidBuffer || loadedSunVoxBuffer || loadedFurBuffer || loadedFtmDiverted ? liveElapsedSec : null}
+        actualElapsedSeconds={loadedAudioBuffer || loadedMidiBuffer || loadedSidBuffer || loadedSunVoxBuffer || loadedFurBuffer || loadedFtmDiverted || loadedItBuffer ? liveElapsedSec : null}
         midiSubtitles={midiSubtitles}
-        hasMidiLoaded={Boolean(loadedMidiBuffer)}
+        hasMidiLoaded={Boolean(loadedMidiBuffer || (loadedItBuffer && loadedItMessage))}
         midiSongTimeSec={
-          loadedMidiBuffer
-            ? liveElapsedSec * Math.max(0.25, Math.min(4.0, bpm / (baseSongBpm || 125)))
+          loadedMidiBuffer || loadedItBuffer
+            ? (liveElapsedSec ?? 0) * Math.max(0.25, Math.min(4.0, bpm / (baseSongBpm || 125)))
             : null
         }
         onSeekPosition={(targetSeconds, ratio) => {
@@ -1172,6 +1335,8 @@ export default function App() {
             void seekSidPlayback(targetSeconds);
           } else if (loadedSunVoxBuffer) {
             seekSunVoxPlayback(targetSeconds);
+          } else if (loadedItBuffer) {
+            seekItPlayback(ratio);
           } else if (loadedFurBuffer || loadedFtmDiverted) {
             FurnaceBridge.seekToRatio(ratio);
           } else if (loadedMidiBuffer) {
@@ -1347,7 +1512,7 @@ export default function App() {
                     setSidRuntime(updated);
                     setTrackDuration(formatDuration(updated.durationSeconds));
                   }}
-                  onImportTrack={(duration, title, chipType, importedBpm, octaveRange, channelsCount, allPatterns, audioBuffer, channelSoundFonts, rawMidiBuffer, fileName, rawSidBuffer, sidMetadata, rawSunVoxBuffer, rawFurnaceBuffer) => {
+                  onImportTrack={(duration, title, chipType, importedBpm, octaveRange, channelsCount, allPatterns, audioBuffer, channelSoundFonts, rawMidiBuffer, fileName, rawSidBuffer, sidMetadata, rawSunVoxBuffer, rawFurnaceBuffer, rawItBuffer, itSongMessage) => {
                     handleImportMasterSequence(
                       allPatterns?.[0] || patterns,
                       importedBpm,
@@ -1364,7 +1529,9 @@ export default function App() {
                       rawSidBuffer,
                       sidMetadata,
                       rawSunVoxBuffer,
-                      rawFurnaceBuffer
+                      rawFurnaceBuffer,
+                      rawItBuffer,
+                      itSongMessage
                     );
                   }}
                 />
@@ -1386,6 +1553,7 @@ export default function App() {
                   loadedMidiFileName={loadedMidiFileName}
                   loadedFurBuffer={loadedFurBuffer}
                   loadedFtmDiverted={loadedFtmDiverted}
+                  loadedItBuffer={loadedItBuffer}
                   liveElapsedSec={liveElapsedSec ?? 0}
                   seekRatio={pendingSeekRatioRef.current}
                 />

@@ -10,6 +10,7 @@
 
 import { Channel } from '../types';
 import { getGmProgramForPreset, getRegisteredInstruments } from './soundFontEngine';
+import { generateImpulseTrackerItBuffer } from '../engines/impulseTrackerParser';
 
 // Period lookup for ProTracker MOD (octaves 1..5)
 const MOD_PERIOD_TABLE: { [note: string]: number } = {
@@ -861,7 +862,7 @@ export function generateMidiFileBuffer(
  * Universal Chiptune & Tracker Exporter Trigger
  */
 export function exportChiptuneFile(
-  format: 'mod' | 'xm' | 's3m' | 'mid' | 'json',
+  format: 'mod' | 'xm' | 's3m' | 'it' | 'mid' | 'json',
   songPatterns: any[][],
   title = "Aria48_Track",
   bpm = 125,
@@ -881,6 +882,34 @@ export function exportChiptuneFile(
   } else if (format === 's3m') {
     const s3mBuf = generateScreamTrackerS3mBuffer(patterns, title, bpm, channels);
     blob = new Blob([s3mBuf], { type: 'audio/x-s3m' });
+  } else if (format === 'it') {
+    // Convert row-object normalized patterns into [ch][row] format for Impulse Tracker writer
+    const itPatMap: Record<string, any[][]> = {};
+    const itOrder: string[] = [];
+    patterns.forEach((rowList, patIdx) => {
+      const pid = `P${String(patIdx + 1).padStart(2, '0')}`;
+      const chGrid: any[][] = Array.from({ length: 48 }, () =>
+        Array.from({ length: 64 }, () => ({ note: '---', inst: '--', vol: '--', fx: [] }))
+      );
+      for (let r = 0; r < Math.min(64, rowList.length); r++) {
+        const rowObj = rowList[r] || {};
+        for (let ch = 1; ch <= 48; ch++) {
+          const c = rowObj[ch];
+          if (c) {
+            chGrid[ch - 1][r] = {
+              note: c.note || '---',
+              inst: c.inst && c.inst !== '..' ? c.inst : '--',
+              vol: c.vol && c.vol !== '..' ? c.vol : '--',
+              fx: Array.isArray(c.fx) ? c.fx : [],
+            };
+          }
+        }
+      }
+      itPatMap[pid] = chGrid;
+      itOrder.push(pid);
+    });
+    const itBytes = generateImpulseTrackerItBuffer(title, bpm, channels, itPatMap, itOrder);
+    blob = new Blob([itBytes], { type: 'audio/x-it' });
   } else if (format === 'mid') {
     const midBuf = generateMidiFileBuffer(patterns, bpm, title, channels);
     blob = new Blob([midBuf], { type: 'audio/midi' });

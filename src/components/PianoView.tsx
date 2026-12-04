@@ -13,10 +13,12 @@ import {
 } from '../utils/pianoRollExtractor';
 import {
   FurnaceBridge,
+  ImpulseTrackerBridge,
   getMidiPlaybackProgress,
   playNote,
   stopChannelSound
 } from './AudioEngine';
+import { extractItPianoTimeline } from '../engines/impulseTrackerParser';
 import { WorkletSynthBridge } from '../engines/workletSynthBridge';
 import { SpessaSynth } from '../engines/spressasynthLib';
 import { midiNoteToName } from '../engines/webscopeOscilloscope';
@@ -37,6 +39,7 @@ interface PianoViewProps {
   loadedMidiFileName: string;
   loadedFurBuffer: ArrayBuffer | null;
   loadedFtmDiverted: boolean;
+  loadedItBuffer?: ArrayBuffer | null;
   liveElapsedSec: number;
   seekRatio: number;
 }
@@ -184,6 +187,7 @@ export default function PianoView({
   loadedMidiFileName,
   loadedFurBuffer,
   loadedFtmDiverted,
+  loadedItBuffer = null,
   liveElapsedSec,
   seekRatio
 }: PianoViewProps) {
@@ -235,6 +239,7 @@ export default function PianoView({
     loadedMidiBuffer,
     loadedFurBuffer,
     loadedFtmDiverted,
+    loadedItBuffer,
     liveElapsedSec,
     seekRatio,
     lookaheadSec,
@@ -260,6 +265,7 @@ export default function PianoView({
       loadedMidiBuffer,
       loadedFurBuffer,
       loadedFtmDiverted,
+      loadedItBuffer,
       liveElapsedSec,
       seekRatio,
       lookaheadSec,
@@ -279,6 +285,7 @@ export default function PianoView({
     loadedMidiBuffer,
     loadedFurBuffer,
     loadedFtmDiverted,
+    loadedItBuffer,
     liveElapsedSec,
     seekRatio,
     lookaheadSec,
@@ -291,12 +298,16 @@ export default function PianoView({
 
   // Extract full falling-note + pitch-bend timeline
   const timeline: PianoTimelineData = useMemo(() => {
+    if (loadedItBuffer) {
+      const itTl = extractItPianoTimeline(loadedItBuffer);
+      if (itTl.notes.length > 0) return itTl;
+    }
     if (loadedMidiBuffer) {
       const midiTl = extractPianoTimelineFromBasicMidi(loadedMidiBuffer, loadedMidiFileName);
       if (midiTl.notes.length > 0) return midiTl;
     }
     return extractPianoTimelineFromPatterns(songPatterns, bpm, channels);
-  }, [loadedMidiBuffer, loadedMidiFileName, songPatterns, bpm, channels]);
+  }, [loadedItBuffer, loadedMidiBuffer, loadedMidiFileName, songPatterns, bpm, channels]);
 
   const timelineRef = useRef<PianoTimelineData>(timeline);
   useEffect(() => {
@@ -392,6 +403,17 @@ export default function PianoView({
           curTime = st.seekRatio * tl.durationSeconds;
         } else {
           curTime = st.liveElapsedSec * rate;
+        }
+      } else if (st.loadedItBuffer) {
+        const itProg = ImpulseTrackerBridge.getPlaybackProgress();
+        if (itProg.totalSeconds > 0) {
+          curTime = itProg.ratio * tl.durationSeconds;
+        } else {
+          const secPerRow = 60 / Math.max(30, st.bpm) / 4;
+          const subRow = st.isPlaying
+            ? Math.min(1, (performance.now() - stepSyncRef.current.wallTimeMs) / (secPerRow * 1000))
+            : 0;
+          curTime = (st.currentPatternIndex * st.rowsPerPattern + st.activeRow + subRow) * secPerRow;
         }
       } else if (st.loadedFurBuffer || st.loadedFtmDiverted) {
         const furProg = FurnaceBridge.getPlaybackProgress();
@@ -1039,7 +1061,7 @@ export default function PianoView({
                 No sequence notes in current song buffer yet
               </div>
               <div className="text-[11px] font-mono text-zinc-600 mt-1">
-                Load an .XM, .MOD, .S3M, .MID, or .FUR track to see falling and sliding lines
+                Load an .IT, .XM, .MOD, .S3M, .MID, or .FUR track to see falling and sliding lines
               </div>
             </div>
           </div>

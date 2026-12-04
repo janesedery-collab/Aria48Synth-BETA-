@@ -7,6 +7,8 @@ import {
   generateProTrackerModBuffer,
   generateScreamTrackerS3mBuffer
 } from '../utils/chiptuneExporters';
+import { generateImpulseTrackerItBuffer } from '../engines/impulseTrackerParser';
+import { ImpulseTrackerBridge } from '../engines/ImpulseTrackerBridge';
 import { getSoundFontBankInfo, getAvailableSoundFontInstruments, getGmProgramForPreset } from '../utils/soundFontEngine';
 import {
   FurnaceBridge,
@@ -60,7 +62,9 @@ interface FileConverterUIProps {
     rawSidBuffer?: ArrayBuffer,
     sidMetadata?: SidHeaderMetadata,
     rawSunVoxBuffer?: ArrayBuffer,
-    rawFurnaceBuffer?: ArrayBuffer
+    rawFurnaceBuffer?: ArrayBuffer,
+    rawItBuffer?: ArrayBuffer,
+    itSongMessage?: string
   ) => void;
 }
 
@@ -79,6 +83,8 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
   const [parsedRawSidBuffer, setParsedRawSidBuffer] = useState<ArrayBuffer | null>(null);
   const [parsedRawSunVoxBuffer, setParsedRawSunVoxBuffer] = useState<ArrayBuffer | null>(null);
   const [parsedRawFurnaceBuffer, setParsedRawFurnaceBuffer] = useState<ArrayBuffer | null>(null);
+  const [parsedRawItBuffer, setParsedRawItBuffer] = useState<ArrayBuffer | null>(null);
+  const [parsedItSongMessage, setParsedItSongMessage] = useState<string | undefined>(undefined);
   const [parsedSidMetadata, setParsedSidMetadata] = useState<SidHeaderMetadata | null>(null);
   const [parsedHvscLookup, setParsedHvscLookup] = useState<HvscLookupResult | null>(null);
   const [parsedChannelSoundFonts, setParsedChannelSoundFonts] = useState<{ [ch: number]: string } | null>(null);
@@ -232,6 +238,8 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
         setParsedRawSidBuffer(result.rawSidBuffer || null);
         setParsedRawSunVoxBuffer(result.rawSunVoxBuffer || null);
         setParsedRawFurnaceBuffer(result.rawFurnaceBuffer || null);
+        setParsedRawItBuffer(result.rawItBuffer || null);
+        setParsedItSongMessage(result.itSongMessage);
         setParsedSidMetadata(result.sidMetadata || null);
         if (result.sidMetadata) {
           setParsedHvscLookup(lookupHvscForSid(result.sidMetadata, result.sidMetadata.startSong));
@@ -286,6 +294,26 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
           } else if (selectedFormat === '.S3M') {
             const s3mBuf = generateScreamTrackerS3mBuffer(allPats, songTitle, songBpm);
             nextBlobUrl = URL.createObjectURL(new Blob([s3mBuf], { type: 'audio/x-s3m' }));
+          } else if (selectedFormat === '.IT') {
+            const itPatMap: Record<string, any[][]> = {};
+            const itOrder: string[] = [];
+            allPats.forEach((rowList, patIdx) => {
+              const pid = `P${String(patIdx + 1).padStart(2, '0')}`;
+              const chGrid: any[][] = Array.from({ length: 48 }, () =>
+                Array.from({ length: 64 }, () => ({ note: '---', inst: '--', vol: '--', fx: [] }))
+              );
+              for (let r = 0; r < Math.min(64, rowList.length); r++) {
+                const rowObj = rowList[r] || {};
+                for (let ch = 1; ch <= 48; ch++) {
+                  const c = rowObj[ch];
+                  if (c) chGrid[ch - 1][r] = c;
+                }
+              }
+              itPatMap[pid] = chGrid;
+              itOrder.push(pid);
+            });
+            const itBuf = generateImpulseTrackerItBuffer(songTitle, songBpm, [], itPatMap, itOrder);
+            nextBlobUrl = URL.createObjectURL(new Blob([new Uint8Array(itBuf)], { type: 'audio/x-it' }));
           } else if (selectedFormat === '.JSON') {
             const jsonStr = JSON.stringify({
               title: songTitle,
@@ -478,10 +506,38 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
         `[FURNACE] Loaded Furnace module '${incomingName}'`,
         ...res.log
       ]);
+    } else if (lower.endsWith('.it')) {
+      setParsedRawSidBuffer(null);
+      setParsedRawSunVoxBuffer(null);
+      setParsedRawFurnaceBuffer(null);
+      setParsedSidMetadata(null);
+      setParsedHvscLookup(null);
+      unlockAudioContextSync();
+      const res = await parseChiptuneFileAsync(incomingName, buf);
+      setParsedPatterns(res.patterns);
+      setParsedAllPatterns(res.allPatterns || [res.patterns]);
+      setParsedAudioBuffer(null);
+      setParsedRawMidiBuffer(null);
+      setParsedRawItBuffer(res.rawItBuffer || buf.slice(0));
+      setParsedItSongMessage(res.itSongMessage);
+      setParsedChannelSoundFonts(null);
+      setParsedBpm(res.bpm);
+      setParsedDuration(res.duration || '1:30');
+      setParsedTitle(res.title || incomingName);
+      setParsedChipType(res.chipType);
+      setParsedChannelsCount(res.channelsCount || 16);
+      setParsedOctaveRange(res.octaveRange || 'C-2 - B-6');
+      void ImpulseTrackerBridge.loadItBuffer(res.rawItBuffer || buf.slice(0), incomingName);
+      setConversionLog([
+        `[IMPULSE TRACKER] Loaded '${incomingName}' into Impulse Tracker Mixer Engine:`,
+        ...res.log
+      ]);
     } else {
       setParsedRawSidBuffer(null);
       setParsedRawSunVoxBuffer(null);
       setParsedRawFurnaceBuffer(null);
+      setParsedRawItBuffer(null);
+      setParsedItSongMessage(undefined);
       setParsedSidMetadata(null);
       setParsedHvscLookup(null);
       setConversionLog([`[SYSTEM] Loaded document: '${incomingName}'`]);
@@ -769,6 +825,7 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
                   <option value=".MOD">.MOD (Amiga ProTracker Module)</option>
                   <option value=".XM">.XM (FastTracker II Extended Module)</option>
                   <option value=".S3M">.S3M (ScreamTracker 3 Module)</option>
+                  <option value=".IT">.IT (Impulse Tracker Module)</option>
                   <option value=".JSON">.JSON (Aria48 Tracker Pattern Matrix)</option>
                 </select>
               </div>
@@ -1124,6 +1181,38 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
                </button>
              )}
 
+             {parsedRawItBuffer && parsedPatterns && onImportSequence && !convertedFileUrl && (
+               <button
+                 id="impulse-load-workstation-btn"
+                 onClick={() => {
+                   unlockAudioContextSync();
+                   onImportSequence(
+                     parsedPatterns,
+                     parsedBpm,
+                     parsedDuration,
+                     parsedTitle,
+                     parsedChipType,
+                     parsedOctaveRange,
+                     parsedChannelsCount,
+                     parsedAllPatterns || undefined,
+                     parsedAudioBuffer || undefined,
+                     parsedChannelSoundFonts || undefined,
+                     parsedRawMidiBuffer || undefined,
+                     file?.name,
+                     undefined,
+                     undefined,
+                     undefined,
+                     undefined,
+                     parsedRawItBuffer,
+                     parsedItSongMessage
+                   );
+                 }}
+                 className="w-full py-2.5 bg-lime-950/70 hover:bg-lime-900/80 text-lime-300 border border-lime-500/50 hover:text-white rounded-xl font-bold text-xs uppercase tracking-widest transition cursor-pointer flex items-center justify-center gap-2 shadow-[0_0_15px_rgba(132,204,22,0.22)] font-mono"
+               >
+                 <span>▶ PLAY IN IMPULSE TRACKER ENGINE</span>
+               </button>
+             )}
+
              {convertedFileUrl && (
                 <div className="flex flex-col gap-2.5">
                   <div className="bg-emerald-950/20 border-2 border-emerald-500/30 rounded-xl p-3 flex items-center justify-between animate-bounce">
@@ -1164,7 +1253,9 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
                           parsedRawSidBuffer || undefined,
                           parsedSidMetadata || undefined,
                           parsedRawSunVoxBuffer || undefined,
-                          parsedRawFurnaceBuffer || undefined
+                          parsedRawFurnaceBuffer || undefined,
+                          parsedRawItBuffer || undefined,
+                          parsedItSongMessage
                         );
                       }}
                       className="w-full py-3 bg-cyan-950/60 hover:bg-cyan-900/70 text-cyan-400 border border-cyan-800/40 hover:text-white rounded-xl font-bold text-xs uppercase tracking-widest transition cursor-pointer flex items-center justify-center gap-2 shadow-[0_0_15px_rgba(34,211,238,0.1)] font-mono duration-300"

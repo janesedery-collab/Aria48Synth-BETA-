@@ -40,6 +40,7 @@ export const CHIPTUNE_MODES = [
   { id: 'mod', label: 'Amiga ProTracker (.MOD)', channels: 4, chip: 'PAULA (Amiga PCM)', ext: '.mod' },
   { id: 'xm', label: 'FastTracker II (.XM)', channels: 8, chip: 'FastTracker PCM', ext: '.xm' },
   { id: 's3m', label: 'ScreamTracker 3 (.S3M)', channels: 16, chip: 'S3M Digital / AdLib', ext: '.s3m' },
+  { id: 'it', label: 'Impulse Tracker (.IT)', channels: 16, chip: 'Impulse Tracker (IT Mixer)', ext: '.it' },
   { id: 'mid', label: 'General MIDI (.MID)', channels: 16, chip: 'General MIDI (SoundFont)', ext: '.mid' },
   { id: 'json', label: 'Aria48 Matrix (.JSON)', channels: 8, chip: 'Universal Synthesizer', ext: '.json' }
 ];
@@ -447,7 +448,7 @@ export default function ExportStudioModal({
                 <span>Export Chiptune (.{selectedChiptuneMode.toUpperCase()})</span>
               </button>
             </div>
-            <div className="grid grid-cols-5 gap-1.5">
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
               {CHIPTUNE_MODES.map(m => (
                 <button
                   key={m.id}
@@ -461,7 +462,19 @@ export default function ExportStudioModal({
                   title={m.label}
                 >
                   <div className="font-bold text-[10px] uppercase">{m.ext}</div>
-                  <div className="text-[8px] text-zinc-500 truncate font-sans">{m.id === 'mod' ? 'ProTracker' : m.id === 'xm' ? 'FastTracker' : m.id === 's3m' ? 'ScreamTrk' : m.id === 'mid' ? 'Std MIDI' : 'Matrix'}</div>
+                  <div className="text-[8px] text-zinc-500 truncate font-sans">
+                    {m.id === 'mod'
+                      ? 'ProTracker'
+                      : m.id === 'xm'
+                      ? 'FastTracker'
+                      : m.id === 's3m'
+                      ? 'ScreamTrk'
+                      : m.id === 'it'
+                      ? 'ImpulseTrk'
+                      : m.id === 'mid'
+                      ? 'Std MIDI'
+                      : 'Matrix'}
+                  </div>
                 </button>
               ))}
             </div>

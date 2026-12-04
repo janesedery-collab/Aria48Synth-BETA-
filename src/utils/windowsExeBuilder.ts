@@ -580,6 +580,16 @@ class X64Builder {
     });
   }
 
+  public leaRsp(dst: Reg64, disp: number): void {
+    this.emit(this.rex(true, dst, Reg64.RSP), 0x8d);
+    if (disp >= -128 && disp <= 127) {
+      this.emit(0x44 | ((dst & 7) << 3), 0x24, disp & 0xff);
+    } else {
+      this.emit(0x84 | ((dst & 7) << 3), 0x24);
+      this.emitI32(disp);
+    }
+  }
+
   public jcc(cc: 'jz' | 'jnz' | 'ja' | 'jae' | 'jb' | 'jbe' | 'jl' | 'jle' | 'jg' | 'jge', labelName: string): void {
     const map: Record<string, number> = {
       jz: 0x84,
@@ -623,8 +633,8 @@ class X64Builder {
   }
 }
 
-// ---------- WIN32 .RSRC PNG ICON DIRECTORY ----------
-function buildIconResourceSection(rsrcBaseRva: number, iconPngBytes: Uint8Array): {
+// ---------- WIN32 .RSRC PNG ICON + WIN10/11 MANIFEST DIRECTORY ----------
+function buildIconAndManifestResourceSection(rsrcBaseRva: number, iconPngBytes: Uint8Array): {
   bytes: Uint8Array;
   size: number;
 } {
@@ -646,9 +656,47 @@ function buildIconResourceSection(rsrcBaseRva: number, iconPngBytes: Uint8Array)
     dv.setUint16(18, 1, true); // icon resource ID = 1
   }
 
-  const treeHeaderLen = 160;
+  const manifestBytes = new TextEncoder().encode(
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n` +
+      `<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\r\n` +
+      `  <assemblyIdentity version="2.5.0.0" processorArchitecture="amd64" name="Aria48.Tracker.Offline" type="win32"/>\r\n` +
+      `  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">\r\n` +
+      `    <security>\r\n` +
+      `      <requestedPrivileges>\r\n` +
+      `        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>\r\n` +
+      `      </requestedPrivileges>\r\n` +
+      `    </security>\r\n` +
+      `  </trustInfo>\r\n` +
+      `  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">\r\n` +
+      `    <application>\r\n` +
+      `      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>\r\n` +
+      `      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>\r\n` +
+      `      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>\r\n` +
+      `      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>\r\n` +
+      `    </application>\r\n` +
+      `  </compatibility>\r\n` +
+      `  <application xmlns="urn:schemas-microsoft-com:asm.v3">\r\n` +
+      `    <windowsSettings>\r\n` +
+      `      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>\r\n` +
+      `      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>\r\n` +
+      `    </windowsSettings>\r\n` +
+      `  </application>\r\n` +
+      `</assembly>\r\n`
+  );
+
+  // Directory + DataEntry table layout (232 bytes):
+  //   0..39   : Root (3 entries: 3, 14, 24)
+  //   40..63  : Type 3  (RT_ICON) -> ID 1
+  //   64..87  : ID 1    -> Lang 0x0409 -> DataEntry 0 @ 184
+  //   88..111 : Type 14 (RT_GROUP_ICON) -> ID 101
+  //   112..135: ID 101  -> Lang 0x0409 -> DataEntry 1 @ 200
+  //   136..159: Type 24 (RT_MANIFEST) -> ID 1
+  //   160..183: ID 1    -> Lang 0x0409 -> DataEntry 2 @ 216
+  //   184..231: 3 IMAGE_RESOURCE_DATA_ENTRY structs (16 bytes each)
+  const treeHeaderLen = 232;
   const grpOff = treeHeaderLen;
-  const pngOff = alignUp(grpOff + grpIconData.length, 4);
+  const manifestOff = alignUp(grpOff + grpIconData.length, 4);
+  const pngOff = alignUp(manifestOff + manifestBytes.length, 4);
   const totalLen = pngOff + iconPngBytes.length;
 
   const buf = new Uint8Array(totalLen);
@@ -664,35 +712,72 @@ function buildIconResourceSection(rsrcBaseRva: number, iconPngBytes: Uint8Array)
     });
   };
 
-  // Root (off 0): bit 31 set for subdirectory offsets
+  // Root (off 0): ID entries sorted ascending (3, 14, 24), bit 31 = subdir
   writeDir(0, [
-    [3, 0x80000000 | 32],
-    [14, 0x80000000 | 80],
+    [3, 0x80000000 | 40],
+    [14, 0x80000000 | 88],
+    [24, 0x80000000 | 136],
   ]);
-  // RT_ICON (3) -> ID 1
-  writeDir(32, [[1, 0x80000000 | 56]]);
-  // ID 1 -> Lang 1033 (0x0409) -> DataEntry 1 (off 128)
-  writeDir(56, [[0x0409, 128]]);
-  // RT_GROUP_ICON (14) -> ID 101
-  writeDir(80, [[101, 0x80000000 | 104]]);
-  // ID 101 -> Lang 1033 (0x0409) -> DataEntry 2 (off 144)
-  writeDir(104, [[0x0409, 144]]);
+  writeDir(40, [[1, 0x80000000 | 64]]);
+  writeDir(64, [[0x0409, 184]]);
+  writeDir(88, [[101, 0x80000000 | 112]]);
+  writeDir(112, [[0x0409, 200]]);
+  writeDir(136, [[1, 0x80000000 | 160]]);
+  writeDir(160, [[0x0409, 216]]);
 
-  // DataEntry 1 (RT_ICON)
-  dv.setUint32(128 + 0, rsrcBaseRva + pngOff, true);
-  dv.setUint32(128 + 4, iconPngBytes.length, true);
-  dv.setUint32(128 + 8, 0, true);
-  dv.setUint32(128 + 12, 0, true);
-
-  // DataEntry 2 (RT_GROUP_ICON)
-  dv.setUint32(144 + 0, rsrcBaseRva + grpOff, true);
-  dv.setUint32(144 + 4, grpIconData.length, true);
-  dv.setUint32(144 + 8, 0, true);
-  dv.setUint32(144 + 12, 0, true);
+  // DataEntry 0 (RT_ICON)
+  dv.setUint32(184 + 0, rsrcBaseRva + pngOff, true);
+  dv.setUint32(184 + 4, iconPngBytes.length, true);
+  // DataEntry 1 (RT_GROUP_ICON)
+  dv.setUint32(200 + 0, rsrcBaseRva + grpOff, true);
+  dv.setUint32(200 + 4, grpIconData.length, true);
+  // DataEntry 2 (RT_MANIFEST)
+  dv.setUint32(216 + 0, rsrcBaseRva + manifestOff, true);
+  dv.setUint32(216 + 4, manifestBytes.length, true);
 
   buf.set(grpIconData, grpOff);
+  buf.set(manifestBytes, manifestOff);
   buf.set(iconPngBytes, pngOff);
   return { bytes: buf, size: buf.length };
+}
+
+function wrapPngAsIco(pngBytes: Uint8Array): Uint8Array {
+  const out = new Uint8Array(22 + pngBytes.length);
+  const dv = new DataView(out.buffer);
+  dv.setUint16(0, 0, true); // reserved
+  dv.setUint16(2, 1, true); // ICO type
+  dv.setUint16(4, 1, true); // image count
+  dv.setUint8(6, 0); // width (256/png)
+  dv.setUint8(7, 0); // height (256/png)
+  dv.setUint8(8, 0);
+  dv.setUint8(9, 0);
+  dv.setUint16(10, 1, true); // planes
+  dv.setUint16(12, 32, true); // bpp
+  dv.setUint32(14, pngBytes.length, true);
+  dv.setUint32(18, 22, true);
+  out.set(pngBytes, 22);
+  return out;
+}
+
+function computePeCheckSum(exeBytes: Uint8Array, checksumFieldByteOffset: number): number {
+  let sum = 0;
+  const skipW0 = checksumFieldByteOffset >>> 1;
+  const skipW1 = skipW0 + 1;
+  const len = exeBytes.length;
+  const fullWords = len >>> 1;
+
+  for (let w = 0; w < fullWords; w++) {
+    if (w === skipW0 || w === skipW1) continue;
+    const val = exeBytes[w * 2] | (exeBytes[w * 2 + 1] << 8);
+    sum += val;
+    sum = (sum & 0xffff) + (sum >>> 16);
+  }
+  if ((len & 1) !== 0) {
+    sum += exeBytes[len - 1];
+    sum = (sum & 0xffff) + (sum >>> 16);
+  }
+  sum = (sum & 0xffff) + (sum >>> 16);
+  return (sum + len) >>> 0;
 }
 
 /**
@@ -734,6 +819,7 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
         'ReadFile',
         'Sleep',
         'VirtualAlloc',
+        'VirtualFree',
       ],
     },
     {
@@ -742,7 +828,19 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
     },
     {
       dll: 'WS2_32.dll',
-      funcs: ['WSAStartup', 'accept', 'bind', 'closesocket', 'getsockname', 'listen', 'recv', 'send', 'socket'],
+      funcs: [
+        'WSAStartup',
+        'accept',
+        'bind',
+        'closesocket',
+        'getsockname',
+        'listen',
+        'recv',
+        'send',
+        'setsockopt',
+        'shutdown',
+        'socket',
+      ],
     },
     {
       dll: 'SHELL32.dll',
@@ -753,17 +851,17 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   // Layout inside .rdata:
   // 0x0000: Import Descriptors ((dllImports.length + 1) * 20 bytes)
   // 0x0080: IAT (sum(funcs + 1) * 8 bytes)
-  // 0x0200: ILT (mirror of IAT)
-  // 0x0380: Hint/Name table + DLL ASCII names
-  // 0x0900+: Static UTF-16 & ASCII strings
-  const rdataBytes = new Uint8Array(0x2000);
+  // 0x0240: ILT (mirror of IAT)
+  // 0x0400: Hint/Name table + DLL ASCII names
+  // 0x0A00+: Static UTF-16 & ASCII strings
+  const rdataBytes = new Uint8Array(0x2800);
   const rdv = new DataView(rdataBytes.buffer);
   const iatSlotRva = new Map<string, number>();
 
   const IDT_OFF = 0x0000;
   const IAT_OFF = 0x0080;
-  const ILT_OFF = 0x0200;
-  let hnCursor = 0x0380;
+  const ILT_OFF = 0x0240;
+  let hnCursor = 0x0400;
 
   const writeAsciiAt = (off: number, str: string): number => {
     const enc = new TextEncoder().encode(str);
@@ -808,7 +906,7 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   });
 
   const iatTotalBytes = thunkIndex * 8;
-  let strCursor = 0x0900;
+  let strCursor = 0x0a00;
   const addRdataBytes = (data: Uint8Array, align = 2): { rva: number; len: number } => {
     strCursor = alignUp(strCursor, align);
     const rva = RDATA_RVA + strCursor;
@@ -834,12 +932,16 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   const wCandEdge1 = addRdataBytes(encodeUtf16LeNull('%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe')).rva;
   const wCandEdge2 = addRdataBytes(encodeUtf16LeNull('%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe')).rva;
   const wCandEdge3 = addRdataBytes(encodeUtf16LeNull('%LocalAppData%\\Microsoft\\Edge\\Application\\msedge.exe')).rva;
-  const wCandChrome = addRdataBytes(encodeUtf16LeNull('%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe')).rva;
-  const wCandList = [wCandEdge1, wCandEdge2, wCandEdge3, wCandChrome];
+  const wCandChrome1 = addRdataBytes(encodeUtf16LeNull('%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe')).rva;
+  const wCandChrome2 = addRdataBytes(encodeUtf16LeNull('%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe')).rva;
+  const wCandChrome3 = addRdataBytes(encodeUtf16LeNull('%LocalAppData%\\Google\\Chrome\\Application\\chrome.exe')).rva;
+  const wCandList = [wCandEdge1, wCandEdge2, wCandEdge3, wCandChrome1, wCandChrome2, wCandChrome3];
 
   const wProfileTmpl = addRdataBytes(encodeUtf16LeNull('%LocalAppData%\\Aria48TrackerWin')).rva;
   const wCmdFmt = addRdataBytes(
-    encodeUtf16LeNull('"%s" --app=http://127.0.0.1:%u/index.html --user-data-dir="%s" --class=Aria48Tracker')
+    encodeUtf16LeNull(
+      '"%s" --app=http://127.0.0.1:%u/index.html --user-data-dir="%s" --no-first-run --no-default-browser-check --class=Aria48Tracker'
+    )
   ).rva;
   const wUrlFmt = addRdataBytes(encodeUtf16LeNull('http://127.0.0.1:%u/index.html')).rva;
   const wOpenVerb = addRdataBytes(encodeUtf16LeNull('open')).rva;
@@ -870,8 +972,7 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   const G_BROWSER_PATH_W = DATA_RVA + 0x0560; // 600 bytes
   const G_PROFILE_DIR_W = DATA_RVA + 0x07c0; // 600 bytes
   const G_CMD_BUF_W = DATA_RVA + 0x0a20; // 2048 bytes
-  const G_REQ_BUF = DATA_RVA + 0x1220; // 4096 bytes
-  const DATA_VIRTUAL_SIZE = 0x2220;
+  const DATA_VIRTUAL_SIZE = 0x1240;
   const RSRC_RVA = DATA_RVA + alignUp(DATA_VIRTUAL_SIZE, SECTION_ALIGN);
 
   // ---------- 3. ASSEMBLE X86-64 CODE IN .TEXT ----------
@@ -900,10 +1001,10 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   asm.movImm32(Reg64.R8, 280);
   asm.callIat(iat('GetModuleFileNameW'));
 
-  // CreateFileW(path, GENERIC_READ=0x80000000, FILE_SHARE_READ=1, NULL, OPEN_EXISTING=3, FILE_ATTR_NORMAL=0x80, NULL)
+  // CreateFileW(path, GENERIC_READ=0x80000000, FILE_SHARE_READ|WRITE|DELETE=7, NULL, OPEN_EXISTING=3, FILE_ATTR_NORMAL=0x80, NULL)
   asm.leaRva(Reg64.RCX, G_EXE_PATH_W);
   asm.movImm32(Reg64.RDX, 0x80000000);
-  asm.movImm32(Reg64.R8, 1);
+  asm.movImm32(Reg64.R8, 7);
   asm.xor32(Reg64.R9, Reg64.R9);
   asm.movImm32ToRsp(0x20, 3);
   asm.movImm32ToRsp(0x28, 0x80);
@@ -1127,7 +1228,7 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   asm.movImm32ToRsp(0x28, 1); // SW_SHOWNORMAL
   asm.callIat(iat('ShellExecuteW'));
 
-  // 5) Main loopback HTTP/1.1 accept loop (r12 = listenSock, rbp = fileBuf)
+  // 5) Main concurrent HTTP accept loop (r12 = listenSock)
   asm.label('accept_loop');
   asm.mov64(Reg64.RCX, Reg64.R12);
   asm.xor32(Reg64.RDX, Reg64.RDX);
@@ -1135,152 +1236,26 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   asm.callIat(iat('accept'));
   asm.mov64(Reg64.RDI, Reg64.RAX); // rdi = clientSock
   asm.cmp64Imm(Reg64.RDI, -1);
-  asm.jcc('jnz', 'got_client');
+  asm.jcc('jnz', 'spawn_client');
   asm.movImm32(Reg64.RCX, 15);
   asm.callIat(iat('Sleep'));
   asm.jmp('accept_loop');
 
-  asm.label('got_client');
-  asm.mov64(Reg64.RCX, Reg64.RDI);
-  asm.leaRva(Reg64.RDX, G_REQ_BUF);
-  asm.movImm32(Reg64.R8, 4094);
-  asm.xor32(Reg64.R9, Reg64.R9);
-  asm.callIat(iat('recv'));
-  asm.cmp32Imm(Reg64.RAX, 0);
-  asm.jcc('jle', 'close_client');
+  asm.label('spawn_client');
+  asm.xor32(Reg64.RCX, Reg64.RCX);
+  asm.xor32(Reg64.RDX, Reg64.RDX);
+  asm.leaLabel(Reg64.R8, 'client_thread');
+  asm.mov64(Reg64.R9, Reg64.RDI); // lpParameter = (LPVOID)clientSock
+  asm.movImm64ToRspZero(0x20);
+  asm.movImm64ToRspZero(0x28);
+  asm.callIat(iat('CreateThread'));
+  asm.test64(Reg64.RAX, Reg64.RAX);
+  asm.jcc('jz', 'spawn_fail');
+  asm.mov64(Reg64.RCX, Reg64.RAX);
+  asm.callIat(iat('CloseHandle'));
+  asm.jmp('accept_loop');
 
-  // Null-terminate received HTTP request buffer
-  asm.mov32(Reg64.RAX, Reg64.RAX);
-  asm.leaRva(Reg64.RBX, G_REQ_BUF);
-  asm.add64(Reg64.RBX, Reg64.RAX);
-  asm.storeByteBase(Reg64.RBX, 0, 0);
-
-  // Parse request URL path: find first ' ' -> pathStart (rsi), scan until ' ', '?', '\r', '\n', or 0 -> terminate with 0
-  asm.leaRva(Reg64.RSI, G_REQ_BUF);
-  asm.label('find_sp');
-  asm.movZeroExtByte(Reg64.RAX, Reg64.RSI, 0);
-  asm.cmp32Imm(Reg64.RAX, 0);
-  asm.jcc('jz', 'send_404');
-  asm.cmp32Imm(Reg64.RAX, 0x20); // ' '
-  asm.jcc('jz', 'found_sp');
-  asm.inc64(Reg64.RSI);
-  asm.jmp('find_sp');
-
-  asm.label('found_sp');
-  asm.inc64(Reg64.RSI); // rsi = start of path (e.g. "/index.html")
-  asm.mov64(Reg64.RBX, Reg64.RSI);
-  asm.label('find_end');
-  asm.movZeroExtByte(Reg64.RAX, Reg64.RBX, 0);
-  asm.cmp32Imm(Reg64.RAX, 0);
-  asm.jcc('jz', 'term_path');
-  asm.cmp32Imm(Reg64.RAX, 0x20); // ' '
-  asm.jcc('jz', 'term_path');
-  asm.cmp32Imm(Reg64.RAX, 0x3f); // '?'
-  asm.jcc('jz', 'term_path');
-  asm.cmp32Imm(Reg64.RAX, 0x0d); // '\r'
-  asm.jcc('jz', 'term_path');
-  asm.cmp32Imm(Reg64.RAX, 0x0a); // '\n'
-  asm.jcc('jz', 'term_path');
-  asm.inc64(Reg64.RBX);
-  asm.jmp('find_end');
-
-  asm.label('term_path');
-  asm.storeByteBase(Reg64.RBX, 0, 0);
-
-  // If path == "/", remap rsi to "/index.html"
-  asm.movZeroExtByte(Reg64.RAX, Reg64.RSI, 0);
-  asm.cmp32Imm(Reg64.RAX, 0x2f); // '/'
-  asm.jcc('jnz', 'check_ping');
-  asm.movZeroExtByte(Reg64.RAX, Reg64.RSI, 1);
-  asm.test32(Reg64.RAX, Reg64.RAX);
-  asm.jcc('jnz', 'check_ping');
-  asm.leaRva(Reg64.RSI, strIndexHtml);
-
-  // Check "/__aria48_ping"
-  asm.label('check_ping');
-  asm.mov64(Reg64.RCX, Reg64.RSI);
-  asm.leaRva(Reg64.RDX, strPingPath);
-  asm.callLabel('str_eq');
-  asm.test32(Reg64.RAX, Reg64.RAX);
-  asm.jcc('jz', 'check_bye');
-
-  asm.callIat(iat('GetTickCount64'));
-  asm.movStoreRva64(G_LAST_PING, Reg64.RAX);
-  asm.xor32(Reg64.RAX, Reg64.RAX);
-  asm.movStoreRva64(G_BYE_TICK, Reg64.RAX);
-  asm.mov64(Reg64.RCX, Reg64.RDI);
-  asm.leaRva(Reg64.RDX, resp204.rva);
-  asm.movImm32(Reg64.R8, resp204.len);
-  asm.callLabel('send_all');
-  asm.jmp('close_client');
-
-  // Check "/__aria48_bye"
-  asm.label('check_bye');
-  asm.mov64(Reg64.RCX, Reg64.RSI);
-  asm.leaRva(Reg64.RDX, strByePath);
-  asm.callLabel('str_eq');
-  asm.test32(Reg64.RAX, Reg64.RAX);
-  asm.jcc('jz', 'lookup_asset');
-
-  asm.callIat(iat('GetTickCount64'));
-  asm.movStoreRva64(G_BYE_TICK, Reg64.RAX);
-  asm.mov64(Reg64.RCX, Reg64.RDI);
-  asm.leaRva(Reg64.RDX, resp204.rva);
-  asm.movImm32(Reg64.R8, resp204.len);
-  asm.callLabel('send_all');
-  asm.jmp('close_client');
-
-  // Lookup requested path across asset table (entry = 32 bytes each)
-  asm.label('lookup_asset');
-  asm.movLoadRva64(Reg64.R13, G_ASSET_TABLE); // r13 = current AssetEntry ptr
-  asm.movLoadRva32(Reg64.R14, G_ASSET_COUNT); // r14d = remaining count
-  asm.test32(Reg64.R14, Reg64.R14);
-  asm.jcc('jz', 'send_404');
-
-  asm.label('asset_loop');
-  asm.mov64(Reg64.RCX, Reg64.RSI);
-  asm.movFromBase32(Reg64.RDX, Reg64.R13, 0); // pathOff
-  asm.add64(Reg64.RDX, Reg64.RBP);
-  asm.callLabel('str_eq');
-  asm.test32(Reg64.RAX, Reg64.RAX);
-  asm.jcc('jnz', 'asset_found');
-
-  asm.add64Imm(Reg64.R13, 32);
-  asm.dec32(Reg64.R14);
-  asm.jcc('jnz', 'asset_loop');
-  asm.jmp('send_404');
-
-  asm.label('asset_found');
-  // Refresh ping tick implicitly on real page traffic as well
-  asm.callIat(iat('GetTickCount64'));
-  asm.movStoreRva64(G_LAST_PING, Reg64.RAX);
-
-  // Send prebuilt HTTP headers ([r13 + 8] offset, [r13 + 12] length)
-  asm.mov64(Reg64.RCX, Reg64.RDI);
-  asm.movFromBase32(Reg64.RDX, Reg64.R13, 8);
-  asm.add64(Reg64.RDX, Reg64.RBP);
-  asm.movFromBase32(Reg64.R8, Reg64.R13, 12);
-  asm.callLabel('send_all');
-  asm.test32(Reg64.RAX, Reg64.RAX);
-  asm.jcc('jz', 'close_client');
-
-  // Send asset payload ([r13 + 16] offset, [r13 + 20] length)
-  asm.movFromBase32(Reg64.R8, Reg64.R13, 20);
-  asm.test32(Reg64.R8, Reg64.R8);
-  asm.jcc('jz', 'close_client');
-  asm.mov64(Reg64.RCX, Reg64.RDI);
-  asm.movFromBase32(Reg64.RDX, Reg64.R13, 16);
-  asm.add64(Reg64.RDX, Reg64.RBP);
-  asm.callLabel('send_all');
-  asm.jmp('close_client');
-
-  asm.label('send_404');
-  asm.mov64(Reg64.RCX, Reg64.RDI);
-  asm.leaRva(Reg64.RDX, resp404.rva);
-  asm.movImm32(Reg64.R8, resp404.len);
-  asm.callLabel('send_all');
-
-  asm.label('close_client');
+  asm.label('spawn_fail');
   asm.mov64(Reg64.RCX, Reg64.RDI);
   asm.callIat(iat('closesocket'));
   asm.jmp('accept_loop');
@@ -1293,6 +1268,219 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   asm.callIat(iat('MessageBoxW'));
   asm.movImm32(Reg64.RCX, 1);
   asm.callIat(iat('ExitProcess'));
+
+  // --- client_thread(RCX=clientSock) ---
+  // RSP on entry = 16k+8; 8 pushes -> 16m+8; sub rsp, 0x48 -> 16n aligned
+  asm.label('client_thread');
+  asm.push(Reg64.RBX);
+  asm.push(Reg64.RBP);
+  asm.push(Reg64.RSI);
+  asm.push(Reg64.RDI);
+  asm.push(Reg64.R12);
+  asm.push(Reg64.R13);
+  asm.push(Reg64.R14);
+  asm.push(Reg64.R15);
+  asm.subRspImm(0x48);
+
+  asm.mov64(Reg64.RDI, Reg64.RCX); // rdi = clientSock
+  asm.movLoadRva64(Reg64.R12, G_FILE_BUF); // r12 = fileBuf
+
+  // Set SO_RCVTIMEO = 5000ms so idle browser preconnect sockets time out cleanly
+  asm.movImm32ToRsp(0x40, 5000);
+  asm.mov64(Reg64.RCX, Reg64.RDI);
+  asm.movImm32(Reg64.RDX, 0xffff); // SOL_SOCKET
+  asm.movImm32(Reg64.R8, 0x1006); // SO_RCVTIMEO
+  asm.leaRsp(Reg64.R9, 0x40);
+  asm.movImm32ToRsp(0x20, 4);
+  asm.callIat(iat('setsockopt'));
+
+  // Allocate per-thread 4096-byte HTTP request buffer
+  asm.xor32(Reg64.RCX, Reg64.RCX);
+  asm.movImm32(Reg64.RDX, 4096);
+  asm.movImm32(Reg64.R8, 0x3000);
+  asm.movImm32(Reg64.R9, 4);
+  asm.callIat(iat('VirtualAlloc'));
+  asm.mov64(Reg64.RBP, Reg64.RAX); // rbp = reqBuf
+  asm.test64(Reg64.RBP, Reg64.RBP);
+  asm.jcc('jz', 'ct_close_sock');
+
+  // recv(clientSock, reqBuf, 4094, 0)
+  asm.mov64(Reg64.RCX, Reg64.RDI);
+  asm.mov64(Reg64.RDX, Reg64.RBP);
+  asm.movImm32(Reg64.R8, 4094);
+  asm.xor32(Reg64.R9, Reg64.R9);
+  asm.callIat(iat('recv'));
+  asm.cmp32Imm(Reg64.RAX, 0);
+  asm.jcc('jle', 'ct_free_buf');
+
+  // Null-terminate received HTTP request buffer
+  asm.mov32(Reg64.RAX, Reg64.RAX);
+  asm.mov64(Reg64.RBX, Reg64.RBP);
+  asm.add64(Reg64.RBX, Reg64.RAX);
+  asm.storeByteBase(Reg64.RBX, 0, 0);
+
+  // Detect HEAD ('H') vs GET/POST so HEAD omits body
+  asm.xor32(Reg64.R15, Reg64.R15);
+  asm.movZeroExtByte(Reg64.RAX, Reg64.RBP, 0);
+  asm.cmp32Imm(Reg64.RAX, 0x48); // 'H'
+  asm.jcc('jnz', 'ct_not_head');
+  asm.movImm32(Reg64.R15, 1);
+  asm.label('ct_not_head');
+
+  // Parse request URL path: find first ' ' -> pathStart (rsi), scan until ' ', '?', '\r', '\n', or 0 -> terminate with 0
+  asm.mov64(Reg64.RSI, Reg64.RBP);
+  asm.label('ct_find_sp');
+  asm.movZeroExtByte(Reg64.RAX, Reg64.RSI, 0);
+  asm.cmp32Imm(Reg64.RAX, 0);
+  asm.jcc('jz', 'ct_send_404');
+  asm.cmp32Imm(Reg64.RAX, 0x20); // ' '
+  asm.jcc('jz', 'ct_found_sp');
+  asm.inc64(Reg64.RSI);
+  asm.jmp('ct_find_sp');
+
+  asm.label('ct_found_sp');
+  asm.inc64(Reg64.RSI); // rsi = start of path (e.g. "/index.html")
+  asm.mov64(Reg64.RBX, Reg64.RSI);
+  asm.label('ct_find_end');
+  asm.movZeroExtByte(Reg64.RAX, Reg64.RBX, 0);
+  asm.cmp32Imm(Reg64.RAX, 0);
+  asm.jcc('jz', 'ct_term_path');
+  asm.cmp32Imm(Reg64.RAX, 0x20); // ' '
+  asm.jcc('jz', 'ct_term_path');
+  asm.cmp32Imm(Reg64.RAX, 0x3f); // '?'
+  asm.jcc('jz', 'ct_term_path');
+  asm.cmp32Imm(Reg64.RAX, 0x0d); // '\r'
+  asm.jcc('jz', 'ct_term_path');
+  asm.cmp32Imm(Reg64.RAX, 0x0a); // '\n'
+  asm.jcc('jz', 'ct_term_path');
+  asm.inc64(Reg64.RBX);
+  asm.jmp('ct_find_end');
+
+  asm.label('ct_term_path');
+  asm.storeByteBase(Reg64.RBX, 0, 0);
+
+  // If path == "/", remap rsi to "/index.html"
+  asm.movZeroExtByte(Reg64.RAX, Reg64.RSI, 0);
+  asm.cmp32Imm(Reg64.RAX, 0x2f); // '/'
+  asm.jcc('jnz', 'ct_check_ping');
+  asm.movZeroExtByte(Reg64.RAX, Reg64.RSI, 1);
+  asm.test32(Reg64.RAX, Reg64.RAX);
+  asm.jcc('jnz', 'ct_check_ping');
+  asm.leaRva(Reg64.RSI, strIndexHtml);
+
+  // Check "/__aria48_ping"
+  asm.label('ct_check_ping');
+  asm.mov64(Reg64.RCX, Reg64.RSI);
+  asm.leaRva(Reg64.RDX, strPingPath);
+  asm.callLabel('str_eq');
+  asm.test32(Reg64.RAX, Reg64.RAX);
+  asm.jcc('jz', 'ct_check_bye');
+
+  asm.callIat(iat('GetTickCount64'));
+  asm.movStoreRva64(G_LAST_PING, Reg64.RAX);
+  asm.xor32(Reg64.RAX, Reg64.RAX);
+  asm.movStoreRva64(G_BYE_TICK, Reg64.RAX);
+  asm.mov64(Reg64.RCX, Reg64.RDI);
+  asm.leaRva(Reg64.RDX, resp204.rva);
+  asm.movImm32(Reg64.R8, resp204.len);
+  asm.callLabel('send_all');
+  asm.jmp('ct_shutdown');
+
+  // Check "/__aria48_bye"
+  asm.label('ct_check_bye');
+  asm.mov64(Reg64.RCX, Reg64.RSI);
+  asm.leaRva(Reg64.RDX, strByePath);
+  asm.callLabel('str_eq');
+  asm.test32(Reg64.RAX, Reg64.RAX);
+  asm.jcc('jz', 'ct_lookup_asset');
+
+  asm.callIat(iat('GetTickCount64'));
+  asm.movStoreRva64(G_BYE_TICK, Reg64.RAX);
+  asm.mov64(Reg64.RCX, Reg64.RDI);
+  asm.leaRva(Reg64.RDX, resp204.rva);
+  asm.movImm32(Reg64.R8, resp204.len);
+  asm.callLabel('send_all');
+  asm.jmp('ct_shutdown');
+
+  // Lookup requested path across asset table (entry = 32 bytes each)
+  asm.label('ct_lookup_asset');
+  asm.movLoadRva64(Reg64.R13, G_ASSET_TABLE); // r13 = current AssetEntry ptr
+  asm.movLoadRva32(Reg64.R14, G_ASSET_COUNT); // r14d = remaining count
+  asm.test32(Reg64.R14, Reg64.R14);
+  asm.jcc('jz', 'ct_send_404');
+
+  asm.label('ct_asset_loop');
+  asm.mov64(Reg64.RCX, Reg64.RSI);
+  asm.movFromBase32(Reg64.RDX, Reg64.R13, 0); // pathOff
+  asm.add64(Reg64.RDX, Reg64.R12);
+  asm.callLabel('str_eq');
+  asm.test32(Reg64.RAX, Reg64.RAX);
+  asm.jcc('jnz', 'ct_asset_found');
+
+  asm.add64Imm(Reg64.R13, 32);
+  asm.dec32(Reg64.R14);
+  asm.jcc('jnz', 'ct_asset_loop');
+  asm.jmp('ct_send_404');
+
+  asm.label('ct_asset_found');
+  // Refresh ping tick implicitly on real page traffic as well
+  asm.callIat(iat('GetTickCount64'));
+  asm.movStoreRva64(G_LAST_PING, Reg64.RAX);
+
+  // Send prebuilt HTTP headers ([r13 + 8] offset, [r13 + 12] length)
+  asm.mov64(Reg64.RCX, Reg64.RDI);
+  asm.movFromBase32(Reg64.RDX, Reg64.R13, 8);
+  asm.add64(Reg64.RDX, Reg64.R12);
+  asm.movFromBase32(Reg64.R8, Reg64.R13, 12);
+  asm.callLabel('send_all');
+  asm.test32(Reg64.RAX, Reg64.RAX);
+  asm.jcc('jz', 'ct_shutdown');
+
+  // Skip body if HEAD request
+  asm.test32(Reg64.R15, Reg64.R15);
+  asm.jcc('jnz', 'ct_shutdown');
+
+  // Send asset payload ([r13 + 16] offset, [r13 + 20] length)
+  asm.movFromBase32(Reg64.R8, Reg64.R13, 20);
+  asm.test32(Reg64.R8, Reg64.R8);
+  asm.jcc('jz', 'ct_shutdown');
+  asm.mov64(Reg64.RCX, Reg64.RDI);
+  asm.movFromBase32(Reg64.RDX, Reg64.R13, 16);
+  asm.add64(Reg64.RDX, Reg64.R12);
+  asm.callLabel('send_all');
+  asm.jmp('ct_shutdown');
+
+  asm.label('ct_send_404');
+  asm.mov64(Reg64.RCX, Reg64.RDI);
+  asm.leaRva(Reg64.RDX, resp404.rva);
+  asm.movImm32(Reg64.R8, resp404.len);
+  asm.callLabel('send_all');
+
+  asm.label('ct_shutdown');
+  asm.mov64(Reg64.RCX, Reg64.RDI);
+  asm.movImm32(Reg64.RDX, 1); // SD_SEND
+  asm.callIat(iat('shutdown'));
+
+  asm.label('ct_free_buf');
+  asm.mov64(Reg64.RCX, Reg64.RBP);
+  asm.xor32(Reg64.RDX, Reg64.RDX);
+  asm.movImm32(Reg64.R8, 0x8000); // MEM_RELEASE
+  asm.callIat(iat('VirtualFree'));
+
+  asm.label('ct_close_sock');
+  asm.mov64(Reg64.RCX, Reg64.RDI);
+  asm.callIat(iat('closesocket'));
+  asm.xor32(Reg64.RAX, Reg64.RAX);
+  asm.addRspImm(0x48);
+  asm.pop(Reg64.R15);
+  asm.pop(Reg64.R14);
+  asm.pop(Reg64.R13);
+  asm.pop(Reg64.R12);
+  asm.pop(Reg64.RDI);
+  asm.pop(Reg64.RSI);
+  asm.pop(Reg64.RBP);
+  asm.pop(Reg64.RBX);
+  asm.ret();
 
   // --- watchdog_thread(lpParam) ---
   // RSP on entry = 16k+8; 1 push + sub rsp, 0x20 -> 16n aligned
@@ -1383,22 +1571,32 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
     throw new Error(`.text code size (${textMachineCode.length}) exceeded single 4KB page budget`);
   }
 
-  // ---------- 4. BUILD .RSRC ICON SECTION ----------
+  // ---------- 4. BUILD .RSRC ICON + MANIFEST & .RELOC ASLR SECTION ----------
   const effectiveIconPng = input.iconPngBytes && input.iconPngBytes.length >= 24 ? input.iconPngBytes : FALLBACK_1X1_PNG;
-  const rsrcSection = buildIconResourceSection(RSRC_RVA, effectiveIconPng);
+  const rsrcSection = buildIconAndManifestResourceSection(RSRC_RVA, effectiveIconPng);
+  const RELOC_RVA = RSRC_RVA + alignUp(rsrcSection.size, SECTION_ALIGN);
+  // Minimal valid Base Relocation block (PageRVA = TEXT_RVA, BlockSize = 8, 0 entries) for Win11 Mandatory ASLR
+  const relocBytes = new Uint8Array(8);
+  {
+    const rdvReloc = new DataView(relocBytes.buffer);
+    rdvReloc.setUint32(0, TEXT_RVA, true);
+    rdvReloc.setUint32(4, 8, true);
+  }
 
   // ---------- 5. ASSEMBLE PE32+ HEADERS & SECTIONS ----------
   const textRawLen = alignUp(textMachineCode.length, FILE_ALIGN);
   const rdataRawLen = alignUp(trimmedRdata.length, FILE_ALIGN);
-  const dataRawLen = FILE_ALIGN; // minimal zero-filled raw disk backing for .data
+  const dataRawLen = alignUp(DATA_VIRTUAL_SIZE, FILE_ALIGN);
   const rsrcRawLen = alignUp(rsrcSection.size, FILE_ALIGN);
+  const relocRawLen = FILE_ALIGN;
 
   const HEADER_SIZE = 0x400;
   const textFileOff = HEADER_SIZE;
   const rdataFileOff = textFileOff + textRawLen;
   const dataFileOff = rdataFileOff + rdataRawLen;
   const rsrcFileOff = dataFileOff + dataRawLen;
-  const peTotalSize = rsrcFileOff + rsrcRawLen;
+  const relocFileOff = rsrcFileOff + rsrcRawLen;
+  const peTotalSize = relocFileOff + relocRawLen;
 
   const peBuf = new Uint8Array(peTotalSize);
   const pdv = new DataView(peBuf.buffer);
@@ -1418,7 +1616,7 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
 
   // COFF File Header (20 bytes @ 0x84)
   pdv.setUint16(0x84, 0x8664, true); // IMAGE_FILE_MACHINE_AMD64
-  pdv.setUint16(0x86, 4, true); // NumberOfSections
+  pdv.setUint16(0x86, 5, true); // NumberOfSections (.text, .rdata, .data, .rsrc, .reloc)
   pdv.setUint32(0x88, Math.floor(Date.now() / 1000) >>> 0, true);
   pdv.setUint32(0x8c, 0, true);
   pdv.setUint32(0x90, 0, true);
@@ -1427,12 +1625,12 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
 
   // Optional Header PE32+ (240 bytes @ 0x98..0x188)
   const OPT = 0x98;
-  const sizeOfImage = RSRC_RVA + alignUp(rsrcSection.size, SECTION_ALIGN);
+  const sizeOfImage = RELOC_RVA + SECTION_ALIGN;
   pdv.setUint16(OPT + 0, 0x020b, true); // PE32+
   pdv.setUint8(OPT + 2, 14); // MajorLinkerVersion
   pdv.setUint8(OPT + 3, 0);
   pdv.setUint32(OPT + 4, textRawLen, true); // SizeOfCode
-  pdv.setUint32(OPT + 8, rdataRawLen + dataRawLen + rsrcRawLen, true); // SizeOfInitializedData
+  pdv.setUint32(OPT + 8, rdataRawLen + dataRawLen + rsrcRawLen + relocRawLen, true); // SizeOfInitializedData
   pdv.setUint32(OPT + 12, 0, true); // SizeOfUninitializedData
   pdv.setUint32(OPT + 16, TEXT_RVA, true); // AddressOfEntryPoint
   pdv.setUint32(OPT + 20, TEXT_RVA, true); // BaseOfCode
@@ -1448,9 +1646,10 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   pdv.setUint32(OPT + 52, 0, true); // Win32VersionValue
   pdv.setUint32(OPT + 56, sizeOfImage, true); // SizeOfImage
   pdv.setUint32(OPT + 60, HEADER_SIZE, true); // SizeOfHeaders
-  pdv.setUint32(OPT + 64, 0, true); // CheckSum
+  pdv.setUint32(OPT + 64, 0, true); // CheckSum (computed below)
   pdv.setUint16(OPT + 68, 2, true); // Subsystem = IMAGE_SUBSYSTEM_WINDOWS_GUI
-  pdv.setUint16(OPT + 70, 0x8100, true); // DllCharacteristics = NX_COMPAT | TERMINAL_SERVER_AWARE
+  // DYNAMIC_BASE (0x40) | HIGH_ENTROPY_VA (0x20) | NX_COMPAT (0x100) | TERMINAL_SERVER_AWARE (0x8000)
+  pdv.setUint16(OPT + 70, 0x8160, true);
   pdv.setBigUint64(OPT + 72, 0x100000n, true); // SizeOfStackReserve
   pdv.setBigUint64(OPT + 80, 0x1000n, true); // SizeOfStackCommit
   pdv.setBigUint64(OPT + 88, 0x100000n, true); // SizeOfHeapReserve
@@ -1466,6 +1665,9 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   // [2] Resource Table
   pdv.setUint32(DIR + 2 * 8 + 0, RSRC_RVA, true);
   pdv.setUint32(DIR + 2 * 8 + 4, rsrcSection.size, true);
+  // [5] Base Relocation Table (required for Win10/11 Mandatory ASLR)
+  pdv.setUint32(DIR + 5 * 8 + 0, RELOC_RVA, true);
+  pdv.setUint32(DIR + 5 * 8 + 4, relocBytes.length, true);
   // [12] IAT
   pdv.setUint32(DIR + 12 * 8 + 0, RDATA_RVA + IAT_OFF, true);
   pdv.setUint32(DIR + 12 * 8 + 4, iatTotalBytes, true);
@@ -1495,12 +1697,14 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   writeSectionHeader(1, '.rdata', rdataVirtualSize, RDATA_RVA, rdataRawLen, rdataFileOff, 0x40000040);
   writeSectionHeader(2, '.data', DATA_VIRTUAL_SIZE, DATA_RVA, dataRawLen, dataFileOff, 0xc0000040);
   writeSectionHeader(3, '.rsrc', rsrcSection.size, RSRC_RVA, rsrcRawLen, rsrcFileOff, 0x40000040);
+  writeSectionHeader(4, '.reloc', relocBytes.length, RELOC_RVA, relocRawLen, relocFileOff, 0x42000040);
 
   // Copy section raw bytes
   peBuf.set(textMachineCode, textFileOff);
   peBuf.set(trimmedRdata, rdataFileOff);
   // .data stays zeroed on disk
   peBuf.set(rsrcSection.bytes, rsrcFileOff);
+  peBuf.set(relocBytes, relocFileOff);
 
   // ---------- 6. PACK ASSETS INTO APPENDED IN-MEMORY BUNDLE OVERLAY ----------
   const overlayParts: Uint8Array[] = [];
@@ -1526,8 +1730,16 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
     return fileOffset;
   };
 
+  const bundleFiles = [...input.offlineFiles];
+  if (!bundleFiles.some((f) => f.path.replace(/^\/+/, '').toLowerCase() === 'favicon.ico')) {
+    bundleFiles.push({
+      path: 'favicon.ico',
+      data: wrapPngAsIco(effectiveIconPng),
+    });
+  }
+
   let bundledCount = 0;
-  for (const file of input.offlineFiles) {
+  for (const file of bundleFiles) {
     const cleanRel = file.path.replace(/^\/+/, '');
     const httpPath = `/${cleanRel}`;
     let rawData = file.data;
@@ -1599,6 +1811,9 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   overlayParts.push(trailer);
 
   const exeBytes = concatAll([peBuf, ...overlayParts]);
+  const checksum = computePeCheckSum(exeBytes, OPT + 64);
+  new DataView(exeBytes.buffer).setUint32(OPT + 64, checksum, true);
+
   return {
     exeBytes,
     fileName: `Aria48Tracker-v${versionName}-win-x64-offline.exe`,

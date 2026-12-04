@@ -17,6 +17,7 @@ import { SpessaSynthAdapter } from './SpessaSynthBridge';
 import { TinyRSIDAdapter } from './TinyRSIDAdapter';
 import { SunVoxAdapter, SUNVOX_JS_URL, SUNVOX_WASM_URL } from './SunVoxAdapter';
 import { TinySynthBridge } from './TinySynthBridge';
+import { ImpulseTrackerBridge } from './ImpulseTrackerBridge';
 
 export interface EngineBusDescriptor {
   kind: EngineKind;
@@ -34,6 +35,7 @@ class MasterAudioRouterEngine {
     ['SF2/SFE', { enabled: true, gain: 0.9 }],
     ['TINYRSID', { enabled: true, gain: 0.95 }],
     ['SUNVOX', { enabled: true, gain: 0.95 }],
+    ['IMPULSE', { enabled: true, gain: 0.95 }],
     ['TINYSYNTH', { enabled: true, gain: 0.65 }],
   ]);
   private masterMixBus: GainNode | null = null;
@@ -111,6 +113,7 @@ class MasterAudioRouterEngine {
     void SpessaSynthAdapter.attachToMasterRouter(ctx, this.getEngineInput('SF2/SFE')!);
     void TinyRSIDAdapter.attachToMasterRouter(ctx, this.getEngineInput('TINYRSID')!);
     void SunVoxAdapter.attachToMasterRouter(ctx, this.getEngineInput('SUNVOX')!);
+    void ImpulseTrackerBridge.ensureAudioNode(ctx);
 
     return ctx;
   }
@@ -157,6 +160,7 @@ class MasterAudioRouterEngine {
     }
     if (kind === 'FURNACE') FurnaceBridge.setEngineEnabled(enabled);
     if (kind === 'TINYSYNTH') TinySynthBridge.setEnabled(enabled);
+    if (kind === 'IMPULSE') ImpulseTrackerBridge.setEngineEnabled(enabled);
     this.notify();
   }
 
@@ -209,6 +213,9 @@ class MasterAudioRouterEngine {
     if (lower.endsWith('.mid') || lower.endsWith('.midi') || lower.endsWith('.rmi') || lower.endsWith('.kar') || lower.endsWith('.mod') || lower.endsWith('.xm') || lower.endsWith('.s3m')) {
       return 'SF2/SFE';
     }
+    if (lower.endsWith('.it')) {
+      return 'IMPULSE';
+    }
     return 'FURNACE';
   }
 
@@ -218,6 +225,7 @@ class MasterAudioRouterEngine {
   public detectEngineForChannel(ch?: Partial<Channel>): EngineKind {
     const chip = (ch?.chip || '').toLowerCase();
     const preset = (ch?.soundFontPreset || '').toLowerCase();
+    if (chip.includes('impulse') || chip.includes('it mixer')) return 'IMPULSE';
     if (chip.includes('sunvox')) return 'SUNVOX';
     if (preset.startsWith('tiny_') || chip.includes('tinysynth')) {
       return 'TINYSYNTH';
@@ -278,6 +286,8 @@ class MasterAudioRouterEngine {
     const ch0 = Math.max(0, channelId - 1);
     if (engine === 'FURNACE') {
       FurnaceBridge.noteOn(ch0, midiNote, velocity, options?.furnaceInstIdx);
+    } else if (engine === 'IMPULSE') {
+      ImpulseTrackerBridge.noteOn(ch0, midiNote, velocity, options?.furnaceInstIdx ?? 1);
     } else if (engine === 'TINYSYNTH') {
       TinySynthBridge.noteOn(ch0 % 16, midiNote, velocity, options?.program);
     } else if (engine === 'SF2/SFE') {
@@ -290,6 +300,8 @@ class MasterAudioRouterEngine {
     const ch0 = Math.max(0, channelId - 1);
     if (engine === 'FURNACE') {
       FurnaceBridge.noteOff(ch0);
+    } else if (engine === 'IMPULSE') {
+      ImpulseTrackerBridge.noteOff(ch0);
     } else if (engine === 'TINYSYNTH' && midiNote !== undefined) {
       TinySynthBridge.noteOff(ch0 % 16, midiNote);
     } else if (engine === 'SF2/SFE') {
@@ -301,6 +313,8 @@ class MasterAudioRouterEngine {
     const ch0 = Math.max(0, channelId - 1);
     if (engine === 'FURNACE') {
       FurnaceBridge.sendEffect(ch0, fxToken);
+    } else if (engine === 'IMPULSE') {
+      ImpulseTrackerBridge.sendEffect(ch0, fxToken);
     }
   }
 

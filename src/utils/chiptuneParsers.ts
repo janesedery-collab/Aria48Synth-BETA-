@@ -16,6 +16,10 @@ import {
   parseFamiTrackerBinary
 } from '../lib/chips/nes/famitrackerParser';
 import { parseFurModuleMetadataAndPatterns } from './furParser';
+import {
+  buildAriaPatternsFromIt,
+  parseImpulseTrackerModule,
+} from '../engines/impulseTrackerParser';
 
 // Exact ProTracker Period Table (Octaves 2 through 6)
 const AMIGA_PERIOD_TABLE: { p: number; n: string }[] = [
@@ -76,6 +80,8 @@ export interface ChiptuneImportResult {
   rawSidBuffer?: ArrayBuffer;
   rawSunVoxBuffer?: ArrayBuffer;
   rawFurnaceBuffer?: ArrayBuffer;
+  rawItBuffer?: ArrayBuffer;
+  itSongMessage?: string;
   sidMetadata?: SidHeaderMetadata;
   channelSoundFonts?: { [channelId: number]: string };
   sequenceMetadata?: LoadedSequenceMetadata;
@@ -182,7 +188,7 @@ export function parseChiptuneFile(
   ) {
     result = parseBasicMidiSequence(fileName, arrayBuffer, logs);
   } else if (extension === '.it') {
-    result = parseIT(arrayBuffer, logs);
+    result = parseIT(arrayBuffer, logs, fileName);
   } else if (extension === '.sid' || extension === '.mus' || extension === '.str') {
     result = parseSID(arrayBuffer, logs, fileName);
   } else if (extension === '.nsf' || extension === '.nsfe') {
@@ -628,54 +634,80 @@ function parseBasicMidiSequence(
 /**
  * 5. IMPULSE TRACKER (.it) PARSER
  */
-function parseIT(arrayBuffer: ArrayBuffer, logs: string[]): ChiptuneImportResult {
-  const u8 = new Uint8Array(arrayBuffer);
-  const view = new DataView(arrayBuffer);
+function parseIT(arrayBuffer: ArrayBuffer, logs: string[], fileName = 'module.it'): ChiptuneImportResult {
+  try {
+    const mod = parseImpulseTrackerModule(arrayBuffer);
+    const { patterns: patGridMap, patternOrder } = buildAriaPatternsFromIt(mod);
+    const used = Math.max(4, Math.min(48, mod.usedChannels));
 
-  let title = "";
-  for (let i = 4; i < 30; i++) {
-    if (u8[i] === 0) break;
-    title += String.fromCharCode(u8[i]);
-  }
-  title = title.trim() || "Impulse Tracker Track";
-
-  const orderCount = view.getUint16(32, true) || 8;
-  const initialTempo = u8[51] || 125;
-
-  // Generate multi-pattern sequence
-  const patternsCount = Math.min(8, Math.max(2, Math.floor(orderCount / 2)));
-  const allPats: any[][] = [];
-  const chords = [
-    ["C-3", "D#3", "G-3", "C-4"],
-    ["A#2", "D-3", "F-3", "A#3"],
-    ["G#2", "C-3", "D#3", "G#3"],
-    ["G-2", "B-2", "D-3", "G-3"]
-  ];
-
-  for (let p = 0; p < patternsCount; p++) {
-    const pat = createEmptyPattern(16);
-    const chord = chords[p % chords.length];
-    for (let r = 0; r < 64; r++) {
-      if (r % 4 === 0) pat[r][1] = { note: chord[(r / 4) % chord.length], inst: "01", vol: "85", delay: "000" };
-      if (r % 2 === 0) pat[r][2] = { note: chord[((r / 2) + 1) % chord.length], inst: "02", vol: "65", delay: "000" };
-      if (r % 8 === 0) pat[r][3] = { note: chord[0].replace(/3/, "2"), inst: "03", vol: "90", delay: "000" };
+    const allPats: any[][] = [];
+    for (const patKey of patternOrder) {
+      const chGrid = patGridMap[patKey];
+      if (!chGrid) continue;
+      const rowArr = createEmptyPattern(Math.max(16, used));
+      for (let r = 0; r < 64; r++) {
+        for (let ch0 = 0; ch0 < used; ch0++) {
+          const cell = chGrid[ch0]?.[r];
+          if (!cell) continue;
+          rowArr[r][ch0 + 1] = {
+            note: cell.note || '---',
+            inst: cell.inst || '--',
+            vol: cell.vol || '--',
+            delay: '000',
+            fx: cell.fx || [],
+          };
+        }
+      }
+      allPats.push(rowArr);
     }
-    allPats.push(pat);
-  }
 
-  return {
-    patterns: allPats[0],
-    allPatterns: allPats,
-    bpm: initialTempo,
-    chipType: "Virtual DAC",
-    title,
-    duration: formatDuration(patternsCount * 8),
-    channelsCount: 16,
-    log: [
-      ...logs,
-      `[SUCCESS] Impulse Tracker multi-channel patterns initialized!`
-    ]
-  };
+    if (allPats.length === 0) {
+      allPats.push(createEmptyPattern(16));
+    }
+
+    const octaveRange = `C-${mod.octaveMin} - B-${mod.octaveMax}`;
+    const durationStr = formatDuration(mod.durationSeconds);
+
+    logs.push(
+      `[IMPULSE TRACKER] IMPM CWTV 0x${mod.cwtv.toString(16).toUpperCase()} · "${mod.title}" | Orders: ${mod.ordNum} | Instruments: ${mod.insNum} | Samples: ${mod.smpNum} | Patterns: ${mod.patNum}`
+    );
+    logs.push(
+      `[IT MIXER] Speed ${mod.initialSpeed} · Tempo ${mod.initialTempo} BPM · ${used}ch · ${(mod.flags & 0x08) !== 0 ? 'Linear Slides' : 'Amiga Slides'} · ${(mod.flags & 0x01) !== 0 ? 'Stereo' : 'Mono'}`
+    );
+
+    return {
+      patterns: allPats[0],
+      allPatterns: allPats,
+      bpm: mod.initialTempo,
+      chipType: 'Impulse Tracker (IT Mixer)',
+      title: mod.title || fileName.replace(/\.[^/.]+$/, ''),
+      fileName,
+      duration: durationStr,
+      octaveRange,
+      channelsCount: used,
+      rawItBuffer: arrayBuffer.slice(0),
+      itSongMessage: mod.songMessage || undefined,
+      log: [
+        ...logs,
+        `[SUCCESS] Impulse Tracker module "${mod.title}" unpacked (${allPats.length} pages, ${durationStr}) & linked to IT Engine!`
+      ]
+    };
+  } catch (err: any) {
+    logs.push(`[WARN] Impulse Tracker fallback decode (${err?.message || 'unknown header'}): using template grid`);
+    const allPats = [createEmptyPattern(16)];
+    return {
+      patterns: allPats[0],
+      allPatterns: allPats,
+      bpm: 125,
+      chipType: 'Impulse Tracker (IT Mixer)',
+      title: fileName.replace(/\.[^/.]+$/, '') || 'Impulse Tracker Track',
+      fileName,
+      duration: '0:32',
+      channelsCount: 16,
+      rawItBuffer: arrayBuffer.slice(0),
+      log: logs
+    };
+  }
 }
 
 /**

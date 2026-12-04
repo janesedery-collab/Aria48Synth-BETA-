@@ -16,6 +16,7 @@ import {
   SunVoxBridge,
   TinyRsidBridge,
   FurnaceBridge,
+  ImpulseTrackerBridge,
   MasterAudioRouter,
   getAudioContext,
   unlockAudioContextSync
@@ -80,7 +81,9 @@ interface TrackerEditorProps {
     rawSidBuffer?: ArrayBuffer,
     sidMetadata?: SidHeaderMetadata,
     rawSunVoxBuffer?: ArrayBuffer,
-    rawFurnaceBuffer?: ArrayBuffer
+    rawFurnaceBuffer?: ArrayBuffer,
+    rawItBuffer?: ArrayBuffer,
+    itSongMessage?: string
   ) => void;
 }
 
@@ -137,6 +140,7 @@ export default function TrackerEditor({
 
   const [sunvoxState, setSunvoxState] = useState(() => SunVoxBridge.getState());
   const [furnaceState, setFurnaceState] = useState(() => FurnaceBridge.getState());
+  const [itState, setItState] = useState(() => ImpulseTrackerBridge.getState());
 
   useEffect(() => {
     setTrackerBpmText((bpm || 125).toString());
@@ -169,6 +173,9 @@ export default function TrackerEditor({
     const unsubFurnace = FurnaceBridge.subscribe((nextFur) => {
       setFurnaceState(nextFur);
     });
+    const unsubIt = ImpulseTrackerBridge.subscribe((nextIt) => {
+      setItState(nextIt);
+    });
     return () => {
       unsubSf();
       unsubEngines();
@@ -177,6 +184,7 @@ export default function TrackerEditor({
       unsubSid();
       unsubSunVox();
       unsubFurnace();
+      unsubIt();
     };
   }, []);
 
@@ -208,7 +216,8 @@ export default function TrackerEditor({
       spessaSynthCore: true,
       tinyRSid: true,
       sunvox: true,
-      furnace: true
+      furnace: true,
+      impulseTracker: true
     });
   };
 
@@ -219,7 +228,8 @@ export default function TrackerEditor({
     enginesConfig.spessaSynthCore,
     enginesConfig.tinyRSid,
     enginesConfig.sunvox,
-    enginesConfig.furnace
+    enginesConfig.furnace,
+    enginesConfig.impulseTracker
   ].filter(Boolean).length;
 
   const handleTogglePatternChannelMute = (chId: number) => {
@@ -346,7 +356,9 @@ export default function TrackerEditor({
               result.rawSidBuffer,
               result.sidMetadata,
               result.rawSunVoxBuffer,
-              result.rawFurnaceBuffer
+              result.rawFurnaceBuffer,
+              result.rawItBuffer,
+              result.itSongMessage
             );
           }
           addRecentSong({
@@ -1028,6 +1040,25 @@ export default function TrackerEditor({
             <span>Furnace WASM</span>
           </button>
 
+          {/* Impulse Tracker (.IT) 64-Voice AudioWorklet Engine */}
+          <button
+            id="engine-toggle-impulsetracker"
+            onClick={() => handleToggleEngine('impulseTracker')}
+            className={`px-2.5 py-1 rounded text-[10px] font-bold flex items-center gap-1.5 transition cursor-pointer border ${
+              enginesConfig.impulseTracker
+                ? 'bg-lime-950/75 border-lime-500/70 text-lime-300 shadow-[0_0_8px_rgba(132,204,22,0.28)]'
+                : 'bg-zinc-900 border-zinc-800 text-zinc-500 hover:text-zinc-300 opacity-60'
+            }`}
+            title={
+              enginesConfig.impulseTracker
+                ? 'Impulse Tracker 64-Voice IT214/IT215 + NNA/Resonant Filter Engine: ACTIVE. Click to mute.'
+                : 'Impulse Tracker Mixer: MUTED. Click to enable.'
+            }
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${enginesConfig.impulseTracker ? 'bg-lime-400 shadow-[0_0_6px_rgba(163,230,53,0.9)]' : 'bg-zinc-600'}`} />
+            <span>Impulse Tracker</span>
+          </button>
+
           <button
             id="tracker-wasm-manager-btn"
             type="button"
@@ -1061,6 +1092,32 @@ export default function TrackerEditor({
                   <span>Line {sunvoxState.currentLine}/{sunvoxState.totalLines}</span>
                   <span className="text-zinc-500">·</span>
                   <span>{sunvoxState.moduleCount} Mods</span>
+                </>
+              )}
+            </div>
+          )}
+
+          {(itState.isLoaded || itState.error) && (
+            <div
+              id="impulse-status-badge"
+              className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[9px] font-mono border ${
+                itState.error
+                  ? 'bg-red-950/70 border-red-600/60 text-red-200'
+                  : 'bg-lime-950/60 border-lime-600/50 text-lime-200'
+              }`}
+              title={itState.error || `Impulse Tracker: ${itState.songTitle} (${itState.channelsCount} ch, ${itState.isLinearSlides ? 'Linear Slides' : 'Amiga Slides'}${itState.hasFilter ? ', Resonant SVF Filter' : ''})`}
+            >
+              {itState.error ? (
+                <span className="truncate max-w-[240px]">IT Err: {itState.error}</span>
+              ) : (
+                <>
+                  <span className="font-bold text-lime-300 truncate max-w-[140px]">{itState.songTitle}</span>
+                  <span className="text-zinc-500">·</span>
+                  <span>T{itState.tempo}/S{String(itState.speed).padStart(2, '0')}</span>
+                  <span className="text-zinc-500">·</span>
+                  <span>Ord {itState.orderIdx} R{String(itState.rowIdx).padStart(2, '0')}</span>
+                  <span className="text-zinc-500">·</span>
+                  <span>{itState.isLinearSlides ? 'LINEAR' : 'AMIGA'}{itState.hasFilter ? '+SVF' : ''}</span>
                 </>
               )}
             </div>
@@ -1183,7 +1240,7 @@ export default function TrackerEditor({
           </button>
           <span className="text-zinc-600">|</span>
           <span className="text-zinc-500 font-sans">
-            <strong className="text-zinc-300">{activeEnginesCount}</strong>/7 Active
+            <strong className="text-zinc-300">{activeEnginesCount}</strong>/8 Active
           </span>
         </div>
       </div>

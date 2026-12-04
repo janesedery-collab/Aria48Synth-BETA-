@@ -44,7 +44,9 @@ interface HeaderProps {
     rawSidBuffer?: ArrayBuffer,
     sidMetadata?: SidHeaderMetadata,
     rawSunVoxBuffer?: ArrayBuffer,
-    rawFurnaceBuffer?: ArrayBuffer
+    rawFurnaceBuffer?: ArrayBuffer,
+    rawItBuffer?: ArrayBuffer,
+    itSongMessage?: string
   ) => void;
   onLoadTrack?: (tracksJson: string, bpm: number) => void;
   trackTitle?: string | null;
@@ -447,7 +449,9 @@ export default function Header({
                            result.rawSidBuffer,
                            result.sidMetadata,
                            result.rawSunVoxBuffer,
-                           result.rawFurnaceBuffer
+                           result.rawFurnaceBuffer,
+                           result.rawItBuffer,
+                           result.itSongMessage
                          );
                          setIsPlaying(true);
                          addRecentSong({
