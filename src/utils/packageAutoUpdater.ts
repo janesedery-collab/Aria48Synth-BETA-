@@ -24,6 +24,7 @@ const OTA_CACHE_NAME = 'aria48-ota-v1';
 const LS_OTA_BUILD_KEY = 'aria48_ota_build';
 const LS_OTA_VERSION_KEY = 'aria48_ota_version';
 const LS_OTA_CODE_KEY = 'aria48_ota_code';
+const LS_OTA_TIME_KEY = 'aria48_ota_time';
 
 export type PackageUpdateStatus =
   | 'idle'
@@ -80,7 +81,8 @@ function escapeJsonForInlineScript(obj: unknown): string {
 
 /**
  * Generates `/ota-sw.js` bundled into Windows EXE offline builds so HTTP-level
- * requests on 127.0.0.1 also serve updated OTA files seamlessly.
+ * subresource requests on 127.0.0.1 serve updated OTA assets while leaving
+ * `/index.html` instrumented by the packaged EXE bootloader.
  */
 export function getOtaServiceWorkerBytes(): Uint8Array {
   const swSource = `/* Aria48 Package OTA Service Worker */
@@ -91,7 +93,14 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil((async () => {
+    try {
+      const cache = await caches.open(OTA_CACHE);
+      await cache.delete('/');
+      await cache.delete('/index.html');
+    } catch {}
+    await self.clients.claim();
+  })());
 });
 
 self.addEventListener('fetch', (event) => {
@@ -99,13 +108,19 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/__aria48_')) return;
+  if (
+    url.pathname === '/' ||
+    url.pathname === '/index.html' ||
+    url.pathname === '/ota-sw.js' ||
+    url.pathname.startsWith('/__aria48_')
+  ) {
+    return;
+  }
 
   event.respondWith((async () => {
     try {
       const cache = await caches.open(OTA_CACHE);
-      const cleanPath = url.pathname === '/' ? '/index.html' : url.pathname;
-      const cached = await cache.match(cleanPath);
+      const cached = await cache.match(url.pathname, { ignoreSearch: true });
       if (cached) return cached;
     } catch {}
     return fetch(req);
@@ -167,11 +182,11 @@ export function preparePackagedIndexHtml(
     meta.platform === 'windows-exe'
       ? `if(location.hostname==='127.0.0.1'||location.hostname==='localhost'){` +
         `var _p=function(){fetch('/__aria48_ping',{cache:'no-store'}).catch(function(){});};` +
-        `_p();setInterval(_p,4000);` +
+        `_p();setInterval(_p,3000);` +
         `var _b=function(){if(navigator.sendBeacon){navigator.sendBeacon('/__aria48_bye');}` +
         `else{fetch('/__aria48_bye',{method:'POST',keepalive:true}).catch(function(){});}};` +
         `window.addEventListener('pagehide',_b);window.addEventListener('beforeunload',_b);` +
-        `if('serviceWorker'in navigator){navigator.serviceWorker.register('/ota-sw.js',{scope:'/'}).catch(function(){});}}`
+        `if('serviceWorker'in navigator){navigator.serviceWorker.register('/ota-sw.js',{scope:'/',updateViaCache:'none'}).catch(function(){});}}`
       : '';
 
   const metaJson = escapeJsonForInlineScript(meta);
@@ -185,16 +200,22 @@ export function preparePackagedIndexHtml(
     `var BASE_JS=${bootJsJson};` +
     `window.__ARIA48_PACKAGE_META__=META;` +
     `${watchdogInline}` +
+    `var cmpV=function(a,b){var p=function(v){return String(v||'').replace(/^v/i,'').split(/[-+]/)[0].split('.').map(function(n){return parseInt(n,10)||0;});};var pa=p(a),pb=p(b);for(var i=0;i<3;i++){var x=pa[i]||0,y=pb[i]||0;if(x>y)return 1;if(x<y)return -1;}return 0;};` +
+    `var clearOta=function(){` +
+    `try{localStorage.removeItem('${LS_OTA_BUILD_KEY}');localStorage.removeItem('${LS_OTA_VERSION_KEY}');localStorage.removeItem('${LS_OTA_CODE_KEY}');localStorage.removeItem('${LS_OTA_TIME_KEY}');}catch(e){}` +
+    `try{if(typeof caches!=='undefined'){caches.delete('${OTA_CACHE_NAME}').catch(function(){});}}catch(e){}` +
+    `};` +
     `var loadBaseline=function(){` +
     `for(var i=0;i<BASE_CSS.length;i++){var l=document.createElement('link');l.rel='stylesheet';l.href=BASE_CSS[i];document.head.appendChild(l);}` +
     `for(var j=0;j<BASE_JS.length;j++){var s=document.createElement('script');s.type='module';s.src=BASE_JS[j];document.head.appendChild(s);}` +
     `};` +
-    `var staged='';try{staged=localStorage.getItem('${LS_OTA_BUILD_KEY}')||'';}catch(e){}` +
-    `if(!staged||staged===META.buildId||typeof indexedDB==='undefined'){loadBaseline();return;}` +
+    `var staged='';var stagedVer='';var stagedCode=0;` +
+    `try{staged=localStorage.getItem('${LS_OTA_BUILD_KEY}')||'';stagedVer=localStorage.getItem('${LS_OTA_VERSION_KEY}')||'';stagedCode=parseInt(localStorage.getItem('${LS_OTA_CODE_KEY}')||'0',10)||0;}catch(e){}` +
+    `var embeddedNewer=(META.versionCode&&stagedCode&&stagedCode<META.versionCode)||(stagedVer&&META.version&&cmpV(stagedVer,META.version)<0);` +
+    `if(staged&&(staged===META.buildId||embeddedNewer)){clearOta();staged='';}` +
+    `if(!staged||typeof indexedDB==='undefined'){loadBaseline();return;}` +
     `var rolledBack=false;` +
-    `setTimeout(function(){if(!window.__ARIA48_BOOT_OK__&&!rolledBack){rolledBack=true;` +
-    `try{localStorage.removeItem('${LS_OTA_BUILD_KEY}');localStorage.removeItem('${LS_OTA_VERSION_KEY}');localStorage.removeItem('${LS_OTA_CODE_KEY}');}catch(e){}` +
-    `location.reload();}},6500);` +
+    `setTimeout(function(){if(!window.__ARIA48_BOOT_OK__&&!rolledBack){rolledBack=true;clearOta();location.reload();}},18000);` +
     `var req;try{req=indexedDB.open('${OTA_DB_NAME}',${OTA_DB_VERSION});}catch(e){loadBaseline();return;}` +
     `req.onerror=function(){loadBaseline();};` +
     `req.onupgradeneeded=function(){var db=req.result;if(!db.objectStoreNames.contains('${OTA_STORE_NAME}')){db.createObjectStore('${OTA_STORE_NAME}',{keyPath:'path'});}};` +
@@ -207,13 +228,13 @@ export function preparePackagedIndexHtml(
     `getAll.onerror=function(){loadBaseline();};` +
     `getAll.onsuccess=function(){` +
     `var rows=getAll.result||[];` +
-    `if(!rows.length){loadBaseline();return;}` +
+    `if(!rows.length){clearOta();loadBaseline();return;}` +
     `var rawMap=Object.create(null);var blobMap=Object.create(null);` +
-    `var norm=function(u){try{var p=new URL(String(u),location.href);if(p.origin!==location.origin)return'';var pn=p.pathname.replace(/^\\/+/, '');return pn||'index.html';}catch(e){return'';}};` +
+    `var norm=function(u){try{var raw=String(u||'');if(!raw||/^(blob|data|about|javascript):/i.test(raw))return'';var p=new URL(raw,location.href);if(p.origin!==location.origin)return'';var pn=p.pathname.replace(/^\\/+/, '');return pn||'index.html';}catch(e){return'';}};` +
     `var getBlobUrl=function(key){var r=rawMap[key];if(!r)return'';if(!blobMap[key]){blobMap[key]=URL.createObjectURL(new Blob([r.data],{type:r.mime||'application/octet-stream'}));}return blobMap[key];};` +
     `for(var k=0;k<rows.length;k++){var it=rows[k];if(it&&it.path&&it.data){rawMap[String(it.path).replace(/^\\/+/, '')]=it;}}` +
     `var idxRec=rawMap['index.html'];` +
-    `if(!idxRec){loadBaseline();return;}` +
+    `if(!idxRec){clearOta();loadBaseline();return;}` +
     `window.__ARIA48_OTA_FILES__=rawMap;` +
     `var origFetch=window.fetch.bind(window);` +
     `window.fetch=function(input,init){` +
@@ -235,6 +256,12 @@ export function preparePackagedIndexHtml(
     `var args=Array.prototype.slice.call(arguments);if(bu)args[1]=bu;` +
     `return origXhrOpen.apply(this,args);` +
     `};}` +
+    `if(window.Worker){` +
+    `var OrigWorker=window.Worker;` +
+    `window.Worker=function(scriptUrl,opts){` +
+    `var key=norm(scriptUrl);var bu=key?getBlobUrl(key):'';` +
+    `return new OrigWorker(bu||scriptUrl,opts);` +
+    `};window.Worker.prototype=OrigWorker.prototype;}` +
     `if(window.HTMLScriptElement&&Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,'src')){` +
     `var sd=Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,'src');` +
     `if(sd&&sd.set&&sd.get){Object.defineProperty(HTMLScriptElement.prototype,'src',{configurable:true,enumerable:true,` +
@@ -246,10 +273,15 @@ export function preparePackagedIndexHtml(
     `idxHtml.replace(/<link\\b[^>]*href=["']([^"']+)["'][^>]*>/gi,function(full,h){if(/stylesheet/i.test(full)){cssList.push(norm(h));}return full;});` +
     `idxHtml.replace(/<script\\b[^>]*src=["']([^"']+)["'][^>]*>/gi,function(full,s){if(/module/i.test(full)){jsList.push(norm(s));}return full;});` +
     `if(!jsList.length){var keys=Object.keys(rawMap);for(var m=0;m<keys.length;m++){if(/^assets\\/index-.*\\.js$/i.test(keys[m]))jsList.push(keys[m]);else if(/^assets\\/index-.*\\.css$/i.test(keys[m]))cssList.push(keys[m]);}}` +
+    `var mountOta=function(){` +
     `var loadedJs=0;` +
     `for(var c=0;c<cssList.length;c++){var cu=getBlobUrl(cssList[c]);if(cu){var lk=document.createElement('link');lk.rel='stylesheet';lk.href=cu;document.head.appendChild(lk);}}` +
     `for(var x=0;x<jsList.length;x++){var ju=getBlobUrl(jsList[x]);if(ju){var sc=document.createElement('script');sc.type='module';sc.src=ju;document.head.appendChild(sc);loadedJs++;}}` +
-    `if(!loadedJs){loadBaseline();}` +
+    `if(!loadedJs){clearOta();loadBaseline();}` +
+    `};` +
+    `if(!document.getElementById('root')&&document.readyState==='loading'){` +
+    `document.addEventListener('DOMContentLoaded',mountOta,{once:true});` +
+    `}else{mountOta();}` +
     `};}catch(err){loadBaseline();}}` +
     `})();</script>`;
 
@@ -283,7 +315,13 @@ function getInitialUpdateState(): PackageUpdateState {
     try {
       const otaBuild = localStorage.getItem(LS_OTA_BUILD_KEY);
       const otaVersion = localStorage.getItem(LS_OTA_VERSION_KEY);
-      if (otaBuild && otaBuild !== meta.buildId) {
+      const otaCodeRaw = localStorage.getItem(LS_OTA_CODE_KEY);
+      const otaCode = otaCodeRaw ? parseInt(otaCodeRaw, 10) || 0 : 0;
+      const isOtaAtLeastPackaged =
+        (!otaVersion || compareSemver(otaVersion, meta.version) >= 0) &&
+        (!meta.versionCode || !otaCode || otaCode >= meta.versionCode);
+
+      if (otaBuild && otaBuild !== meta.buildId && isOtaAtLeastPackaged) {
         activeBuildId = otaBuild;
         if (otaVersion) activeVersion = otaVersion;
       }
@@ -310,6 +348,7 @@ let updateState: PackageUpdateState = getInitialUpdateState();
 const listeners = new Set<(state: PackageUpdateState) => void>();
 let autoUpdaterInitialized = false;
 let checkPromise: Promise<boolean> | null = null;
+let lastCheckStartedAt = 0;
 
 function setUpdateState(patch: Partial<PackageUpdateState>) {
   updateState = { ...updateState, ...patch };
@@ -394,7 +433,13 @@ async function saveOtaFilesAtomically(
       await caches.delete(OTA_CACHE_NAME);
       const cache = await caches.open(OTA_CACHE_NAME);
       for (const file of files) {
-        const cleanPath = `/${file.path.replace(/^\/+/, '')}`;
+        const cleanRel = file.path.replace(/^\/+/, '');
+        // Never override root /index.html or /ota-sw.js in CacheStorage so the packaged
+        // bootloader & desktop watchdog always stay active across updates.
+        if (cleanRel.toLowerCase() === 'index.html' || cleanRel.toLowerCase() === 'ota-sw.js') {
+          continue;
+        }
+        const cleanPath = `/${cleanRel}`;
         const copyBytes = new Uint8Array(file.data.byteLength);
         copyBytes.set(file.data);
         await cache.put(
@@ -444,11 +489,47 @@ async function fetchWithTimeout(url: string, timeoutMs = 8000): Promise<Response
       method: 'GET',
       cache: 'no-store',
       mode: 'cors',
+      credentials: 'omit',
       signal: ctrl.signal,
     });
   } finally {
     clearTimeout(timer);
   }
+}
+
+function collectPrioritizedOrigins(meta: Aria48PackageMeta): string[] {
+  const raw = [...(meta.updateOrigins || []), ...DEFAULT_UPDATE_ORIGINS]
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter((o) => /^https?:\/\//i.test(o));
+
+  const expanded: string[] = [];
+  for (const origin of raw) {
+    if (origin.includes('ais-dev-')) {
+      expanded.push(origin.replace('ais-dev-', 'ais-pre-'));
+    }
+    expanded.push(origin);
+  }
+
+  // Put public / non-ais-dev origins ahead of authenticated ais-dev origins
+  const unique = Array.from(new Set(expanded));
+  unique.sort((a, b) => {
+    const aDev = a.includes('ais-dev-') ? 1 : 0;
+    const bDev = b.includes('ais-dev-') ? 1 : 0;
+    return aDev - bDev;
+  });
+  return unique;
+}
+
+function compareManifestRecency(a: OfflineManifestInfo, b: OfflineManifestInfo): number {
+  const va = a.version || '0.0.0';
+  const vb = b.version || '0.0.0';
+  const verDiff = compareSemver(va, vb);
+  if (verDiff !== 0) return verDiff;
+  const codeDiff = (a.versionCode || 0) - (b.versionCode || 0);
+  if (codeDiff !== 0) return codeDiff;
+  const ta = a.generatedAt ? Date.parse(a.generatedAt) || 0 : 0;
+  const tb = b.generatedAt ? Date.parse(b.generatedAt) || 0 : 0;
+  return ta - tb;
 }
 
 function isRemoteNewer(
@@ -466,18 +547,46 @@ function isRemoteNewer(
     (typeof localStorage !== 'undefined' && localStorage.getItem(LS_OTA_BUILD_KEY)) ||
     meta.buildId ||
     '';
+  const activeTimeRaw =
+    (typeof localStorage !== 'undefined' && localStorage.getItem(LS_OTA_TIME_KEY)) ||
+    meta.packagedAt ||
+    '';
+  const activeTimeMs = activeTimeRaw ? Date.parse(activeTimeRaw) || 0 : 0;
 
   const remoteVersion = remoteManifest.version || ARIA48_APP_VERSION;
   const remoteCode = remoteManifest.versionCode || 0;
   const remoteBuildId = remoteManifest.buildId || remoteManifest.generatedAt || '';
+  const remoteTimeMs = remoteManifest.generatedAt ? Date.parse(remoteManifest.generatedAt) || 0 : 0;
 
   const cmp = compareSemver(remoteVersion, activeVersion);
   if (cmp > 0) return true;
+  if (cmp < 0) return false;
   if (remoteCode > activeCode) return true;
-  if (cmp === 0 && remoteBuildId && activeBuildId && remoteBuildId !== activeBuildId) {
+  if (remoteCode < activeCode) return false;
+  if (remoteBuildId && activeBuildId && remoteBuildId !== activeBuildId) {
+    // Avoid rolling backwards on same-version builds when remote timestamp is older
+    if (remoteTimeMs > 0 && activeTimeMs > 0 && remoteTimeMs + 5000 < activeTimeMs) {
+      return false;
+    }
     return true;
   }
   return false;
+}
+
+async function fetchAssetWithRetry(url: string, timeoutMs = 25000): Promise<Uint8Array> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetchWithTimeout(url, timeoutMs);
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      return new Uint8Array(await resp.arrayBuffer());
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Failed downloading update asset');
 }
 
 /**
@@ -488,38 +597,50 @@ export async function checkForPackageUpdate(manual = false): Promise<boolean> {
   const meta = getPackageMetaFromWindow();
   if (!meta) return false;
 
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    if (manual) {
-      setUpdateState({ status: 'offline' });
-    }
-    return false;
-  }
-
   if (checkPromise) return checkPromise;
+  lastCheckStartedAt = Date.now();
 
   checkPromise = (async () => {
     try {
       setUpdateState({ status: 'checking', errorMessage: null });
 
-      const origins = Array.from(
-        new Set([...(meta.updateOrigins || []), ...DEFAULT_UPDATE_ORIGINS])
-      ).filter((o) => /^https?:\/\//i.test(o));
+      const origins = collectPrioritizedOrigins(meta);
+      const cacheBust = Date.now();
+
+      const probeResults = await Promise.allSettled(
+        origins.map(async (origin) => {
+          const base = origin.replace(/\/+$/, '');
+          const resp = await fetchWithTimeout(
+            `${base}/offline-apk-manifest.json?_ota=${cacheBust}`,
+            8000
+          );
+          if (!resp.ok) {
+            throw new Error(`Manifest HTTP ${resp.status}`);
+          }
+          const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+          if (ctype.includes('text/html')) {
+            throw new Error('Manifest returned HTML auth page');
+          }
+          const parsed = (await resp.json()) as OfflineManifestInfo;
+          if (!parsed || !Array.isArray(parsed.files) || parsed.files.length === 0) {
+            throw new Error('Manifest missing file list');
+          }
+          const hasIndex = parsed.files.some((f) => f.replace(/^\/+/, '').toLowerCase() === 'index.html');
+          if (!hasIndex) {
+            throw new Error('Manifest missing index.html');
+          }
+          return { origin: base, manifest: parsed };
+        })
+      );
 
       let matchedOrigin: string | null = null;
       let remoteManifest: OfflineManifestInfo | null = null;
 
-      for (const origin of origins) {
-        try {
-          const resp = await fetchWithTimeout(`${origin.replace(/\/+$/, '')}/offline-apk-manifest.json`, 8000);
-          if (!resp.ok) continue;
-          const parsed = (await resp.json()) as OfflineManifestInfo;
-          if (parsed && Array.isArray(parsed.files) && parsed.files.length > 0) {
-            matchedOrigin = origin.replace(/\/+$/, '');
-            remoteManifest = parsed;
-            break;
-          }
-        } catch {
-          // Try next origin
+      for (const res of probeResults) {
+        if (res.status !== 'fulfilled') continue;
+        if (!remoteManifest || compareManifestRecency(res.value.manifest, remoteManifest) > 0) {
+          matchedOrigin = res.value.origin;
+          remoteManifest = res.value.manifest;
         }
       }
 
@@ -537,6 +658,7 @@ export async function checkForPackageUpdate(manual = false): Promise<boolean> {
       const targetCode = remoteManifest.versionCode || ARIA48_VERSION_CODE;
       const targetBuildId =
         remoteManifest.buildId || remoteManifest.generatedAt || `v${targetVersion}`;
+      const targetTime = remoteManifest.generatedAt || new Date().toISOString();
       const prefix = (remoteManifest.manifestPrefix || '/').replace(/\/+$/, '');
       const files = remoteManifest.files;
 
@@ -549,34 +671,41 @@ export async function checkForPackageUpdate(manual = false): Promise<boolean> {
         dismissed: false,
       });
 
-      const stagedFiles: Array<{ path: string; data: Uint8Array; mime: string }> = [];
+      const stagedFiles: Array<{ path: string; data: Uint8Array; mime: string }> = new Array(files.length);
+      let completedCount = 0;
+      let nextIndex = 0;
+      const workerCount = Math.min(4, files.length);
 
-      for (let i = 0; i < files.length; i++) {
-        const relPath = files[i].replace(/^\/+/, '');
-        const fileUrl = `${matchedOrigin}${prefix}/${relPath}`;
-        const assetResp = await fetchWithTimeout(fileUrl, 25000);
-        if (!assetResp.ok) {
-          throw new Error(`Failed downloading update asset ${relPath} (${assetResp.status})`);
-        }
-        let bytes: Uint8Array = new Uint8Array(await assetResp.arrayBuffer());
-        if (relPath === 'index.html') {
-          const cleanHtml = new TextDecoder()
-            .decode(bytes)
-            .replace(/<script[^>]*id=["']vite-plugin-pwa:register-sw["'][^>]*><\/script>/gi, '')
-            .replace(/<link[^>]*rel=["']manifest["'][^>]*>/gi, '');
-          if (!/<script\b/i.test(cleanHtml)) {
-            throw new Error('Downloaded index.html failed integrity verification');
+      const downloadWorker = async () => {
+        while (true) {
+          const idx = nextIndex++;
+          if (idx >= files.length) break;
+          const relPath = files[idx].replace(/^\/+/, '');
+          const fileUrl = `${matchedOrigin}${prefix}/${relPath}`;
+          let bytes = await fetchAssetWithRetry(fileUrl, 25000);
+
+          if (relPath === 'index.html') {
+            const cleanHtml = new TextDecoder()
+              .decode(bytes)
+              .replace(/<script[^>]*id=["']vite-plugin-pwa:register-sw["'][^>]*><\/script>/gi, '')
+              .replace(/<link[^>]*rel=["']manifest["'][^>]*>/gi, '');
+            if (!/<script\b/i.test(cleanHtml)) {
+              throw new Error('Downloaded index.html failed integrity verification');
+            }
+            bytes = new TextEncoder().encode(cleanHtml);
           }
-          bytes = new TextEncoder().encode(cleanHtml);
-        }
 
-        stagedFiles.push({
-          path: relPath,
-          data: bytes,
-          mime: inferMimeFromPath(relPath),
-        });
-        setUpdateState({ progressDone: i + 1, progressTotal: files.length });
-      }
+          stagedFiles[idx] = {
+            path: relPath,
+            data: bytes,
+            mime: inferMimeFromPath(relPath),
+          };
+          completedCount++;
+          setUpdateState({ progressDone: completedCount, progressTotal: files.length });
+        }
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, () => downloadWorker()));
 
       await saveOtaFilesAtomically(stagedFiles);
 
@@ -584,6 +713,7 @@ export async function checkForPackageUpdate(manual = false): Promise<boolean> {
         localStorage.setItem(LS_OTA_BUILD_KEY, targetBuildId);
         localStorage.setItem(LS_OTA_VERSION_KEY, targetVersion);
         localStorage.setItem(LS_OTA_CODE_KEY, String(targetCode));
+        localStorage.setItem(LS_OTA_TIME_KEY, targetTime);
       } catch {}
 
       setUpdateState({
@@ -618,6 +748,7 @@ export async function clearOtaUpdateAndReload(): Promise<void> {
     localStorage.removeItem(LS_OTA_BUILD_KEY);
     localStorage.removeItem(LS_OTA_VERSION_KEY);
     localStorage.removeItem(LS_OTA_CODE_KEY);
+    localStorage.removeItem(LS_OTA_TIME_KEY);
   } catch {}
   try {
     if (typeof caches !== 'undefined') await caches.delete(OTA_CACHE_NAME);
@@ -721,7 +852,7 @@ export function initPackageAutoUpdater(): () => void {
 
   const initialTimer = setTimeout(() => {
     void checkForPackageUpdate(false);
-  }, 1800);
+  }, 1200);
 
   const periodicTimer = setInterval(() => {
     void checkForPackageUpdate(false);
@@ -730,11 +861,23 @@ export function initPackageAutoUpdater(): () => void {
   const onOnline = () => {
     void checkForPackageUpdate(false);
   };
+
+  const onResume = () => {
+    if (document.visibilityState === 'hidden') return;
+    if (Date.now() - lastCheckStartedAt < 3 * 60 * 1000) return;
+    if (updateState.status === 'ready' || updateState.status === 'downloading') return;
+    void checkForPackageUpdate(false);
+  };
+
   window.addEventListener('online', onOnline);
+  window.addEventListener('focus', onResume);
+  document.addEventListener('visibilitychange', onResume);
 
   return () => {
     clearTimeout(initialTimer);
     clearInterval(periodicTimer);
     window.removeEventListener('online', onOnline);
+    window.removeEventListener('focus', onResume);
+    document.removeEventListener('visibilitychange', onResume);
   };
 }

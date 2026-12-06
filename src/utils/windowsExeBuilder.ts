@@ -626,7 +626,11 @@ class X64Builder {
 }
 
 // ---------- WIN32 .RSRC PNG ICON + WIN10/11 MANIFEST DIRECTORY ----------
-function buildIconAndManifestResourceSection(rsrcBaseRva: number, iconPngBytes: Uint8Array): {
+function buildIconAndManifestResourceSection(
+  rsrcBaseRva: number,
+  iconPngBytes: Uint8Array,
+  versionName = ARIA48_APP_VERSION
+): {
   bytes: Uint8Array;
   size: number;
 } {
@@ -648,10 +652,17 @@ function buildIconAndManifestResourceSection(rsrcBaseRva: number, iconPngBytes: 
     dv.setUint16(18, 1, true); // icon resource ID = 1
   }
 
+  const verParts = String(versionName)
+    .replace(/^v/i, '')
+    .split(/[-+]/)[0]
+    .split('.')
+    .map((n) => Math.max(0, Math.min(65535, parseInt(n, 10) || 0)));
+  const winAsmVersion = `${verParts[0] ?? 2}.${verParts[1] ?? 7}.${verParts[2] ?? 0}.0`;
+
   const manifestBytes = new TextEncoder().encode(
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n` +
       `<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\r\n` +
-      `  <assemblyIdentity version="${ARIA48_APP_VERSION}.0" processorArchitecture="amd64" name="Aria48.Tracker.Offline" type="win32"/>\r\n` +
+      `  <assemblyIdentity version="${winAsmVersion}" processorArchitecture="amd64" name="Aria48.Tracker.Offline" type="win32"/>\r\n` +
       `  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">\r\n` +
       `    <security>\r\n` +
       `      <requestedPrivileges>\r\n` +
@@ -1089,6 +1100,15 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   asm.cmp64Imm(Reg64.R12, -1);
   asm.jcc('jz', 'fatal_err');
 
+  // Enable SO_REUSEADDR so rapid restarts keep deterministic loopback port 48125
+  asm.movImm32ToRsp(0x50, 1);
+  asm.mov64(Reg64.RCX, Reg64.R12);
+  asm.movImm32(Reg64.RDX, 0xffff); // SOL_SOCKET
+  asm.movImm32(Reg64.R8, 0x0004); // SO_REUSEADDR
+  asm.leaRsp(Reg64.R9, 0x50);
+  asm.movImm32ToRsp(0x20, 4);
+  asm.callIat(iat('setsockopt'));
+
   // Try fixed persistent port 48125 (0xBBFD -> network byte order uint16 0xFDBB) so localStorage persists
   asm.leaRva(Reg64.RBX, G_SOCKADDR);
   asm.storeU16Base(Reg64.RBX, 0, 2); // AF_INET
@@ -1421,9 +1441,11 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   asm.jmp('ct_send_404');
 
   asm.label('ct_asset_found');
-  // Refresh ping tick implicitly on real page traffic as well
+  // Refresh ping tick and cancel any reload-induced bye countdown on real asset traffic
   asm.callIat(iat('GetTickCount64'));
   asm.movStoreRva64(G_LAST_PING, Reg64.RAX);
+  asm.xor32(Reg64.RAX, Reg64.RAX);
+  asm.movStoreRva64(G_BYE_TICK, Reg64.RAX);
 
   // Send prebuilt HTTP headers ([r13 + 8] offset, [r13 + 12] length)
   asm.mov64(Reg64.RCX, Reg64.RDI);
@@ -1494,7 +1516,7 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
   asm.jcc('jz', 'wd_check_idle');
   asm.mov64(Reg64.RDX, Reg64.RAX);
   asm.sub64(Reg64.RDX, Reg64.RCX);
-  asm.cmp64Imm(Reg64.RDX, 4000); // 4s grace window after pagehide in case of reload
+  asm.cmp64Imm(Reg64.RDX, 15000); // 15s grace window after pagehide in case of OTA reload
   asm.jcc('ja', 'wd_exit');
   asm.label('wd_check_idle');
   asm.movLoadRva64(Reg64.RCX, G_LAST_PING);
@@ -1571,7 +1593,7 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
 
   // ---------- 4. BUILD .RSRC ICON + MANIFEST & .RELOC ASLR SECTION ----------
   const effectiveIconPng = input.iconPngBytes && input.iconPngBytes.length >= 24 ? input.iconPngBytes : FALLBACK_1X1_PNG;
-  const rsrcSection = buildIconAndManifestResourceSection(RSRC_RVA, effectiveIconPng);
+  const rsrcSection = buildIconAndManifestResourceSection(RSRC_RVA, effectiveIconPng, versionName);
   const RELOC_RVA = RSRC_RVA + alignUp(rsrcSection.size, SECTION_ALIGN);
   // Minimal valid Base Relocation block (PageRVA = TEXT_RVA, BlockSize = 8, 0 entries) for Win11 Mandatory ASLR
   const relocBytes = new Uint8Array(8);

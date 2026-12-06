@@ -339,7 +339,7 @@ export default function App() {
       packageUpdate.isPackaged &&
       packageUpdate.status === 'ready' &&
       !packageUpdate.dismissed &&
-      !isPlayingRef.current
+      !isPlaying
     ) {
       const timer = setTimeout(() => {
         if (!isPlayingRef.current) {
@@ -348,7 +348,7 @@ export default function App() {
       }, 2500);
       return () => clearTimeout(timer);
     }
-  }, [packageUpdate.isPackaged, packageUpdate.status, packageUpdate.dismissed]);
+  }, [packageUpdate.isPackaged, packageUpdate.status, packageUpdate.dismissed, isPlaying]);
 
   // Auto-routing when hardware status updates to active
   useEffect(() => {

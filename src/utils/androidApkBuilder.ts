@@ -360,6 +360,7 @@ export function buildBinaryAndroidManifest(options: {
   intern('uses-sdk');
   intern('uses-permission');
   intern('android.permission.INTERNET');
+  intern('android.permission.ACCESS_NETWORK_STATE');
   intern('android.permission.MODIFY_AUDIO_SETTINGS');
   intern('android.permission.RECORD_AUDIO');
   intern('android.permission.WAKE_LOCK');
@@ -486,6 +487,7 @@ export function buildBinaryAndroidManifest(options: {
 
   for (const perm of [
     'android.permission.INTERNET',
+    'android.permission.ACCESS_NETWORK_STATE',
     'android.permission.MODIFY_AUDIO_SETTINGS',
     'android.permission.RECORD_AUDIO',
     'android.permission.WAKE_LOCK',

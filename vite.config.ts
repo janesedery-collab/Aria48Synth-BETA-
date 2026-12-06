@@ -8,8 +8,8 @@ import { VitePWA } from 'vite-plugin-pwa';
 
 function readAppVersionMeta(rootDir: string): { version: string; versionCode: number } {
   const versionFile = path.join(rootDir, 'src', 'utils', 'appVersion.ts');
-  let version = '2.6.0';
-  let versionCode = 260;
+  let version = '2.7.0';
+  let versionCode = 270;
   try {
     const src = fs.readFileSync(versionFile, 'utf-8');
     const vMatch = src.match(/ARIA48_APP_VERSION\s*=\s*['"]([^'"]+)['"]/);
@@ -181,7 +181,7 @@ function aria48OfflineApkBundlePlugin(rootDir: string): Plugin {
           parsed.manifestPrefix = '/__offline_dist/';
           res.statusCode = 200;
           res.setHeader('Content-Type', 'application/json; charset=utf-8');
-          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
           res.end(JSON.stringify(parsed));
         } catch (err) {
           next(err);

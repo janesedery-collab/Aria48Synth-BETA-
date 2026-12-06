@@ -3,8 +3,8 @@
  * Single source of truth for Aria48 Tracker release versioning and OTA update endpoints.
  */
 
-export const ARIA48_APP_VERSION = '2.6.0';
-export const ARIA48_VERSION_CODE = 260;
+export const ARIA48_APP_VERSION = '2.7.0';
+export const ARIA48_VERSION_CODE = 270;
 
 export const DEFAULT_UPDATE_ORIGINS: readonly string[] = [
   'https://ais-pre-k6g5cu5xpibdflotyidtsp-121580580815.us-east1.run.app',
@@ -47,12 +47,18 @@ export function resolveUpdateOrigins(currentOrigin?: string): string[] {
     }
   };
 
-  pushOrigin(currentOrigin);
+  // Prefer unauthenticated public ais-pre preview origin first when built from ais-dev
   if (currentOrigin && currentOrigin.includes('ais-dev-')) {
     pushOrigin(currentOrigin.replace('ais-dev-', 'ais-pre-'));
-  }
-  for (const fallback of DEFAULT_UPDATE_ORIGINS) {
-    pushOrigin(fallback);
+    for (const fallback of DEFAULT_UPDATE_ORIGINS) {
+      pushOrigin(fallback);
+    }
+    pushOrigin(currentOrigin);
+  } else {
+    pushOrigin(currentOrigin);
+    for (const fallback of DEFAULT_UPDATE_ORIGINS) {
+      pushOrigin(fallback);
+    }
   }
   return list;
 }
