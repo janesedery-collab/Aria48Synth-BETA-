@@ -42,7 +42,8 @@ export interface OscilloscopeConfig {
   glowBloom: boolean;
   gridDividers: boolean;
   noiseFloor: number; // 0 to 10
-  amplifier: number; // 0.2 to 10.0 (multiplier for HTML5 waveform drawing height, default 1.0)
+  amplifier: number; // -14.0 to 14.0 (multiplier for HTML5 waveform drawing height, default 1.0)
+  sampleSize?: number; // 64 to 4096 samples (controls horizontal waveform concentration, default 1000)
   size: OscilloscopeSize; // 'very-small' | 'small' | 'medium' | 'large' | 'very-large'
   phaseSync: boolean; // Stabilize waveform at zero-crossing (true) or free-drifting phase (false)
 }

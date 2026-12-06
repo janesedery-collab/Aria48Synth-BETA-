@@ -618,7 +618,7 @@ class WorkletSynthController {
       if (this.channelAnalysers.length === 0) {
         for (let ch = 0; ch < 16; ch++) {
           const analyser = ctx.createAnalyser();
-          analyser.fftSize = 1024;
+          analyser.fftSize = 4096;
           analyser.smoothingTimeConstant = 0.55;
           synth.connectChannel(analyser, ch);
           analyser.connect(this.silentVizSink);

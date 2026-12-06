@@ -288,7 +288,8 @@ class VideoRecorderService {
     const fps = clampFps(options.fps || 60);
     const quality: VideoQualityPreset = options.quality || '1080p';
     const activePreset: WebScopePreset = options.activePreset || this.liveState.oscPreset || 'protracker';
-    const amplifier = Math.max(0.2, Math.min(12, options.amplifier ?? this.liveState.oscAmplifier ?? 1.0));
+    const rawAmp = Number(options.amplifier ?? this.liveState.oscAmplifier ?? 1.0);
+    const amplifier = Number.isFinite(rawAmp) ? Math.max(-14, Math.min(14, rawAmp)) : 1.0;
     const qSpec = VIDEO_QUALITY_PRESETS[quality] || VIDEO_QUALITY_PRESETS['1080p'];
 
     const snapshot = options.liveState
@@ -763,7 +764,8 @@ class VideoRecorderService {
       this.onCompleteCallback = options.onComplete;
       this.onAutoStopCallback = options.onAutoStop;
       const activePreset = options.activePreset || this.liveState.oscPreset || 'protracker';
-      const amplifier = Math.max(0.2, Math.min(12, options.amplifier ?? this.liveState.oscAmplifier ?? 1.0));
+      const rawAmp = Number(options.amplifier ?? this.liveState.oscAmplifier ?? 1.0);
+      const amplifier = Number.isFinite(rawAmp) ? Math.max(-14, Math.min(14, rawAmp)) : 1.0;
       this.lastDownloadedFilename = null;
       this.lastErrorMessage = null;
 
@@ -1010,7 +1012,8 @@ class VideoRecorderService {
 
     const contentY = 44;
     const contentH = height - contentY - (params.targetDur > 0 ? 10 : 6);
-    const amp = Math.max(0.2, Math.min(12, params.amplifier ?? 1.0));
+    const rawAmp = Number(params.amplifier ?? 1.0);
+    const amp = Number.isFinite(rawAmp) ? Math.max(-14, Math.min(14, rawAmp)) : 1.0;
 
     if (mode === 'oscilloscope') {
       this.drawOscilloscopePanel(
@@ -1479,7 +1482,8 @@ class VideoRecorderService {
 
         const drawSamples = Math.min(targetDraw, signal.length - trig);
         const autoBoost = peak < 0.08 ? 2.4 : peak < 0.25 ? 1.8 : 1.35;
-        const effectiveGain = autoBoost * Math.max(0.2, amplifier);
+        const boundedAmp = Number.isFinite(amplifier) ? Math.max(-14, Math.min(14, amplifier)) : 1.0;
+        const effectiveGain = autoBoost * boundedAmp;
 
         if (drawSamples > 4) {
           ctx.save();

@@ -25,7 +25,7 @@ import {
   setSunVoxMasterVolume,
   unlockAudioContextSync
 } from './AudioEngine';
-import { getSavedSoundFontsFromCookies, saveAmplifier, SavedSoundFontCookieEntry } from '../utils/cookieStorage';
+import { getSavedSoundFontsFromCookies, saveAmplifier, saveSampleSize, SavedSoundFontCookieEntry } from '../utils/cookieStorage';
 
 interface MixerEQProps {
   channels: Channel[];
@@ -230,6 +230,7 @@ function WebScopeCRT({
 
   const size = (oscConfig?.size || 'medium') as OscilloscopeSizePreset;
   const amplifier = oscConfig?.amplifier ?? 1.0;
+  const sampleSize = oscConfig?.sampleSize ?? 1000;
 
   useEffect(() => {
     let animId: number;
@@ -254,7 +255,8 @@ function WebScopeCRT({
             phaseSync: oscConfig?.phaseSync ?? true,
             triggerLock: oscConfig?.phaseSync ?? true,
             strokeWidth: size === 'very-large' ? 2.4 : size === 'large' ? 2.0 : 1.8,
-            amplifier: amplifier
+            amplifier: amplifier,
+            sampleSize: sampleSize
           }
         );
 
@@ -284,7 +286,7 @@ function WebScopeCRT({
 
     animId = requestAnimationFrame(renderLoop);
     return () => cancelAnimationFrame(animId);
-  }, [channelIndex, isPlaying, isMuted, oscConfig, amplifier, size, pitch]);
+  }, [channelIndex, isPlaying, isMuted, oscConfig, amplifier, sampleSize, size, pitch]);
 
   const presetStyle = WEBSCOPE_PRESETS[(oscConfig?.preset as WebScopePreset) || 'protracker'];
   const peakPct = isMuted ? 0 : Math.min(100, Math.round(meter.peak * 125));
@@ -433,6 +435,7 @@ export default function MixerEQ({
     gridDividers: true,
     noiseFloor: 2,
     amplifier: 1.0,
+    sampleSize: 1000,
     size: 'medium',
     phaseSync: true
   },
@@ -913,116 +916,166 @@ export default function MixerEQ({
             </div>
           </div>
 
-          {/* ROW 2: AMPLIFIER (WAVEFORM HEIGHT MULTIPLIER) & DISPLAY SWITCHES */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 bg-zinc-950/60 p-2 rounded-lg border border-zinc-850 min-w-0">
-            {/* AMPLIFIER CONTROL (Makes HTML5 drawing taller to your liking without making box bigger) */}
-            <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap min-w-0">
-              <div className="flex items-center gap-1.5 text-[9.5px] font-bold text-cyan-300 font-mono">
-                <Activity size={12} className="text-cyan-400 animate-pulse shrink-0" />
-                <span>WAVEFORM AMPLIFIER:</span>
+          {/* ROW 2: AMPLIFIER (-14x to 14x), SAMPLE SIZE (64-4096) & DISPLAY SWITCHES */}
+          <div className="flex flex-col gap-2 bg-zinc-950/60 p-2 rounded-lg border border-zinc-850 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 min-w-0">
+              {/* AMPLIFIER CONTROL (-14 to +14, negative inverts waveform polarity) */}
+              <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap min-w-0">
+                <div className="flex items-center gap-1.5 text-[9.5px] font-bold text-cyan-300 font-mono">
+                  <Activity size={12} className="text-cyan-400 animate-pulse shrink-0" />
+                  <span>WAVEFORM AMPLIFIER:</span>
+                </div>
+                <span className="text-[9px] text-zinc-400 font-sans hidden xl:inline">
+                  (-14x to 14x height &amp; polarity)
+                </span>
+
+                {/* Quick Multiplier Buttons */}
+                <div className="flex flex-wrap items-center gap-1 max-w-full">
+                  {[-14, -8, -4, -1, 0.5, 1.0, 2.0, 5.0, 10.0, 14.0].map((mult) => (
+                    <button
+                      key={mult}
+                      id={`osc-amp-btn-${mult}`}
+                      onClick={() => {
+                        saveAmplifier(mult);
+                        setOscConfig?.({ ...oscConfig, amplifier: mult });
+                      }}
+                      className={`px-1.5 sm:px-2 py-0.5 rounded text-[8.5px] font-mono font-bold border transition cursor-pointer ${
+                        Math.abs((oscConfig.amplifier ?? 1.0) - mult) < 0.05
+                          ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm'
+                          : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200'
+                      }`}
+                      title={`Set waveform amplifier to ${mult}x drawing height (saved in browser cookies)`}
+                    >
+                      {mult === 1.0 ? '1.0x (Norm)' : `${mult}x`}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Continuous Slider (-14 to 14) */}
+                <div className="flex items-center gap-1.5 ml-1">
+                  <input
+                    id="osc-amp-slider"
+                    type="range"
+                    min="-14"
+                    max="14"
+                    step="0.1"
+                    value={oscConfig.amplifier ?? 1.0}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      saveAmplifier(val);
+                      setOscConfig?.({ ...oscConfig, amplifier: val });
+                    }}
+                    className="w-24 sm:w-28 accent-cyan-400 cursor-pointer h-1.5 bg-zinc-900 rounded"
+                    title="Smooth waveform amplifier height slider (-14.0x to 14.0x) - Saved in cookies"
+                  />
+                  <span className="text-[9.5px] font-mono font-black text-cyan-400 min-w-[40px] tabular-nums">
+                    {(oscConfig.amplifier ?? 1.0).toFixed(1)}x
+                  </span>
+                </div>
               </div>
-              <span className="text-[9px] text-zinc-400 font-sans hidden md:inline">
-                (makes HTML5 drawing taller without expanding box)
+
+              {/* DISPLAY TOGGLE SWITCHES & PHASE SYNC */}
+              <div className="flex flex-wrap items-center gap-3 text-[9px] text-zinc-400">
+                {/* PHASE SYNC (WAVEFORM STABILIZER / DRIFT CONTROL) */}
+                <button
+                  id="osc-phase-sync-btn"
+                  onClick={() => setOscConfig?.({ ...oscConfig, phaseSync: !(oscConfig.phaseSync ?? true) })}
+                  className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[9px] font-mono font-bold border transition cursor-pointer ${
+                    (oscConfig.phaseSync ?? true)
+                      ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/60 shadow-[0_0_8px_rgba(16,185,129,0.25)]'
+                      : 'bg-zinc-900 text-amber-400 border-amber-600/50 hover:bg-zinc-850'
+                  }`}
+                  title={(oscConfig.phaseSync ?? true) 
+                    ? "Phase Sync ON: Waveforms are locked at zero-crossing (stationary/stabilized in normal position)" 
+                    : "Phase Sync OFF: Waveforms move left/right depending on the sound frequency"}
+                >
+                  <div className={`w-2 h-2 rounded-full ${(oscConfig.phaseSync ?? true) ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+                  <span>PHASE SYNC: {(oscConfig.phaseSync ?? true) ? 'STABILIZED (ON)' : 'FREE DRIFT (OFF)'}</span>
+                </button>
+
+                <label className="flex items-center gap-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={oscConfig.scanlines}
+                    onChange={(e) => setOscConfig?.({ ...oscConfig, scanlines: e.target.checked })}
+                    className="rounded bg-zinc-950 border-zinc-800 text-amber-500 focus:ring-0 accent-amber-500 h-3 w-3"
+                  />
+                  <span>Scanlines</span>
+                </label>
+
+                <label className="flex items-center gap-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={oscConfig.glowBloom}
+                    onChange={(e) => setOscConfig?.({ ...oscConfig, glowBloom: e.target.checked })}
+                    className="rounded bg-zinc-950 border-zinc-800 text-amber-500 focus:ring-0 accent-amber-500 h-3 w-3"
+                  />
+                  <span>Phosphor Glow</span>
+                </label>
+
+                <label className="flex items-center gap-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={oscConfig.gridDividers}
+                    onChange={(e) => setOscConfig?.({ ...oscConfig, gridDividers: e.target.checked })}
+                    className="rounded bg-zinc-950 border-zinc-800 text-amber-500 focus:ring-0 accent-amber-500 h-3 w-3"
+                  />
+                  <span>Graticule Grid</span>
+                </label>
+              </div>
+            </div>
+
+            {/* WAVEFORM SAMPLE SIZE CONTROL (default 1000 — changes horizontal waveform concentration) */}
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 border-t border-zinc-800/70 pt-1.5 min-w-0">
+              <div className="flex items-center gap-1.5 text-[9.5px] font-bold text-amber-300 font-mono">
+                <Sliders size={11} className="text-amber-400 shrink-0" />
+                <span>SAMPLE SIZE:</span>
+              </div>
+              <span className="text-[9px] text-zinc-400 font-sans hidden xl:inline">
+                (controls horizontal waveform concentration, default 1000)
               </span>
 
-              {/* Quick Multiplier Buttons */}
               <div className="flex flex-wrap items-center gap-1 max-w-full">
-                {[0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 8.0].map((mult) => (
+                {[128, 256, 500, 1000, 2048, 4096].map((szVal) => (
                   <button
-                    key={mult}
-                    id={`osc-amp-btn-${mult}`}
+                    key={szVal}
+                    id={`osc-sample-size-btn-${szVal}`}
                     onClick={() => {
-                      saveAmplifier(mult);
-                      setOscConfig?.({ ...oscConfig, amplifier: mult });
+                      saveSampleSize(szVal);
+                      setOscConfig?.({ ...oscConfig, sampleSize: szVal });
                     }}
-                    className={`px-2 py-0.5 rounded text-[8.5px] font-mono font-bold border transition cursor-pointer ${
-                      (oscConfig.amplifier ?? 1.0) === mult
-                        ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm'
+                    className={`px-1.5 sm:px-2 py-0.5 rounded text-[8.5px] font-mono font-bold border transition cursor-pointer ${
+                      (oscConfig.sampleSize ?? 1000) === szVal
+                        ? 'bg-amber-600 text-white border-amber-400 shadow-sm'
                         : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200'
                     }`}
-                    title={`Set waveform amplifier to ${mult}x drawing height (saved in browser cookies)`}
+                    title={`Set oscilloscope sample window to ${szVal} samples (saved in cookies)`}
                   >
-                    {mult === 1.0 ? '1.0x (Norm)' : `${mult}x`}
+                    {szVal === 1000 ? '1000 (Def)' : szVal}
                   </button>
                 ))}
               </div>
 
-              {/* Continuous Slider */}
-              <div className="flex items-center gap-1.5 ml-2">
+              <div className="flex items-center gap-1.5 ml-1">
                 <input
+                  id="osc-sample-size-slider"
                   type="range"
-                  min="0.2"
-                  max="8.0"
-                  step="0.1"
-                  value={oscConfig.amplifier ?? 1.0}
+                  min="64"
+                  max="4096"
+                  step="16"
+                  value={oscConfig.sampleSize ?? 1000}
                   onChange={(e) => {
-                    const val = parseFloat(e.target.value);
-                    saveAmplifier(val);
-                    setOscConfig?.({ ...oscConfig, amplifier: val });
+                    const val = parseInt(e.target.value, 10);
+                    saveSampleSize(val);
+                    setOscConfig?.({ ...oscConfig, sampleSize: val });
                   }}
-                  className="w-24 accent-cyan-400 cursor-pointer h-1.5 bg-zinc-900 rounded"
-                  title="Smooth waveform amplifier height slider (0.2x - 8.0x) - Saved in cookies"
+                  className="w-24 sm:w-28 accent-amber-400 cursor-pointer h-1.5 bg-zinc-900 rounded"
+                  title="Smooth sample size slider (64 to 4096 samples) - Saved in cookies"
                 />
-                <span className="text-[9.5px] font-mono font-black text-cyan-400 min-w-[32px]">
-                  {(oscConfig.amplifier ?? 1.0).toFixed(1)}x
-                </span>
-                <span 
-                  className="hidden sm:inline-flex items-center gap-0.5 text-[8px] font-mono text-emerald-400/90 bg-emerald-950/60 border border-emerald-800/40 px-1 py-0.2 rounded"
-                  title="Amplifier setting is automatically saved in browser cookies (aria48_osc_amplifier)"
-                >
-                  🍪 Cookie Saved
+                <span className="text-[9.5px] font-mono font-black text-amber-300 min-w-[54px] tabular-nums">
+                  {oscConfig.sampleSize ?? 1000} smp
                 </span>
               </div>
-            </div>
-
-            {/* DISPLAY TOGGLE SWITCHES & PHASE SYNC */}
-            <div className="flex flex-wrap items-center gap-3 text-[9px] text-zinc-400">
-              {/* PHASE SYNC (WAVEFORM STABILIZER / DRIFT CONTROL) */}
-              <button
-                id="osc-phase-sync-btn"
-                onClick={() => setOscConfig?.({ ...oscConfig, phaseSync: !(oscConfig.phaseSync ?? true) })}
-                className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[9px] font-mono font-bold border transition cursor-pointer ${
-                  (oscConfig.phaseSync ?? true)
-                    ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/60 shadow-[0_0_8px_rgba(16,185,129,0.25)]'
-                    : 'bg-zinc-900 text-amber-400 border-amber-600/50 hover:bg-zinc-850'
-                }`}
-                title={(oscConfig.phaseSync ?? true) 
-                  ? "Phase Sync ON: Waveforms are locked at zero-crossing (stationary/stabilized in normal position)" 
-                  : "Phase Sync OFF: Waveforms move left/right depending on the sound frequency"}
-              >
-                <div className={`w-2 h-2 rounded-full ${(oscConfig.phaseSync ?? true) ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
-                <span>PHASE SYNC: {(oscConfig.phaseSync ?? true) ? 'STABILIZED (ON)' : 'FREE DRIFT (OFF)'}</span>
-              </button>
-
-              <label className="flex items-center gap-1 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={oscConfig.scanlines}
-                  onChange={(e) => setOscConfig?.({ ...oscConfig, scanlines: e.target.checked })}
-                  className="rounded bg-zinc-950 border-zinc-800 text-amber-500 focus:ring-0 accent-amber-500 h-3 w-3"
-                />
-                <span>Scanlines</span>
-              </label>
-
-              <label className="flex items-center gap-1 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={oscConfig.glowBloom}
-                  onChange={(e) => setOscConfig?.({ ...oscConfig, glowBloom: e.target.checked })}
-                  className="rounded bg-zinc-950 border-zinc-800 text-amber-500 focus:ring-0 accent-amber-500 h-3 w-3"
-                />
-                <span>Phosphor Glow</span>
-              </label>
-
-              <label className="flex items-center gap-1 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={oscConfig.gridDividers}
-                  onChange={(e) => setOscConfig?.({ ...oscConfig, gridDividers: e.target.checked })}
-                  className="rounded bg-zinc-950 border-zinc-800 text-amber-500 focus:ring-0 accent-amber-500 h-3 w-3"
-                />
-                <span>Graticule Grid</span>
-              </label>
             </div>
           </div>
         </div>

@@ -37,8 +37,10 @@ class ImpulseTrackerBridgeSingleton {
   private parsedMod: ParsedItModule | null = null;
   private interpolationMode: SoundFontInterpolationMode = 'linear';
   private channelMuted = new Uint8Array(64);
-  private channelScopeBuffers: Float32Array[] = Array.from({ length: 16 }, () => new Float32Array(512));
+  private channelScopeBuffers: Float32Array[] = Array.from({ length: 16 }, () => new Float32Array(2048));
   private channelScopePeaks = new Float32Array(16);
+  private patternLoopEnabled = false;
+  private patternLoopUiIdx = 0;
   private listeners = new Set<(st: ImpulseTrackerState) => void>();
 
   private state: ImpulseTrackerState = {
@@ -189,6 +191,7 @@ class ImpulseTrackerBridgeSingleton {
             type: 'load',
             payload: buildSerializableItPayload(this.parsedMod),
           });
+          this.pushPatternLoopToWorklet();
         }
         this.emit();
         return true;
@@ -238,6 +241,8 @@ class ImpulseTrackerBridgeSingleton {
         type: 'load',
         payload: buildSerializableItPayload(mod),
       });
+      this.patternLoopUiIdx = 0;
+      this.pushPatternLoopToWorklet();
     }
     this.emit();
     return mod;
@@ -319,6 +324,87 @@ class ImpulseTrackerBridgeSingleton {
     this.state.ratio = clamped;
     this.state.elapsedSeconds = clamped * this.state.totalSeconds;
     this.emit();
+  }
+
+  private resolveOrderSliceForUiPattern(uiPatternIdx: number): { orderIdx: number; rowStart: number; rowEnd: number } {
+    if (!this.parsedMod) {
+      return { orderIdx: Math.max(0, uiPatternIdx), rowStart: 0, rowEnd: 64 };
+    }
+    const mod = this.parsedMod;
+    let uiPage = 0;
+    let firstValidOrd = 0;
+    let foundFirst = false;
+
+    for (let o = 0; o < mod.orders.length; o++) {
+      const patId = mod.orders[o];
+      if (patId === 255) break;
+      if (patId >= mod.patterns.length) continue;
+      if (!foundFirst) {
+        firstValidOrd = o;
+        foundFirst = true;
+      }
+      const pat = mod.patterns[patId];
+      const rows = pat?.rows || 64;
+      for (let baseRow = 0; baseRow < rows; baseRow += 64) {
+        if (uiPage === uiPatternIdx) {
+          return {
+            orderIdx: o,
+            rowStart: baseRow,
+            rowEnd: Math.min(rows, baseRow + 64),
+          };
+        }
+        uiPage++;
+        if (uiPage >= 64) break;
+      }
+      if (uiPage >= 64) break;
+    }
+
+    return { orderIdx: firstValidOrd, rowStart: 0, rowEnd: 64 };
+  }
+
+  public getUiPatternAndRow(orderIdx: number, rowIdx: number): { patIdx: number; rowIdx: number } {
+    if (!this.parsedMod) {
+      return { patIdx: Math.max(0, orderIdx), rowIdx: Math.max(0, rowIdx % 64) };
+    }
+    const mod = this.parsedMod;
+    let uiPage = 0;
+    for (let o = 0; o < mod.orders.length; o++) {
+      const patId = mod.orders[o];
+      if (patId === 255) break;
+      if (patId >= mod.patterns.length) continue;
+      const pat = mod.patterns[patId];
+      const rows = pat?.rows || 64;
+      for (let baseRow = 0; baseRow < rows; baseRow += 64) {
+        const endRow = Math.min(rows, baseRow + 64);
+        if (o === orderIdx && rowIdx >= baseRow && rowIdx < endRow) {
+          return { patIdx: uiPage, rowIdx: rowIdx - baseRow };
+        }
+        uiPage++;
+        if (uiPage >= 64) break;
+      }
+      if (uiPage >= 64) break;
+    }
+    return { patIdx: 0, rowIdx: Math.max(0, rowIdx % 64) };
+  }
+
+  private pushPatternLoopToWorklet(): void {
+    if (!this.workletNode) return;
+    const slice = this.resolveOrderSliceForUiPattern(this.patternLoopUiIdx);
+    this.workletNode.port.postMessage({
+      type: 'setPatternLoop',
+      enabled: this.patternLoopEnabled,
+      orderIdx: slice.orderIdx,
+      rowStart: slice.rowStart,
+      rowEnd: slice.rowEnd,
+    });
+  }
+
+  public setPatternLoop(enabled: boolean, uiPatternIdx?: number): void {
+    this.patternLoopEnabled = Boolean(enabled);
+    if (typeof uiPatternIdx === 'number' && Number.isFinite(uiPatternIdx)) {
+      this.patternLoopUiIdx = Math.max(0, Math.floor(uiPatternIdx));
+    }
+    this.pushPatternLoopToWorklet();
   }
 
   public setTempoScale(scale: number): void {

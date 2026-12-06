@@ -79,7 +79,7 @@ class MasterAudioRouterEngine {
     this.masterGain.gain.setValueAtTime(0.95, ctx.currentTime);
 
     this.masterAnalyser = ctx.createAnalyser();
-    this.masterAnalyser.fftSize = 1024;
+    this.masterAnalyser.fftSize = 4096;
     this.masterAnalyser.smoothingTimeConstant = 0.78;
     this.timeDomainScratch = new Float32Array(this.masterAnalyser.fftSize);
     this.spectrumScratch = new Uint8Array(this.masterAnalyser.frequencyBinCount);
@@ -93,7 +93,7 @@ class MasterAudioRouterEngine {
       const gainNode = ctx.createGain();
       gainNode.gain.setValueAtTime(cfg.enabled ? cfg.gain : 0, ctx.currentTime);
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 1024;
+      analyser.fftSize = 4096;
       analyser.smoothingTimeConstant = 0.75;
       gainNode.connect(analyser);
       analyser.connect(this.masterMixBus!);

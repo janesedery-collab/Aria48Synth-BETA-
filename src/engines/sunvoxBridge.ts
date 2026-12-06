@@ -205,7 +205,7 @@ class SunVoxBridgeController {
   private onSongEndedCallback: (() => void) | null = null;
   private endedTriggered = false;
   private listeners = new Set<(state: SunVoxRuntimeState) => void>();
-  private scopeInt16Scratch = new Int16Array(1024);
+  private scopeInt16Scratch = new Int16Array(4096);
   private fxScopeInt16Scratch = new Int16Array(128);
   private gestureUnlockBound = false;
   private reinitSampleRateInFlight: Promise<void> | null = null;

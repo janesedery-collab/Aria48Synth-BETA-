@@ -38,10 +38,14 @@ class ImpulseTrackerMixerProcessor extends AudioWorkletProcessor {
     this.elapsedSeconds = 0;
     this.totalSeconds = 180;
     this.reportFrames = 0;
-    this.scopeWidth = 512;
+    this.scopeWidth = 2048;
     this.scopeWritePos = 0;
-    this.scopeBufs = Array.from({ length: 16 }, () => new Float32Array(512));
+    this.scopeBufs = Array.from({ length: 16 }, () => new Float32Array(2048));
     this.scopeAccum = new Float32Array(16);
+    this.patternLoopEnabled = false;
+    this.patternLoopOrdIdx = 0;
+    this.patternLoopRowStart = 0;
+    this.patternLoopRowEnd = 64;
 
     // 64 Pattern channel states
     this.chState = Array.from({ length: 64 }, (_, i) => ({
@@ -128,6 +132,20 @@ class ImpulseTrackerMixerProcessor extends AudioWorkletProcessor {
           break;
         case 'sendEffect':
           this.applyLiveEffect(msg.channel | 0, String(msg.fx || ''));
+          break;
+        case 'setPatternLoop':
+          this.patternLoopEnabled = Boolean(msg.enabled);
+          if (typeof msg.orderIdx === 'number' && Number.isFinite(msg.orderIdx)) {
+            this.patternLoopOrdIdx = Math.max(0, Math.floor(msg.orderIdx));
+          }
+          this.patternLoopRowStart =
+            typeof msg.rowStart === 'number' && Number.isFinite(msg.rowStart)
+              ? Math.max(0, Math.floor(msg.rowStart))
+              : 0;
+          this.patternLoopRowEnd =
+            typeof msg.rowEnd === 'number' && Number.isFinite(msg.rowEnd)
+              ? Math.max(1, Math.floor(msg.rowEnd))
+              : 64;
           break;
       }
     };
@@ -817,6 +835,37 @@ class ImpulseTrackerMixerProcessor extends AudioWorkletProcessor {
 
   advanceRow() {
     if (!this.mod) return;
+    if (this.patternLoopEnabled && this.mod.orders.length > 0) {
+      let loopOrd = Math.max(0, Math.min(this.mod.orders.length - 1, this.patternLoopOrdIdx));
+      if (this.mod.orders[loopOrd] >= this.mod.patterns.length) {
+        const valid = this.mod.orders.findIndex((o) => o < this.mod.patterns.length);
+        loopOrd = valid >= 0 ? valid : 0;
+      }
+      const patIdx = this.mod.orders[loopOrd];
+      const pat = this.mod.patterns[patIdx];
+      const patRows = pat ? pat.rows : 64;
+      const rStart = Math.min(Math.max(0, patRows - 1), Math.max(0, this.patternLoopRowStart));
+      const rEnd = Math.min(patRows, Math.max(rStart + 1, this.patternLoopRowEnd));
+
+      if (this._pendingJumpOrd >= 0) {
+        if (this._pendingJumpOrd === loopOrd && this._pendingJumpRow >= rStart && this._pendingJumpRow < rEnd) {
+          this.ordIdx = loopOrd;
+          this.rowIdx = this._pendingJumpRow;
+        } else {
+          this.ordIdx = loopOrd;
+          this.rowIdx = rStart;
+        }
+        return;
+      }
+
+      this.rowIdx++;
+      if (this.ordIdx !== loopOrd || !pat || this.rowIdx >= rEnd || this.rowIdx < rStart) {
+        this.ordIdx = loopOrd;
+        this.rowIdx = rStart;
+      }
+      return;
+    }
+
     if (this._pendingJumpOrd >= 0) {
       this.ordIdx = this._pendingJumpOrd;
       this.rowIdx = Math.max(0, this._pendingJumpRow);

@@ -593,7 +593,7 @@ class FurnaceBridgeEngine {
   private scopePtr = 0;
   private customJsUrl: string | null = null;
   private customWasmUrl: string | null = null;
-  private scopeScratch = new Float32Array(1024);
+  private scopeScratch = new Float32Array(4096);
   private pendingSongRaw: Uint8Array | null = null;
   private pendingSongKind: 'song' | null = null;
   private pendingSongFileName = 'song.fur';
@@ -948,10 +948,16 @@ class FurnaceBridgeEngine {
     if (this.renderLPtr && this.wasmEngine?.deallocate) {
       try { this.wasmEngine.deallocate(this.renderLPtr); } catch {}
     }
+    if (this.renderRPtr && this.wasmEngine?.deallocate) {
+      try { this.wasmEngine.deallocate(this.renderRPtr); } catch {}
+    }
+    if (this.scopePtr && this.wasmEngine?.deallocate) {
+      try { this.wasmEngine.deallocate(this.scopePtr); } catch {}
+    }
     this.wasmEngine = engine;
     this.renderLPtr = engine.allocate(1024 * 4);
     this.renderRPtr = engine.allocate(1024 * 4);
-    this.scopePtr = engine.allocate(1024 * 4);
+    this.scopePtr = engine.allocate(4096 * 4);
 
     this.state = {
       ...this.state,
@@ -1139,6 +1145,59 @@ class FurnaceBridgeEngine {
     if (this.wasmEngine) {
       try { this.wasmEngine.seekToRatio?.(r); } catch {}
     }
+    this.workletHandle?.clear();
+    this.workletPrimed = false;
+    if (this.state.isPlaying && this.isWasmReady()) {
+      this.ensureWorkletStreaming();
+    }
+  }
+
+  public seekToOrderRow(targetOrder: number, targetRow = 0, ordersLenHint = 0) {
+    if (!this.wasmEngine) return;
+    const ordCount = Math.max(1, ordersLenHint || 1);
+    const clampedOrd = Math.max(0, Math.min(ordCount - 1, Math.floor(targetOrder)));
+    const clampedRow = Math.max(0, Math.floor(targetRow));
+    const wasRunning = this.state.isPlaying;
+
+    try {
+      // Pause engine during search so seekToRatio does not invoke playToRow repeatedly
+      this.wasmEngine.stop?.();
+
+      let lo = 0;
+      let hi = 0.999;
+      let bestRatio = Math.max(0, Math.min(0.999, (clampedOrd + 0.02) / ordCount));
+      this.wasmEngine.seekToRatio?.(bestRatio);
+      let prog = this.getPlaybackProgress();
+
+      if (prog.orderIdx !== clampedOrd) {
+        if (prog.orderIdx < clampedOrd) lo = bestRatio;
+        else hi = bestRatio;
+
+        for (let iter = 0; iter < 16; iter++) {
+          const mid = (lo + hi) * 0.5;
+          this.wasmEngine.seekToRatio?.(mid);
+          prog = this.getPlaybackProgress();
+          if (prog.orderIdx === clampedOrd) {
+            bestRatio = mid;
+            break;
+          }
+          if (prog.orderIdx < clampedOrd) {
+            lo = mid;
+          } else {
+            hi = mid;
+          }
+          bestRatio = mid;
+        }
+      }
+
+      if (wasRunning && this.state.engineEnabled) {
+        this.wasmEngine.play?.();
+        if (clampedRow > 0) {
+          this.wasmEngine.seekToRatio?.(bestRatio);
+        }
+      }
+    } catch {}
+
     this.workletHandle?.clear();
     this.workletPrimed = false;
     if (this.state.isPlaying && this.isWasmReady()) {
@@ -1543,7 +1602,7 @@ class FurnaceBridgeEngine {
       return { hasData: false, peak: 0, sumSq: 0 };
     }
     try {
-      const len = Math.min(target.length, 1024);
+      const len = Math.min(target.length, 4096);
       const count = this.wasmEngine.getChannelScope(channelIndex, this.scopePtr, len);
       if (count <= 0) return { hasData: false, peak: 0, sumSq: 0 };
       const base = this.scopePtr >> 2;

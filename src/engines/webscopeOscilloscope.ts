@@ -43,7 +43,8 @@ export interface WebScopeOptions {
   phaseSync?: boolean; // Stabilize waveform at zero-crossing (true) or free-drifting phase (false)
   phosphorDecay: number; // 0.1 to 0.9
   strokeWidth: number;
-  amplifier?: number; // Waveform height multiplier (amplifies drawing taller without expanding box size)
+  amplifier?: number; // -14 to 14 waveform height multiplier (negative inverts vertically)
+  sampleSize?: number; // 64 to 4096 waveform window sample size (controls horizontal concentration, default 1000)
 }
 
 export const WEBSCOPE_PRESETS: Record<WebScopePreset, {
@@ -99,14 +100,14 @@ export const WEBSCOPE_PRESETS: Record<WebScopePreset, {
 
 class WebScopeEngine {
   public readonly engineId = WEBSCOPE_ENGINE_ID;
-  private timeDomainBuffer = new Float32Array(1024);
-  private workletScratchBuffer = new Float32Array(1024);
-  private spessaScratchBuffer = new Float32Array(1024);
-  private directAudioScratchBuffer = new Float32Array(1024);
-  private sidScratchBuffer = new Float32Array(1024);
-  private sunvoxScratchBuffer = new Float32Array(1024);
-  private furnaceScratchBuffer = new Float32Array(1024);
-  private impulseScratchBuffer = new Float32Array(1024);
+  private timeDomainBuffer = new Float32Array(4096);
+  private workletScratchBuffer = new Float32Array(4096);
+  private spessaScratchBuffer = new Float32Array(4096);
+  private directAudioScratchBuffer = new Float32Array(4096);
+  private sidScratchBuffer = new Float32Array(4096);
+  private sunvoxScratchBuffer = new Float32Array(4096);
+  private furnaceScratchBuffer = new Float32Array(4096);
+  private impulseScratchBuffer = new Float32Array(4096);
   private directAudioAnalysers: AnalyserNode[] = [];
   private directAudioPlaying = false;
 
@@ -124,7 +125,7 @@ class WebScopeEngine {
     this.directAudioAnalysers = [];
     for (let i = 0; i < 16; i++) {
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 2048;
+      analyser.fftSize = 4096;
       analyser.smoothingTimeConstant = 0.8;
       this.directAudioAnalysers.push(analyser);
     }
@@ -157,9 +158,11 @@ class WebScopeEngine {
   /**
    * Find zero-crossing trigger index to lock waveform and prevent horizontal jitter
    */
-  private findTriggerIndex(data: Float32Array): number {
+  private findTriggerIndex(data: Float32Array, windowLength = 1000, validLen = data.length): number {
     const threshold = 0.01;
-    for (let i = 0; i < data.length - 256; i++) {
+    const maxSpan = Math.min(validLen, Math.max(256, windowLength));
+    const searchLimit = Math.max(1, validLen - Math.min(maxSpan, validLen - 1));
+    for (let i = 0; i < searchLimit; i++) {
       if (data[i] <= 0 && data[i + 1] > threshold) {
         return i;
       }
@@ -220,27 +223,31 @@ class WebScopeEngine {
     const gridDividers = opts.gridDividers ?? true;
     const phaseSync = opts.phaseSync ?? opts.triggerLock ?? true;
     const strokeWidth = opts.strokeWidth ?? 1.8;
-    const amplifier = Math.max(0.2, Math.min(12.0, opts.amplifier ?? 1.0));
+    const rawAmp = Number(opts.amplifier);
+    const amplifier = Number.isFinite(rawAmp) ? Math.max(-14.0, Math.min(14.0, rawAmp)) : 1.0;
 
     // 1. Resolve AnalyserNode from WorkletSynthesizer, SpessaSynth, or Direct Audio Matrix
     let hasSignal = false;
     let peakLevel = 0;
     let sumSquares = 0;
+    let validLen = this.timeDomainBuffer.length;
 
     const readAnalyser = (
       node: AnalyserNode | null,
       buf: Float32Array<ArrayBuffer>
-    ): { peak: number; sumSq: number; buf: Float32Array<ArrayBuffer> } | null => {
+    ): { peak: number; sumSq: number; buf: Float32Array<ArrayBuffer>; len: number } | null => {
       if (!node) return null;
-      node.getFloatTimeDomainData(buf);
+      const readLen = Math.min(buf.length, node.fftSize || buf.length);
+      const view = readLen === buf.length ? buf : buf.subarray(0, readLen);
+      node.getFloatTimeDomainData(view);
       let pk = 0;
       let ss = 0;
-      for (let i = 0; i < buf.length; i++) {
-        const av = Math.abs(buf[i]);
+      for (let i = 0; i < readLen; i++) {
+        const av = Math.abs(view[i]);
         if (av > pk) pk = av;
         ss += av * av;
       }
-      return { peak: pk, sumSq: ss, buf };
+      return { peak: pk, sumSq: ss, buf, len: readLen };
     };
 
     if (isPlaying) {
@@ -319,7 +326,8 @@ class WebScopeEngine {
         }
 
         if (best) {
-          this.timeDomainBuffer.set(best.buf);
+          this.timeDomainBuffer.set(best.buf.subarray(0, best.len), 0);
+          validLen = best.len;
           peakLevel = best.peak;
           sumSquares = best.sumSq;
           hasSignal = peakLevel > 0.0005;
@@ -329,7 +337,8 @@ class WebScopeEngine {
         if (!hasSignal && useImpulseTrace && itState.activeNotes[channelIndex]) {
           const itBusRes = readAnalyser(MasterAudioRouter.getEngineAnalyser('IMPULSE'), this.impulseScratchBuffer);
           if (itBusRes && itBusRes.peak > 0.0005) {
-            this.timeDomainBuffer.set(itBusRes.buf);
+            this.timeDomainBuffer.set(itBusRes.buf.subarray(0, itBusRes.len), 0);
+            validLen = itBusRes.len;
             peakLevel = itBusRes.peak;
             sumSquares = itBusRes.sumSq;
             hasSignal = true;
@@ -338,7 +347,7 @@ class WebScopeEngine {
       }
     }
 
-    const rmsLevel = Math.sqrt(sumSquares / (this.timeDomainBuffer.length || 1));
+    const rmsLevel = Math.sqrt(sumSquares / (validLen || 1));
 
     // 2. Clear canvas with phosphor persistence decay
     ctx.fillStyle = 'rgba(0, 0, 0, 0.4)';
@@ -371,20 +380,24 @@ class WebScopeEngine {
       }
     }
 
-    // 4. Extract Waveform Points with Phase Sync (Stabilized) or Free Drift (moving left/right based on frequency)
+    // 4. Extract Waveform Points with Phase Sync (Stabilized) or Free Drift + Sample Size concentration
     const halfH = height / 2;
+    const rawSampleSize = Number(opts.sampleSize);
+    const windowLength = Number.isFinite(rawSampleSize)
+      ? Math.max(64, Math.min(validLen, Math.round(rawSampleSize)))
+      : Math.min(validLen, 1000);
     let triggerOffset = 0;
 
     if (hasSignal) {
       if (phaseSync) {
         // Phase Sync ON: Zero-crossing trigger lock keeps waveform stabilized in normal stationary position
-        triggerOffset = this.findTriggerIndex(this.timeDomainBuffer);
+        triggerOffset = this.findTriggerIndex(this.timeDomainBuffer, windowLength, validLen);
       } else {
         // Phase Sync OFF: Waveforms move left or right depending on the sound frequency
         const freq = this.estimateFrequency(this.timeDomainBuffer) || 220;
         // Frequency-scaled speed: higher pitches move faster, bass notes drift gently
         const driftSpeed = (freq * 0.045) + 0.12;
-        triggerOffset = Math.floor((performance.now() * driftSpeed) % this.timeDomainBuffer.length);
+        triggerOffset = Math.floor((performance.now() * driftSpeed) % validLen);
       }
     }
 
@@ -392,17 +405,33 @@ class WebScopeEngine {
     const estName = estimatedHz > 0 ? frequencyToNoteName(estimatedHz) : '---';
     const estimatedNote = estName !== '---' ? estName : null;
 
-    const windowLength = Math.min(width, this.timeDomainBuffer.length);
-
     ctx.beginPath();
     let started = false;
 
     if (hasSignal) {
+      const samplesPerPx = windowLength / Math.max(1, width);
       for (let x = 0; x < width; x++) {
-        // Continuous wrapping across circular time-domain buffer prevents clipping or edge jumps
-        const sampleIdx = (triggerOffset + Math.floor((x / width) * windowLength)) % this.timeDomainBuffer.length;
-        const sample = this.timeDomainBuffer[sampleIdx] || 0;
-        // Amplify drawing height to user's preference without changing oscilloscope box size
+        let sample = 0;
+        if (samplesPerPx <= 1.2) {
+          const sampleIdx = (triggerOffset + Math.floor((x / width) * windowLength)) % validLen;
+          sample = this.timeDomainBuffer[sampleIdx] || 0;
+        } else {
+          // Envelope-preserving peak pick per pixel column so larger sample sizes (e.g. 1000-4096) show dense waveforms cleanly
+          const relStart = Math.floor((x / width) * windowLength);
+          const relEnd = Math.max(relStart + 1, Math.floor(((x + 1) / width) * windowLength));
+          let best = 0;
+          let bestAbs = -1;
+          for (let s = relStart; s < relEnd; s++) {
+            const v = this.timeDomainBuffer[(triggerOffset + s) % validLen] || 0;
+            const av = Math.abs(v);
+            if (av > bestAbs) {
+              bestAbs = av;
+              best = v;
+            }
+          }
+          sample = best;
+        }
+        // Amplify drawing height (negative values invert waveform polarity vertically)
         const amplified = sample * amplifier;
         const clamped = Math.max(-1.45, Math.min(1.45, amplified));
         const y = halfH - clamped * (halfH * 0.9);

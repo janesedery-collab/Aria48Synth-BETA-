@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, EyeOff, Pause, Play, Volume2, VolumeX } from 'lucide-react';
+import { Eye, EyeOff, Pause, Play, PlayCircle, Repeat, Volume2, VolumeX } from 'lucide-react';
 import { Channel } from '../types';
 import {
   extractPianoTimelineFromBasicMidi,
@@ -14,9 +14,12 @@ import {
 import {
   FurnaceBridge,
   ImpulseTrackerBridge,
+  SunVoxBridge,
+  TinyRsidBridge,
   getMidiPlaybackProgress,
   playNote,
-  stopChannelSound
+  stopChannelSound,
+  unlockAudioContextSync
 } from './AudioEngine';
 import { extractItPianoTimeline } from '../engines/impulseTrackerParser';
 import { WorkletSynthBridge } from '../engines/workletSynthBridge';
@@ -26,6 +29,8 @@ import { midiNoteToName } from '../engines/webscopeOscilloscope';
 interface PianoViewProps {
   isPlaying: boolean;
   setIsPlaying: React.Dispatch<React.SetStateAction<boolean>>;
+  playMode?: 'song' | 'pattern';
+  setPlayMode?: (mode: 'song' | 'pattern') => void;
   bpm: number;
   baseSongBpm: number;
   songPatterns: any[][];
@@ -174,6 +179,8 @@ function hasRealPitchSlide(note: PianoFallNote): boolean {
 export default function PianoView({
   isPlaying,
   setIsPlaying,
+  playMode = 'song',
+  setPlayMode,
   bpm,
   baseSongBpm,
   songPatterns,
@@ -214,7 +221,7 @@ export default function PianoView({
   const canvasContainerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const scopeCanvasRefs = useRef<Record<number, HTMLCanvasElement | null>>({});
-  const scopeScratchRef = useRef<Float32Array>(new Float32Array(256));
+  const scopeScratchRef = useRef<Float32Array>(new Float32Array(1024));
   const sizeRef = useRef<{ w: number; h: number }>({ w: 960, h: 480 });
   const keyGeomRef = useRef<ReturnType<typeof build88KeyGeometry> | null>(null);
 
@@ -224,6 +231,10 @@ export default function PianoView({
 
   // Smooth sub-row interpolation reference for non-MIDI pattern / Furnace modes
   const stepSyncRef = useRef<{ key: string; wallTimeMs: number }>({
+    key: '',
+    wallTimeMs: performance.now()
+  });
+  const furStepSyncRef = useRef<{ key: string; wallTimeMs: number }>({
     key: '',
     wallTimeMs: performance.now()
   });
@@ -416,22 +427,45 @@ export default function PianoView({
           curTime = (st.currentPatternIndex * st.rowsPerPattern + st.activeRow + subRow) * secPerRow;
         }
       } else if (st.loadedFurBuffer || st.loadedFtmDiverted) {
-        const furProg = FurnaceBridge.getPlaybackProgress();
-        if (furProg.totalSeconds > 0) {
-          curTime = furProg.ratio * tl.durationSeconds;
+        const secPerRow = 60 / Math.max(30, st.bpm) / 4;
+        const orderOffsets = tl.orderStartSec;
+        if (st.isPlaying) {
+          const furProg = FurnaceBridge.getPlaybackProgress();
+          const furOrder = Math.max(0, furProg.orderIdx || 0);
+          const furRow = Math.max(0, furProg.rowIdx || 0);
+          const furKey = `${furOrder}:${furRow}`;
+          if (furStepSyncRef.current.key !== furKey) {
+            furStepSyncRef.current = { key: furKey, wallTimeMs: performance.now() };
+          }
+          const subRow = Math.min(
+            0.98,
+            Math.max(0, (performance.now() - furStepSyncRef.current.wallTimeMs) / (secPerRow * 1000))
+          );
+          if (orderOffsets && orderOffsets.length > 0 && furOrder < orderOffsets.length) {
+            curTime = orderOffsets[furOrder] + (furRow + subRow) * secPerRow;
+          } else if (furProg.totalSeconds > 0) {
+            curTime = furProg.ratio * tl.durationSeconds;
+          } else {
+            curTime = (furOrder * st.rowsPerPattern + furRow + subRow) * secPerRow;
+          }
         } else {
-          const secPerRow = 60 / Math.max(30, st.bpm) / 4;
-          const subRow = st.isPlaying
-            ? Math.min(1, (performance.now() - stepSyncRef.current.wallTimeMs) / (secPerRow * 1000))
-            : 0;
-          curTime = (st.currentPatternIndex * st.rowsPerPattern + st.activeRow + subRow) * secPerRow;
+          const baseOrdSec =
+            orderOffsets && st.currentPatternIndex < orderOffsets.length
+              ? orderOffsets[st.currentPatternIndex]
+              : st.currentPatternIndex * st.rowsPerPattern * secPerRow;
+          curTime = baseOrdSec + st.activeRow * secPerRow;
         }
       } else {
         const secPerRow = 60 / Math.max(30, st.bpm) / 4;
         const subRow = st.isPlaying
           ? Math.min(0.98, Math.max(0, (performance.now() - stepSyncRef.current.wallTimeMs) / (secPerRow * 1000)))
           : 0;
-        curTime = (st.currentPatternIndex * st.rowsPerPattern + st.activeRow + subRow) * secPerRow;
+        const orderOffsets = tl.orderStartSec;
+        const baseOrdSec =
+          orderOffsets && st.currentPatternIndex < orderOffsets.length
+            ? orderOffsets[st.currentPatternIndex]
+            : st.currentPatternIndex * st.rowsPerPattern * secPerRow;
+        curTime = baseOrdSec + (st.activeRow + subRow) * secPerRow;
       }
 
       curTime = Math.max(0, Math.min(tl.durationSeconds, curTime));
@@ -634,6 +668,33 @@ export default function PianoView({
         }
       }
 
+      // Overlay live Furnace WASM channel pitch & active note states
+      if (FurnaceBridge.isWasmReady() && (st.isPlaying || pointerPressedMidiRef.current !== null)) {
+        const furStates = FurnaceBridge.getChannelNoteStates(48);
+        for (let chIdx = 0; chIdx < furStates.length; chIdx++) {
+          const ns = furStates[chIdx];
+          if (!ns || !ns.active || ns.muted || !(ns.midiNote > 0)) continue;
+          if (!isChannelVisible(chIdx)) continue;
+          const color = getPianoChannelColor(chIdx);
+          const curX = midiToCanvasX(ns.midiNote, centers);
+          const snapped = Math.max(MIN_PIANO_MIDI, Math.min(MAX_PIANO_MIDI, Math.round(ns.midiNote)));
+          const isFractionalSlide = Math.abs(ns.midiNote - snapped) > 0.06;
+          activeKeyMap.set(snapped, {
+            color,
+            channel: chIdx,
+            exactX: curX,
+            isSliding: isFractionalSlide || Boolean(activeKeyMap.get(snapped)?.isSliding)
+          });
+          if (isFractionalSlide) {
+            slideCursors.push({
+              x: curX,
+              color,
+              midiLabel: midiNoteToName(snapped)
+            });
+          }
+        }
+      }
+
       // Overlay any live interactive pointer-pressed key
       if (pointerPressedMidiRef.current !== null) {
         const pm = pointerPressedMidiRef.current;
@@ -758,19 +819,36 @@ export default function PianoView({
 
           const chColor = getPianoChannelColor(chIdx);
           const meta = st.channels[chIdx];
-          const isMuted = meta?.mute;
+          const isMuted = Boolean(meta?.mute);
 
-          const analyser =
-            WorkletSynthBridge.getChannelAnalyser(chIdx) ||
-            SpessaSynth.getChannelAnalyser(chIdx % 16);
+          let hasScopeSamples = false;
+          if (!isMuted) {
+            if (TinyRsidBridge.getState().hasSidLoaded) {
+              hasScopeSamples = TinyRsidBridge.getVoiceScopeSamples(chIdx, scratch).hasData;
+            } else if (SunVoxBridge.getState().hasSunVoxLoaded) {
+              hasScopeSamples = SunVoxBridge.getModuleScopeSamples(chIdx, scratch).hasData;
+            } else if (st.loadedItBuffer || ImpulseTrackerBridge.getState().isLoaded) {
+              hasScopeSamples = ImpulseTrackerBridge.getChannelScopeSamples(chIdx, scratch).hasData;
+            } else if (FurnaceBridge.isWasmReady()) {
+              hasScopeSamples = FurnaceBridge.getChannelScopeSamples(chIdx, scratch).hasData;
+            }
 
-          if (analyser && !isMuted) {
-            analyser.getFloatTimeDomainData(scratch);
+            if (!hasScopeSamples) {
+              const analyser =
+                WorkletSynthBridge.getChannelAnalyser(chIdx) ||
+                SpessaSynth.getChannelAnalyser(chIdx % 16);
+              if (analyser) {
+                analyser.getFloatTimeDomainData(scratch);
+                hasScopeSamples = true;
+              }
+            }
+          }
+
+          if (hasScopeSamples && !isMuted) {
             sCtx.beginPath();
             sCtx.strokeStyle = chColor;
             sCtx.lineWidth = 1.4;
             const len = scratch.length;
-            const step = Math.max(1, Math.floor(len / sw));
             let px = 0;
             for (let x = 0; x < sw; x++) {
               const sample = scratch[Math.min(len - 1, Math.floor((x / sw) * len))] || 0;
@@ -778,7 +856,6 @@ export default function PianoView({
               if (x === 0) sCtx.moveTo(0, py);
               else sCtx.lineTo(px, py);
               px++;
-              void step;
             }
             sCtx.stroke();
           } else {
@@ -836,6 +913,15 @@ export default function PianoView({
     }
     pointerPressedMidiRef.current = midi;
     if (midi !== null && auditionCh) {
+      unlockAudioContextSync();
+      if (
+        loadedFurBuffer ||
+        loadedFtmDiverted ||
+        /Furnace|YM|OPL|NES|RP2A03|DMG|SPC|VRC|FDS|Namco|Sunsoft|AY8910|SN76489|SID|MOS/i.test(auditionCh.chip)
+      ) {
+        FurnaceBridge.setEngineEnabled(true);
+        void FurnaceBridge.ensureWasmLoaded();
+      }
       const noteName = midiNoteToName(midi);
       playNote(
         auditionCh.id,
@@ -856,7 +942,10 @@ export default function PianoView({
         <div className="flex items-center gap-3 min-w-0">
           <button
             id="piano-view-play-toggle"
-            onClick={() => setIsPlaying((p) => !p)}
+            onClick={() => {
+              unlockAudioContextSync();
+              setIsPlaying((p) => !p);
+            }}
             className={`h-7 px-3 rounded-lg text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5 border transition cursor-pointer whitespace-nowrap ${
               isPlaying
                 ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
@@ -866,6 +955,27 @@ export default function PianoView({
             {isPlaying ? <Pause size={12} /> : <Play size={12} />}
             <span>{isPlaying ? 'Pause' : 'Play'}</span>
           </button>
+
+          {setPlayMode && (
+            <button
+              id="piano-loop-pattern-btn"
+              type="button"
+              onClick={() => setPlayMode(playMode === 'pattern' ? 'song' : 'pattern')}
+              className={`h-7 px-2.5 rounded-lg text-[10px] font-mono font-bold uppercase tracking-wider flex items-center gap-1.5 border transition cursor-pointer whitespace-nowrap ${
+                playMode === 'pattern'
+                  ? 'bg-cyan-600/85 text-white border-cyan-400 shadow-[0_0_10px_rgba(6,182,212,0.35)]'
+                  : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-emerald-300 hover:border-emerald-500/40'
+              }`}
+              title={
+                playMode === 'pattern'
+                  ? `Repeating Pattern P${currentPatternIndex.toString().padStart(2, '0')}. Click for Full Song playback.`
+                  : 'Full Song playback. Click to loop current pattern.'
+              }
+            >
+              {playMode === 'pattern' ? <Repeat size={11} /> : <PlayCircle size={11} />}
+              <span>{playMode === 'pattern' ? 'Loop Pat' : 'Full Song'}</span>
+            </button>
+          )}
 
           <div className="flex items-center gap-2 text-[11px] font-mono text-zinc-400 truncate">
             <span className="text-zinc-200 font-semibold truncate max-w-[180px] sm:max-w-[260px]">
@@ -1061,7 +1171,7 @@ export default function PianoView({
                 No sequence notes in current song buffer yet
               </div>
               <div className="text-[11px] font-mono text-zinc-600 mt-1">
-                Load an .IT, .XM, .MOD, .S3M, .MID, or .FUR track to see falling and sliding lines
+                Load an .IT, .XM, .MOD, .S3M, .MID, .FUR, or .FTM track to see falling and sliding lines
               </div>
             </div>
           </div>

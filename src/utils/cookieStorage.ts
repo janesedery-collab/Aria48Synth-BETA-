@@ -8,6 +8,7 @@
 import { OscilloscopeConfig } from '../types';
 
 export const COOKIE_AMPLIFIER_KEY = "aria48_osc_amplifier";
+export const COOKIE_SAMPLE_SIZE_KEY = "aria48_osc_sample_size";
 export const COOKIE_OSC_CONFIG_KEY = "aria48_osc_config";
 export const COOKIE_ADDED_SOUNDFONTS_KEY = "aria48_added_soundfonts";
 export const COOKIE_ACTIVE_SOUNDFONT_KEY = "aria48_active_soundfont";
@@ -90,7 +91,8 @@ export function getCookie(name: string): string | null {
  * Save oscilloscope waveform amplifier multiplier into browser cookies
  */
 export function saveAmplifier(amp: number): void {
-  const bounded = Math.max(0.2, Math.min(12.0, Number(amp) || 1.0));
+  const num = Number(amp);
+  const bounded = Number.isFinite(num) ? Math.max(-14.0, Math.min(14.0, num)) : 1.0;
   setCookie(COOKIE_AMPLIFIER_KEY, bounded.toFixed(2), 365);
 }
 
@@ -101,11 +103,34 @@ export function getSavedAmplifier(): number {
   const val = getCookie(COOKIE_AMPLIFIER_KEY);
   if (val !== null) {
     const parsed = parseFloat(val);
-    if (!isNaN(parsed) && parsed >= 0.2 && parsed <= 12.0) {
+    if (!isNaN(parsed) && parsed >= -14.0 && parsed <= 14.0) {
       return parsed;
     }
   }
   return 1.0;
+}
+
+/**
+ * Save oscilloscope sample size into browser cookies (controls waveform concentration, default 1000)
+ */
+export function saveSampleSize(sampleSize: number): void {
+  const num = Number(sampleSize);
+  const bounded = Number.isFinite(num) ? Math.max(64, Math.min(4096, Math.round(num))) : 1000;
+  setCookie(COOKIE_SAMPLE_SIZE_KEY, String(bounded), 365);
+}
+
+/**
+ * Read saved oscilloscope sample size from browser cookies (defaults to 1000)
+ */
+export function getSavedSampleSize(): number {
+  const val = getCookie(COOKIE_SAMPLE_SIZE_KEY);
+  if (val !== null) {
+    const parsed = parseInt(val, 10);
+    if (!isNaN(parsed) && parsed >= 64 && parsed <= 4096) {
+      return parsed;
+    }
+  }
+  return 1000;
 }
 
 /**
@@ -115,6 +140,9 @@ export function saveOscConfig(config: OscilloscopeConfig): void {
   try {
     if (config.amplifier !== undefined) {
       saveAmplifier(config.amplifier);
+    }
+    if (config.sampleSize !== undefined) {
+      saveSampleSize(config.sampleSize);
     }
     setCookie(COOKIE_OSC_CONFIG_KEY, JSON.stringify(config), 365);
   } catch (e) {}

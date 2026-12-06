@@ -33,6 +33,7 @@ export interface PianoTimelineData {
   activeChannels: PianoChannelSummary[];
   hasSlidingNotes: boolean;
   sourceKind: 'midi' | 'pattern';
+  orderStartSec?: number[];
 }
 
 export const PIANO_CHANNEL_COLORS: string[] = [
@@ -357,8 +358,10 @@ export function extractPianoTimelineFromPatterns(
   let currentTime = 0;
   let hasAnySlides = false;
   const maxChannelId = Math.max(8, Math.min(48, channels.length || 16));
+  const orderStartSec: number[] = [];
 
   for (let pIdx = 0; pIdx < pats.length; pIdx++) {
+    orderStartSec.push(currentTime);
     const pat = pats[pIdx] || [];
     const rowLen = Math.max(1, pat.length || 64);
     for (let rIdx = 0; rIdx < rowLen; rIdx++) {
@@ -524,7 +527,8 @@ export function extractPianoTimelineFromPatterns(
     maxNoteDurationSec,
     activeChannels,
     hasSlidingNotes: hasAnySlides,
-    sourceKind: 'pattern'
+    sourceKind: 'pattern',
+    orderStartSec
   };
 }
 

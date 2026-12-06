@@ -61,7 +61,7 @@ import {
   isSoundFontFileName
 } from './components/AudioEngine';
 import { getSavedSelectedSoundFont } from './utils/recentSongsManager';
-import { getSavedAmplifier, saveAmplifier, getSavedOscConfig, saveOscConfig } from './utils/cookieStorage';
+import { getSavedAmplifier, saveAmplifier, getSavedSampleSize, saveSampleSize, getSavedOscConfig, saveOscConfig } from './utils/cookieStorage';
 import { VideoRecorder } from './utils/videoRecorder';
 import { WorkletSynthBridge } from './engines/workletSynthBridge';
 import { formatDuration, parseChiptuneFileAsync } from './utils/chiptuneParsers';
@@ -109,6 +109,7 @@ export default function App() {
   // Customizable Oscilloscope preferences (persisted in browser cookies)
   const [oscConfig, setOscConfig] = useState<OscilloscopeConfig>(() => {
     const savedAmp = getSavedAmplifier();
+    const savedSampleSize = getSavedSampleSize();
     const savedConfig = getSavedOscConfig();
     return {
       preset: 'protracker',
@@ -120,7 +121,8 @@ export default function App() {
       size: 'medium',
       phaseSync: true,
       ...savedConfig,
-      amplifier: savedAmp
+      amplifier: savedAmp,
+      sampleSize: savedConfig.sampleSize ?? savedSampleSize
     };
   });
 
@@ -129,6 +131,9 @@ export default function App() {
       const next = typeof updater === 'function' ? updater(prev) : updater;
       if (next.amplifier !== undefined) {
         saveAmplifier(next.amplifier);
+      }
+      if (next.sampleSize !== undefined) {
+        saveSampleSize(next.sampleSize);
       }
       saveOscConfig(next);
       return next;
@@ -156,6 +161,12 @@ export default function App() {
   const [songPatterns, setSongPatterns] = useState<any[][]>([INITIAL_PATTERNS]);
   const [currentPatternIndex, setCurrentPatternIndex] = useState<number>(0);
   const [playMode, setPlayMode] = useState<'song' | 'pattern'>('song');
+  const playModeRef = useRef<'song' | 'pattern'>(playMode);
+  playModeRef.current = playMode;
+  const lockedPatternIndexRef = useRef<number>(currentPatternIndex);
+  const songPatternsRef = useRef<any[][]>(songPatterns);
+  songPatternsRef.current = songPatterns;
+  const lastPatternLoopSeekMsRef = useRef<number>(0);
   const [loadedAudioBuffer, setLoadedAudioBuffer] = useState<AudioBuffer | null>(null);
   const [loadedMidiBuffer, setLoadedMidiBuffer] = useState<ArrayBuffer | null>(null);
   const [loadedMidiFileName, setLoadedMidiFileName] = useState<string>('sequence.mid');
@@ -175,6 +186,90 @@ export default function App() {
   const [itLiveTotalSec, setItLiveTotalSec] = useState<number | null>(null);
   const itWasActiveRef = useRef<boolean>(false);
   const lastSequencerStepRef = useRef<string>('');
+
+  const handleSetPlayMode = (nextModeOrUpdater: React.SetStateAction<'song' | 'pattern'>) => {
+    const nextMode =
+      typeof nextModeOrUpdater === 'function'
+        ? nextModeOrUpdater(playModeRef.current)
+        : nextModeOrUpdater;
+    if (nextMode === 'pattern') {
+      lockedPatternIndexRef.current = currentPatternIndex;
+    }
+    lastPatternLoopSeekMsRef.current = performance.now();
+    setPlayMode(nextMode);
+    ImpulseTrackerBridge.setPatternLoop(
+      nextMode === 'pattern',
+      nextMode === 'pattern' ? currentPatternIndex : undefined
+    );
+  };
+
+  const handleUserSelectPatternIndex = (nextIdx: number, seekAudioEngine = false) => {
+    const pats = songPatternsRef.current;
+    const totalPats = Math.max(1, pats.length);
+    const clampedIdx = Math.max(0, Math.min(totalPats - 1, Math.floor(nextIdx)));
+    lockedPatternIndexRef.current = clampedIdx;
+    lastPatternLoopSeekMsRef.current = performance.now();
+    setCurrentPatternIndex(clampedIdx);
+    if (pats[clampedIdx]) {
+      setPatterns(pats[clampedIdx]);
+    }
+    if (playModeRef.current === 'pattern') {
+      ImpulseTrackerBridge.setPatternLoop(true, clampedIdx);
+    }
+    if (seekAudioEngine) {
+      const ratio = clampedIdx / totalPats;
+      pendingSeekRatioRef.current = ratio;
+      setActiveRow(0);
+      if (loadedFurBuffer || loadedFtmDiverted) {
+        FurnaceBridge.seekToOrderRow(clampedIdx, 0, totalPats);
+      } else if (loadedItBuffer) {
+        seekItPlayback(ratio);
+      } else if (loadedSidBuffer) {
+        const dur = TinyRsidBridge.getState().durationSeconds || 135;
+        setLiveElapsedSec(ratio * dur);
+        void seekSidPlayback(ratio * dur);
+      } else if (loadedSunVoxBuffer) {
+        const dur = SunVoxBridge.getState().durationSeconds || 180;
+        setLiveElapsedSec(ratio * dur);
+        seekSunVoxPlayback(ratio * dur);
+      } else if (loadedMidiBuffer) {
+        if (isPlayingRef.current) {
+          seekMidiPlayback(ratio, bpm, baseSongBpm);
+        } else {
+          stopAllChannelsSound();
+        }
+      } else if (loadedAudioBuffer) {
+        const offsetSec = Math.max(0, Math.min(loadedAudioBuffer.duration - 0.05, ratio * loadedAudioBuffer.duration));
+        setLiveElapsedSec(offsetSec / Math.max(0.25, bpm / (baseSongBpm || 125)));
+        if (isPlayingRef.current) {
+          const onEnded = () => {
+            if (playModeRef.current === 'pattern') {
+              const tp = Math.max(1, songPatternsRef.current.length);
+              const lo = Math.max(0, Math.min(tp - 1, lockedPatternIndexRef.current));
+              const sr = lo / tp;
+              pendingSeekRatioRef.current = sr;
+              setCurrentPatternIndex(lo);
+              setActiveRow(0);
+              playDirectAudio(loadedAudioBuffer, Math.max(0, Math.min(loadedAudioBuffer.duration - 0.05, sr * loadedAudioBuffer.duration)), onEnded);
+              setAudioPlaybackRate(bpm / (baseSongBpm || 125));
+              return;
+            }
+            pendingSeekRatioRef.current = 0;
+            setLiveElapsedSec(0);
+            setCurrentPatternIndex(0);
+            setActiveRow(0);
+            setIsPlaying(false);
+          };
+          playDirectAudio(loadedAudioBuffer, offsetSec, onEnded);
+          setAudioPlaybackRate(bpm / (baseSongBpm || 125));
+        } else {
+          stopAllChannelsSound();
+        }
+      } else {
+        stopAllChannelsSound();
+      }
+    }
+  };
   const midiSubtitles = useMemo(() => {
     if (loadedMidiBuffer) {
       return extractMidiSubtitles(loadedMidiBuffer, loadedMidiFileName);
@@ -547,29 +642,65 @@ export default function App() {
     if (isPlaying) {
       if (loadedSidBuffer) {
         const sidStateSnap = TinyRsidBridge.getState();
-        const seekSec = pendingSeekRatioRef.current * (sidStateSnap.durationSeconds || 135);
+        const sidDur = sidStateSnap.durationSeconds || 135;
+        const seekSec = pendingSeekRatioRef.current * sidDur;
+        const handleSidEnded = () => {
+          if (playModeRef.current === 'pattern') {
+            const totalPats = Math.max(1, songPatternsRef.current.length);
+            const lockedOrd = Math.max(0, Math.min(totalPats - 1, lockedPatternIndexRef.current));
+            const startRatio = lockedOrd / totalPats;
+            lastPatternLoopSeekMsRef.current = performance.now();
+            pendingSeekRatioRef.current = startRatio;
+            setCurrentPatternIndex(lockedOrd);
+            setActiveRow(0);
+            setLiveElapsedSec(startRatio * sidDur);
+            void playSidBuffer(loadedSidBuffer, loadedSidFileName, {
+              subtune1Based: TinyRsidBridge.getState().currentSubtune,
+              seekSeconds: startRatio * sidDur,
+              channels,
+              onSongEnded: handleSidEnded
+            });
+            return;
+          }
+          pendingSeekRatioRef.current = 0;
+          setLiveElapsedSec(0);
+          setCurrentPatternIndex(0);
+          setActiveRow(0);
+          setIsPlaying(false);
+        };
         void playSidBuffer(loadedSidBuffer, loadedSidFileName, {
           subtune1Based: sidStateSnap.currentSubtune,
           seekSeconds: seekSec,
           channels,
-          onSongEnded: () => {
-            pendingSeekRatioRef.current = 0;
-            setLiveElapsedSec(0);
-            setCurrentPatternIndex(0);
-            setActiveRow(0);
-            setIsPlaying(false);
-          }
+          onSongEnded: handleSidEnded
         });
       } else if (loadedSunVoxBuffer) {
+        const svDur = SunVoxBridge.getState().durationSeconds || 180;
+        const handleSvEnded = () => {
+          if (playModeRef.current === 'pattern') {
+            const totalPats = Math.max(1, songPatternsRef.current.length);
+            const lockedOrd = Math.max(0, Math.min(totalPats - 1, lockedPatternIndexRef.current));
+            const startRatio = lockedOrd / totalPats;
+            lastPatternLoopSeekMsRef.current = performance.now();
+            pendingSeekRatioRef.current = startRatio;
+            setCurrentPatternIndex(lockedOrd);
+            setActiveRow(0);
+            setLiveElapsedSec(startRatio * svDur);
+            void playSunVoxBuffer(loadedSunVoxBuffer, loadedSunVoxFileName, {
+              seekRatio: startRatio,
+              onSongEnded: handleSvEnded
+            });
+            return;
+          }
+          pendingSeekRatioRef.current = 0;
+          setLiveElapsedSec(0);
+          setCurrentPatternIndex(0);
+          setActiveRow(0);
+          setIsPlaying(false);
+        };
         void playSunVoxBuffer(loadedSunVoxBuffer, loadedSunVoxFileName, {
           seekRatio: pendingSeekRatioRef.current,
-          onSongEnded: () => {
-            pendingSeekRatioRef.current = 0;
-            setLiveElapsedSec(0);
-            setCurrentPatternIndex(0);
-            setActiveRow(0);
-            setIsPlaying(false);
-          }
+          onSongEnded: handleSvEnded
         });
       } else if (loadedFurBuffer || loadedFtmDiverted) {
         furWasActiveRef.current = false;
@@ -586,7 +717,20 @@ export default function App() {
           await FurnaceBridge.ensureWasmLoaded();
           if (cancelled) return;
           FurnaceBridge.setTempoScale(bpm / (baseSongBpm || 150));
-          FurnaceBridge.seekToRatio(pendingSeekRatioRef.current);
+          const totalPats = Math.max(1, songPatternsRef.current.length);
+          if (playModeRef.current === 'pattern') {
+            const lockedOrd = Math.max(0, Math.min(totalPats - 1, lockedPatternIndexRef.current));
+            const patStartRatio = lockedOrd / totalPats;
+            const patEndRatio = (lockedOrd + 1) / totalPats;
+            const curR = pendingSeekRatioRef.current;
+            if (curR < patStartRatio || curR >= patEndRatio) {
+              FurnaceBridge.seekToOrderRow(lockedOrd, 0, totalPats);
+            } else {
+              FurnaceBridge.seekToRatio(curR);
+            }
+          } else {
+            FurnaceBridge.seekToRatio(pendingSeekRatioRef.current);
+          }
           FurnaceBridge.play();
         };
         void startFurnace();
@@ -600,19 +744,32 @@ export default function App() {
         const rate = Math.max(0.25, Math.min(4.0, bpm / (baseSongBpm || 125)));
         const startIt = async () => {
           const itState = ImpulseTrackerBridge.getState();
+          const totalPats = Math.max(1, songPatternsRef.current.length);
+          const lockedOrd = Math.max(0, Math.min(totalPats - 1, lockedPatternIndexRef.current));
+          ImpulseTrackerBridge.setPatternLoop(playModeRef.current === 'pattern', lockedOrd);
+          let startRatio = pendingSeekRatioRef.current;
+          if (playModeRef.current === 'pattern') {
+            const patStart = lockedOrd / totalPats;
+            const patEnd = (lockedOrd + 1) / totalPats;
+            if (startRatio < patStart || startRatio >= patEnd) {
+              startRatio = patStart;
+              pendingSeekRatioRef.current = patStart;
+            }
+          }
           if (itState.isLoaded && ImpulseTrackerBridge.getParsedModule()) {
             ImpulseTrackerBridge.setTempoScale(rate);
-            if (pendingSeekRatioRef.current > 0) {
-              ImpulseTrackerBridge.seekToRatio(pendingSeekRatioRef.current);
+            if (startRatio > 0 || playModeRef.current === 'pattern') {
+              ImpulseTrackerBridge.seekToRatio(startRatio);
             }
             ImpulseTrackerBridge.syncChannelStates(channels);
             await ImpulseTrackerBridge.resume();
           } else {
             await playItBuffer(loadedItBuffer, loadedItFileName, {
               tempoScale: rate,
-              startOffsetSeconds: pendingSeekRatioRef.current * (itLiveTotalSec || itState.totalSeconds || 0)
+              startOffsetSeconds: startRatio * (itLiveTotalSec || itState.totalSeconds || 0)
             });
             if (!cancelled) {
+              ImpulseTrackerBridge.setPatternLoop(playModeRef.current === 'pattern', lockedOrd);
               ImpulseTrackerBridge.syncChannelStates(channels);
             }
           }
@@ -622,15 +779,34 @@ export default function App() {
           cancelled = true;
         };
       } else if (loadedMidiBuffer) {
+        const handleMidiEnded = () => {
+          if (playModeRef.current === 'pattern') {
+            const totalPats = Math.max(1, songPatternsRef.current.length);
+            const lockedOrd = Math.max(0, Math.min(totalPats - 1, lockedPatternIndexRef.current));
+            const startRatio = lockedOrd / totalPats;
+            lastPatternLoopSeekMsRef.current = performance.now();
+            pendingSeekRatioRef.current = startRatio;
+            setCurrentPatternIndex(lockedOrd);
+            setActiveRow(0);
+            playMidiBuffer(
+              loadedMidiBuffer,
+              handleMidiEnded,
+              bpm,
+              baseSongBpm,
+              startRatio,
+              loadedMidiFileName
+            );
+            return;
+          }
+          pendingSeekRatioRef.current = 0;
+          setLiveElapsedSec(0);
+          setCurrentPatternIndex(0);
+          setActiveRow(0);
+          setIsPlaying(false);
+        };
         playMidiBuffer(
           loadedMidiBuffer,
-          () => {
-            pendingSeekRatioRef.current = 0;
-            setLiveElapsedSec(0);
-            setCurrentPatternIndex(0);
-            setActiveRow(0);
-            setIsPlaying(false);
-          },
+          handleMidiEnded,
           bpm,
           baseSongBpm,
           pendingSeekRatioRef.current,
@@ -643,13 +819,27 @@ export default function App() {
           0,
           Math.min(loadedAudioBuffer.duration - 0.05, pendingSeekRatioRef.current * loadedAudioBuffer.duration)
         );
-        playDirectAudio(loadedAudioBuffer, startOffset, () => {
+        const handleAudioEnded = () => {
+          if (playModeRef.current === 'pattern') {
+            const totalPats = Math.max(1, songPatternsRef.current.length);
+            const lockedOrd = Math.max(0, Math.min(totalPats - 1, lockedPatternIndexRef.current));
+            const startRatio = lockedOrd / totalPats;
+            const nextOffset = Math.max(0, Math.min(loadedAudioBuffer.duration - 0.05, startRatio * loadedAudioBuffer.duration));
+            lastPatternLoopSeekMsRef.current = performance.now();
+            pendingSeekRatioRef.current = startRatio;
+            setCurrentPatternIndex(lockedOrd);
+            setActiveRow(0);
+            playDirectAudio(loadedAudioBuffer, nextOffset, handleAudioEnded);
+            setAudioPlaybackRate(bpm / (baseSongBpm || 125));
+            return;
+          }
           pendingSeekRatioRef.current = 0;
           setLiveElapsedSec(0);
           setCurrentPatternIndex(0);
           setActiveRow(0);
           setIsPlaying(false);
-        });
+        };
+        playDirectAudio(loadedAudioBuffer, startOffset, handleAudioEnded);
         const rate = bpm / (baseSongBpm || 125);
         setAudioPlaybackRate(rate);
       }
@@ -718,9 +908,26 @@ export default function App() {
           const rate = Math.max(0.25, Math.min(4.0, bpm / (baseSongBpm || 125)));
           pendingSeekRatioRef.current = prog.ratio;
           setLiveElapsedSec(prog.elapsedSeconds / rate);
-          const targetPat = Math.max(0, Math.min(pats.length - 1, Math.floor((prog.ratio * totalRows) / rowsPerPat)));
+          const uiPos = ImpulseTrackerBridge.getUiPatternAndRow(prog.orderIdx, prog.rowIdx);
+          const targetPat = Math.max(0, Math.min(pats.length - 1, uiPos.patIdx));
           const patRows = pats[targetPat];
-          const targetRow = Math.max(0, Math.min((patRows?.length || rowsPerPat) - 1, prog.rowIdx % rowsPerPat));
+          const targetRow = Math.max(0, Math.min((patRows?.length || rowsPerPat) - 1, uiPos.rowIdx));
+          if (playModeRef.current === 'pattern' && itWasActiveRef.current && !prog.isPlaying) {
+            const lockedOrd = Math.max(0, Math.min(pats.length - 1, lockedPatternIndexRef.current));
+            const startRatio = lockedOrd / Math.max(1, pats.length);
+            lastPatternLoopSeekMsRef.current = performance.now();
+            itWasActiveRef.current = false;
+            pendingSeekRatioRef.current = startRatio;
+            ImpulseTrackerBridge.setPatternLoop(true, lockedOrd);
+            ImpulseTrackerBridge.seekToRatio(startRatio);
+            void ImpulseTrackerBridge.resume();
+            setCurrentPatternIndex((prevPat) => (prevPat !== lockedOrd ? lockedOrd : prevPat));
+            if (pats[lockedOrd]) {
+              setPatterns((prevRows) => (prevRows === pats[lockedOrd] ? prevRows : pats[lockedOrd]));
+            }
+            setActiveRow(0);
+            return;
+          }
           setCurrentPatternIndex((prevPat) => (prevPat !== targetPat ? targetPat : prevPat));
           if (patRows) {
             setPatterns((prevRows) => (prevRows === patRows ? prevRows : patRows));
@@ -742,6 +949,30 @@ export default function App() {
           }
           pendingSeekRatioRef.current = prog.ratio;
           setLiveElapsedSec(prog.elapsedSeconds);
+          if (playModeRef.current === 'pattern') {
+            const lockedOrd = Math.max(0, Math.min(pats.length - 1, lockedPatternIndexRef.current));
+            const nowMs = performance.now();
+            if (prog.orderIdx !== lockedOrd || (furWasActiveRef.current && !prog.isPlaying)) {
+              if (nowMs - lastPatternLoopSeekMsRef.current > 240) {
+                lastPatternLoopSeekMsRef.current = nowMs;
+                FurnaceBridge.seekToOrderRow(lockedOrd, 0, pats.length);
+                if (!prog.isPlaying) {
+                  furWasActiveRef.current = false;
+                  FurnaceBridge.play();
+                }
+              }
+            }
+            const lockedPatRows = pats[lockedOrd];
+            const lockedRow = prog.orderIdx === lockedOrd
+              ? Math.max(0, Math.min((lockedPatRows?.length || rowsPerPat) - 1, prog.rowIdx))
+              : 0;
+            setCurrentPatternIndex((prevPat) => (prevPat !== lockedOrd ? lockedOrd : prevPat));
+            if (lockedPatRows) {
+              setPatterns((prevRows) => (prevRows === lockedPatRows ? prevRows : lockedPatRows));
+            }
+            setActiveRow(lockedRow);
+            return;
+          }
           const targetOrd = Math.max(0, Math.min(pats.length - 1, prog.orderIdx));
           const patRows = pats[targetOrd];
           const targetRow = Math.max(0, Math.min((patRows?.length || rowsPerPat) - 1, prog.rowIdx));
@@ -766,6 +997,61 @@ export default function App() {
           ratio = prog.ratio;
           const rate = Math.max(0.25, Math.min(4.0, bpm / (baseSongBpm || 125)));
           elapsed = prog.currentTime / rate;
+        }
+
+        if (playModeRef.current === 'pattern') {
+          const totalPats = Math.max(1, pats.length);
+          const lockedOrd = Math.max(0, Math.min(totalPats - 1, lockedPatternIndexRef.current));
+          const startRatio = lockedOrd / totalPats;
+          const endRatio = (lockedOrd + 1) / totalPats;
+          const nowMs = performance.now();
+          const minCooldown = loadedSidBuffer ? 600 : 220;
+          if (
+            (ratio >= endRatio - 0.0025 || (lockedOrd > 0 && ratio < startRatio - 0.015)) &&
+            nowMs - lastPatternLoopSeekMsRef.current > minCooldown
+          ) {
+            lastPatternLoopSeekMsRef.current = nowMs;
+            pendingSeekRatioRef.current = startRatio;
+            if (loadedSidBuffer) {
+              const sidDur = Math.max(1, sidRuntime.durationSeconds || 135);
+              setLiveElapsedSec(startRatio * sidDur);
+              void seekSidPlayback(startRatio * sidDur);
+            } else if (loadedSunVoxBuffer) {
+              const svDur = Math.max(1, sunvoxRuntime.durationSeconds || 180);
+              setLiveElapsedSec(startRatio * svDur);
+              seekSunVoxPlayback(startRatio * svDur);
+            } else if (loadedMidiBuffer) {
+              seekMidiPlayback(startRatio, bpm, baseSongBpm);
+            } else if (loadedAudioBuffer) {
+              const nextOffset = Math.max(0, Math.min(loadedAudioBuffer.duration - 0.05, startRatio * loadedAudioBuffer.duration));
+              const onEnded = () => {
+                if (playModeRef.current === 'pattern') {
+                  const tp = Math.max(1, songPatternsRef.current.length);
+                  const lo = Math.max(0, Math.min(tp - 1, lockedPatternIndexRef.current));
+                  const sr = lo / tp;
+                  pendingSeekRatioRef.current = sr;
+                  setCurrentPatternIndex(lo);
+                  setActiveRow(0);
+                  playDirectAudio(loadedAudioBuffer, Math.max(0, Math.min(loadedAudioBuffer.duration - 0.05, sr * loadedAudioBuffer.duration)), onEnded);
+                  setAudioPlaybackRate(bpm / (baseSongBpm || 125));
+                  return;
+                }
+                pendingSeekRatioRef.current = 0;
+                setLiveElapsedSec(0);
+                setCurrentPatternIndex(0);
+                setActiveRow(0);
+                setIsPlaying(false);
+              };
+              playDirectAudio(loadedAudioBuffer, nextOffset, onEnded);
+              setAudioPlaybackRate(bpm / (baseSongBpm || 125));
+            }
+            setCurrentPatternIndex((prevPat) => (prevPat !== lockedOrd ? lockedOrd : prevPat));
+            if (pats[lockedOrd]) {
+              setPatterns((prevRows) => (prevRows === pats[lockedOrd] ? prevRows : pats[lockedOrd]));
+            }
+            setActiveRow(0);
+            return;
+          }
         }
 
         pendingSeekRatioRef.current = ratio;
@@ -937,6 +1223,8 @@ export default function App() {
     const isFamiTrackerDiverted = Boolean(rawFurnaceBuffer && isFamiTrackerFileName(resolvedName));
     const isFurNative = Boolean(rawFurnaceBuffer && !isFamiTrackerDiverted);
     pendingSeekRatioRef.current = 0;
+    lockedPatternIndexRef.current = 0;
+    lastPatternLoopSeekMsRef.current = 0;
     setMidiLiveTotalSec(null);
     setFurnaceLiveTotalSec(null);
     setItLiveTotalSec(null);
@@ -1361,7 +1649,9 @@ export default function App() {
         activeRow={activeRow}
         setActiveRow={setActiveRow}
         currentPatternIndex={currentPatternIndex}
-        setCurrentPatternIndex={setCurrentPatternIndex}
+        setCurrentPatternIndex={(idx) => handleUserSelectPatternIndex(idx, false)}
+        playMode={playMode}
+        setPlayMode={handleSetPlayMode}
         songPatterns={songPatterns}
         setPatterns={setPatterns}
         trackDuration={trackDuration}
@@ -1402,6 +1692,13 @@ export default function App() {
         }
         onSeekPosition={(targetSeconds, ratio) => {
           pendingSeekRatioRef.current = ratio;
+          const totalPats = Math.max(1, songPatternsRef.current.length);
+          const scrubbedOrd = Math.max(0, Math.min(totalPats - 1, Math.floor(ratio * totalPats)));
+          lockedPatternIndexRef.current = scrubbedOrd;
+          lastPatternLoopSeekMsRef.current = performance.now();
+          if (playModeRef.current === 'pattern') {
+            ImpulseTrackerBridge.setPatternLoop(true, scrubbedOrd);
+          }
           setLiveElapsedSec(targetSeconds);
           if (loadedSidBuffer) {
             void seekSidPlayback(targetSeconds);
@@ -1423,13 +1720,25 @@ export default function App() {
                 0,
                 Math.min(loadedAudioBuffer.duration - 0.05, ratio * loadedAudioBuffer.duration)
               );
-              playDirectAudio(loadedAudioBuffer, audioOffset, () => {
+              const onEnded = () => {
+                if (playModeRef.current === 'pattern') {
+                  const tp = Math.max(1, songPatternsRef.current.length);
+                  const lo = Math.max(0, Math.min(tp - 1, lockedPatternIndexRef.current));
+                  const sr = lo / tp;
+                  pendingSeekRatioRef.current = sr;
+                  setCurrentPatternIndex(lo);
+                  setActiveRow(0);
+                  playDirectAudio(loadedAudioBuffer, Math.max(0, Math.min(loadedAudioBuffer.duration - 0.05, sr * loadedAudioBuffer.duration)), onEnded);
+                  setAudioPlaybackRate(bpm / (baseSongBpm || 125));
+                  return;
+                }
                 pendingSeekRatioRef.current = 0;
                 setLiveElapsedSec(0);
                 setCurrentPatternIndex(0);
                 setActiveRow(0);
                 setIsPlaying(false);
-              });
+              };
+              playDirectAudio(loadedAudioBuffer, audioOffset, onEnded);
               const rate = bpm / (baseSongBpm || 125);
               setAudioPlaybackRate(rate);
             } else {
@@ -1564,9 +1873,9 @@ export default function App() {
                   songPatterns={songPatterns}
                   setSongPatterns={setSongPatterns}
                   currentPatternIndex={currentPatternIndex}
-                  setCurrentPatternIndex={setCurrentPatternIndex}
+                  setCurrentPatternIndex={(idx) => handleUserSelectPatternIndex(idx, true)}
                   playMode={playMode}
-                  setPlayMode={setPlayMode}
+                  setPlayMode={handleSetPlayMode}
                   bpm={bpm}
                   setBpm={setBpm}
                   setIsPlaying={setIsPlaying}
@@ -1575,6 +1884,8 @@ export default function App() {
                   currentChiptuneMode={chiptuneMode}
                   onSelectSidSubtune={async (sub) => {
                     pendingSeekRatioRef.current = 0;
+                    lockedPatternIndexRef.current = 0;
+                    lastPatternLoopSeekMsRef.current = 0;
                     setLiveElapsedSec(0);
                     setActiveRow(0);
                     setCurrentPatternIndex(0);
@@ -1612,6 +1923,8 @@ export default function App() {
                 <PianoView
                   isPlaying={isPlaying}
                   setIsPlaying={setIsPlaying}
+                  playMode={playMode}
+                  setPlayMode={handleSetPlayMode}
                   bpm={bpm}
                   baseSongBpm={baseSongBpm}
                   songPatterns={songPatterns}

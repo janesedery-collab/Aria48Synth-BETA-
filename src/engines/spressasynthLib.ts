@@ -204,7 +204,7 @@ class SpessaSynthEngine {
         panner.pan.setValueAtTime(Math.max(-0.85, Math.min(0.85, panValue)), this.audioCtx.currentTime);
 
         const analyser = this.audioCtx.createAnalyser();
-        analyser.fftSize = 1024;
+        analyser.fftSize = 4096;
         analyser.smoothingTimeConstant = 0.55;
 
         gain.connect(panner);

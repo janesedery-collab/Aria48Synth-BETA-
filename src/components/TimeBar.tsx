@@ -1,7 +1,7 @@
 import React, { useRef, useState, useCallback, useEffect, useMemo } from 'react';
 import { 
   Play, Square, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, 
-  Clock, Captions, Volume2, VolumeX, List, X
+  Clock, Captions, Volume2, VolumeX, List, X, Repeat, PlayCircle
 } from 'lucide-react';
 import { unlockAudioContextSync } from './AudioEngine';
 import { MidiSubtitleData, getActiveSubtitleState } from '../utils/midiSubtitles';
@@ -26,6 +26,8 @@ interface TimeBarProps {
   midiSubtitles?: MidiSubtitleData | null;
   hasMidiLoaded?: boolean;
   midiSongTimeSec?: number | null;
+  playMode?: 'song' | 'pattern';
+  setPlayMode?: (mode: 'song' | 'pattern') => void;
 }
 
 export default function TimeBar({
@@ -47,7 +49,9 @@ export default function TimeBar({
   onSeekPosition,
   midiSubtitles = null,
   hasMidiLoaded = false,
-  midiSongTimeSec = null
+  midiSongTimeSec = null,
+  playMode = 'song',
+  setPlayMode
 }: TimeBarProps) {
   const scrubberRef = useRef<HTMLDivElement | null>(null);
   const activeSubtitleLineRef = useRef<HTMLButtonElement | null>(null);
@@ -321,6 +325,28 @@ export default function TimeBar({
           >
             <ChevronsRight size={13} />
           </button>
+
+          {/* LOOP CURRENT PATTERN TOGGLE */}
+          {setPlayMode && (
+            <button
+              id="timebar-loop-pattern-btn"
+              type="button"
+              onClick={() => setPlayMode(playMode === 'pattern' ? 'song' : 'pattern')}
+              className={`px-2 py-1 rounded-lg border font-bold text-[9.5px] uppercase tracking-wider transition cursor-pointer flex items-center gap-1 whitespace-nowrap ${
+                playMode === 'pattern'
+                  ? 'bg-cyan-600/85 border-cyan-400 text-white shadow-[0_0_10px_rgba(6,182,212,0.4)]'
+                  : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-emerald-300 hover:border-emerald-500/40'
+              }`}
+              title={
+                playMode === 'pattern'
+                  ? `Repeating current pattern (P${currentPatternIndex.toString().padStart(2, '0')}). Click for Full Song playback.`
+                  : 'Full Song playback. Click to repeat the current pattern continuously.'
+              }
+            >
+              {playMode === 'pattern' ? <Repeat size={11} /> : <PlayCircle size={11} />}
+              <span>{playMode === 'pattern' ? 'Loop Pat' : 'Full Song'}</span>
+            </button>
+          )}
 
           {/* MIDI SUBTITLE READER BUTTON */}
           <button
