@@ -537,25 +537,6 @@ const MACRO_OP_INDEX: Partial<Record<MacroLaneType, number>> = {
   op4_tl: 3,
 };
 
-const VRC7_ROM_PATCHES: number[][] = [
-  [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 0: Custom
-  [0x03, 0x21, 0x05, 0x06, 0xb8, 0x81, 0x42, 0x27], // 1: Buzzy Bell
-  [0x13, 0x41, 0x13, 0x0d, 0xd8, 0xd6, 0x23, 0x12], // 2: Guitar
-  [0x31, 0x11, 0x08, 0x08, 0xfa, 0x9a, 0x22, 0x02], // 3: Wurly
-  [0x31, 0x61, 0x18, 0x07, 0x78, 0x64, 0x30, 0x27], // 4: Flute
-  [0x22, 0x21, 0x1e, 0x06, 0xf0, 0x76, 0x08, 0x28], // 5: Clarinet
-  [0x02, 0x01, 0x06, 0x00, 0xf0, 0xf2, 0x03, 0xf5], // 6: Synth
-  [0x21, 0x61, 0x1d, 0x07, 0x82, 0x81, 0x16, 0x07], // 7: Trumpet
-  [0x23, 0x21, 0x1a, 0x17, 0xcf, 0x72, 0x25, 0x17], // 8: Organ
-  [0x15, 0x11, 0x25, 0x00, 0x4f, 0x71, 0x00, 0x11], // 9: Bells
-  [0x85, 0x01, 0x12, 0x0f, 0x99, 0xa2, 0x40, 0x02], // 10: Vibes
-  [0xa7, 0xc1, 0x69, 0x07, 0xf0, 0x77, 0x18, 0x07], // 11: Vibraphone
-  [0x61, 0x22, 0x0d, 0x02, 0xc3, 0x7f, 0x24, 0x05], // 12: Tutti
-  [0x01, 0x02, 0xd3, 0x05, 0xc2, 0xb2, 0x00, 0x01], // 13: Fretless
-  [0x61, 0x62, 0x0c, 0x05, 0xf2, 0xf4, 0x00, 0x01], // 14: Synth Bass
-  [0x21, 0x62, 0x0d, 0x00, 0x84, 0xf4, 0x00, 0x01], // 15: Sweep Bass
-];
-
 function decodeDpcmToInt16(u8: Uint8Array, initialCounter = 64): Int16Array<ArrayBuffer> {
   const totalBits = u8.length * 8;
   const pcm16 = new Int16Array(new ArrayBuffer(totalBits * 2));
@@ -598,16 +579,6 @@ function decodeDpcmToInt16(u8: Uint8Array, initialCounter = 64): Int16Array<Arra
   return pcm16;
 }
 
-function ftmEffectToNumericId(code: string): number {
-  const c = (code || '').toUpperCase();
-  if (c === 'S') return 0xec; // Note Cut
-  if (c === 'G') return 0xed; // Note Delay
-  if (c === 'V') return 0x12; // Duty / Mode
-  if (/^[0-9A-F]$/.test(c)) return parseInt(c, 16);
-  if (c.length === 1) return 0x100 + c.charCodeAt(0); // 'P'->0x150, 'Q'->0x151, 'R'->0x152, 'W'->0x157, 'Y'->0x159, 'Z'->0x15A, '='->0x13D
-  return -1;
-}
-
 class FurnaceBridgeEngine {
   public readonly engineId = FURNACE_ENGINE_ID;
   private listeners: Array<(state: FurnaceRuntimeState) => void> = [];
@@ -624,8 +595,8 @@ class FurnaceBridgeEngine {
   private customWasmUrl: string | null = null;
   private scopeScratch = new Float32Array(1024);
   private pendingSongRaw: Uint8Array | null = null;
-  private pendingSongKind: 'fur' | 'ftm' | null = null;
-  private pendingGridSong: any = null;
+  private pendingSongKind: 'song' | null = null;
+  private pendingSongFileName = 'song.fur';
   private channelMuteFlags = new Array<boolean>(48).fill(false);
   private pendingTempoScale = 1.0;
   private attachPromise: Promise<void> | null = null;
@@ -633,27 +604,6 @@ class FurnaceBridgeEngine {
   private furLoadPromise: Promise<any> | null = null;
   private furLoadToken = 0;
   private workletPrimed = false;
-  private ftmChannelMapOverride: Array<{
-    chipKind: number;
-    tuningHz: number;
-    freqMul?: number;
-    ftmChipIdx?: number;
-    volume: number;
-    pan: number;
-    defaultDuty: number;
-  }> | null = null;
-  private ftmInstrumentSyncList: Array<{
-    instIdx: number;
-    waveId?: number;
-    vrc7Regs?: Uint8Array;
-    ftmMacroSpec?: {
-      arp?: { loop: number; release: number; mode: number; items: number[] };
-      pitch?: { loop: number; release: number; mode: number; items: number[] };
-      hiPitch?: { loop: number; release: number; mode: number; items: number[] };
-    };
-    macros: Array<{ code: number; speed: number; loop: number; release: number; mode: number; values: number[] }>;
-    dpcmMaps: Array<{ note: number; sampleId: number; rateIdx: number; loop: boolean }>;
-  }> = [];
 
   private state: FurnaceRuntimeState = {
     engineEnabled: true,
@@ -1034,12 +984,53 @@ class FurnaceBridgeEngine {
     } catch {}
   }
 
+  private loadRawSongIntoWasmEngine(): boolean {
+    if (!this.wasmEngine || !this.pendingSongRaw || !this.wasmModule?.HEAPU8) return false;
+    const ptr = this.wasmEngine.allocate(this.pendingSongRaw.length);
+    this.wasmModule.HEAPU8.set(this.pendingSongRaw, ptr);
+    let ok = false;
+    try {
+      if (typeof this.wasmEngine.loadSongWithHint === 'function') {
+        ok = Boolean(this.wasmEngine.loadSongWithHint(ptr, this.pendingSongRaw.length, this.pendingSongFileName));
+        if (!ok && this.pendingSongFileName.toLowerCase().endsWith('.0cc')) {
+          ok = Boolean(
+            this.wasmEngine.loadSongWithHint(
+              ptr,
+              this.pendingSongRaw.length,
+              this.pendingSongFileName.replace(/\.0cc$/i, '.ftm')
+            )
+          );
+        }
+      } else {
+        ok = Boolean(this.wasmEngine.loadSong(ptr, this.pendingSongRaw.length));
+      }
+    } finally {
+      this.wasmEngine.deallocate(ptr);
+    }
+    if (ok) {
+      this.wasmEngine.setTempoScale?.(this.pendingTempoScale);
+      if (typeof this.wasmEngine.syncChannelMutes === 'function') {
+        this.wasmEngine.syncChannelMutes(this.channelMuteFlags);
+      }
+      if (this.state.isPlaying) {
+        try { this.wasmEngine.play?.(); } catch {}
+      }
+    }
+    return ok;
+  }
+
   public syncFullStateToWasm() {
     if (!this.wasmEngine) return;
     try {
       if (this.hostCtx?.sampleRate && typeof this.wasmEngine.setSampleRate === 'function') {
         this.wasmEngine.setSampleRate(this.hostCtx.sampleRate);
       }
+      if (this.pendingSongKind === 'song' && this.pendingSongRaw && this.wasmModule?.HEAPU8) {
+        if (this.loadRawSongIntoWasmEngine()) {
+          return;
+        }
+      }
+
       if (typeof this.wasmEngine.clearAllMacros === 'function') {
         this.wasmEngine.clearAllMacros();
       }
@@ -1048,35 +1039,6 @@ class FurnaceBridgeEngine {
         this.wasmEngine.addSystem(slot.sysId, slot.availableCores.indexOf(slot.core), slot.clockHz, slot.tuningHz);
         this.wasmEngine.setChipMix(idx, slot.volume, slot.pan, slot.mute, slot.solo);
       });
-      if (typeof this.wasmEngine.setCustomChannelMap === 'function') {
-        this.wasmEngine.setCustomChannelMap(this.ftmChannelMapOverride);
-      }
-
-      if (this.pendingSongKind === 'fur' && this.pendingSongRaw && this.wasmModule?.HEAPU8) {
-        // Native .fur files supply their own samples, FM patches, and wavetables inside loadSong()
-        const ptr = this.wasmEngine.allocate(this.pendingSongRaw.length);
-        this.wasmModule.HEAPU8.set(this.pendingSongRaw, ptr);
-        this.wasmEngine.loadSong(ptr, this.pendingSongRaw.length);
-        this.wasmEngine.deallocate(ptr);
-        this.wasmEngine.setTempoScale?.(this.pendingTempoScale);
-        this.pushSIDToWasm();
-        this.pushPSGToWasm();
-        if (typeof this.wasmEngine.syncChannelMutes === 'function') {
-          this.wasmEngine.syncChannelMutes(this.channelMuteFlags);
-        }
-        if (this.state.isPlaying) {
-          try { this.wasmEngine.play?.(); } catch {}
-        }
-        return;
-      }
-
-      if (this.pendingSongKind === 'ftm' && this.pendingGridSong) {
-        this.wasmEngine.loadGridSong?.(this.pendingGridSong);
-        this.wasmEngine.setTempoScale?.(this.pendingTempoScale);
-        if (this.state.isPlaying) {
-          try { this.wasmEngine.play?.(); } catch {}
-        }
-      }
 
       const instIdx = this.state.activeInstIndex;
       const fm = this.state.fm;
@@ -1093,11 +1055,7 @@ class FurnaceBridgeEngine {
         this.wasmEngine.clearSamples();
       }
       this.state.samples.forEach((s) => this.pushSampleToWasm(s));
-      if (this.ftmInstrumentSyncList.length === 0) {
-        (Object.values(this.state.macros) as FurnaceMacroLane[]).forEach((m) => this.pushMacroToWasm(m));
-      } else {
-        this.syncFtmInstrumentsToWasm();
-      }
+      (Object.values(this.state.macros) as FurnaceMacroLane[]).forEach((m) => this.pushMacroToWasm(m));
       this.pushSIDToWasm();
       this.pushPSGToWasm();
       if (this.hostCtx?.sampleRate && typeof this.wasmEngine.setSampleRate === 'function') {
@@ -1107,62 +1065,6 @@ class FurnaceBridgeEngine {
         this.wasmEngine.syncChannelMutes(this.channelMuteFlags);
       }
     } catch {}
-  }
-
-  private syncFtmInstrumentsToWasm() {
-    if (!this.wasmEngine || !this.wasmModule?.HEAP32 || this.ftmInstrumentSyncList.length === 0) return;
-    for (const entry of this.ftmInstrumentSyncList) {
-      if (typeof entry.waveId === 'number' && typeof this.wasmEngine.setInstWaveId === 'function') {
-        this.wasmEngine.setInstWaveId(entry.instIdx, entry.waveId);
-      }
-      if (entry.ftmMacroSpec && typeof this.wasmEngine.setFtmMacros === 'function') {
-        this.wasmEngine.setFtmMacros(entry.instIdx, entry.ftmMacroSpec);
-      }
-      if (entry.vrc7Regs && entry.vrc7Regs.length >= 8) {
-        const r = entry.vrc7Regs;
-        const fb = r[3] & 0x07;
-        this.wasmEngine.setFMGlobal(entry.instIdx, 0, fb, 0, 0, true);
-        const modTl = r[2] & 0x3f;
-        const modAr = (r[4] >> 4) & 0x0f;
-        const modDr = r[4] & 0x0f;
-        const modSl = (r[6] >> 4) & 0x0f;
-        const modRr = r[6] & 0x0f;
-        const modMult = r[0] & 0x0f;
-        const carAr = (r[5] >> 4) & 0x0f;
-        const carDr = r[5] & 0x0f;
-        const carSl = (r[7] >> 4) & 0x0f;
-        const carRr = r[7] & 0x0f;
-        const carMult = r[1] & 0x0f;
-        this.wasmEngine.setFMOperator(entry.instIdx, 0, Math.min(127, modTl * 2), modAr * 2 + 1, modDr * 2, 0, modSl, modRr, modMult, 3, 0, 0, (r[0] & 0x80) ? 1 : 0, 0, 0, 0);
-        this.wasmEngine.setFMOperator(entry.instIdx, 1, 8, carAr * 2 + 1, carDr * 2, 0, carSl, carRr, carMult, 3, 0, 0, (r[1] & 0x80) ? 1 : 0, 0, 0, 0);
-      }
-      for (const m of entry.macros) {
-        if (m.values.length === 0) continue;
-        const ptr = this.wasmEngine.allocate(m.values.length * 4);
-        const heap = this.wasmModule.HEAP32 as Int32Array;
-        const base = ptr >> 2;
-        for (let i = 0; i < m.values.length; i++) {
-          heap[base + i] = m.values[i];
-        }
-        this.wasmEngine.setMacro(
-          entry.instIdx,
-          -1,
-          m.code,
-          m.speed,
-          m.loop,
-          m.release,
-          m.mode,
-          ptr,
-          m.values.length
-        );
-        this.wasmEngine.deallocate(ptr);
-      }
-      if (typeof this.wasmEngine.setDpcmMap === 'function') {
-        for (const dpcm of entry.dpcmMaps) {
-          this.wasmEngine.setDpcmMap(entry.instIdx, dpcm.note, dpcm.sampleId, dpcm.rateIdx, dpcm.loop);
-        }
-      }
-    }
   }
 
   public async waitForPendingSongLoad(): Promise<void> {
@@ -1195,7 +1097,7 @@ class FurnaceBridgeEngine {
         try { this.wasmEngine.setSampleRate?.(this.hostCtx.sampleRate); } catch {}
       }
       try { this.wasmEngine.syncChannelMutes?.(this.channelMuteFlags); } catch {}
-      if (this.pendingSongKind === 'fur' || this.pendingSongKind === 'ftm') {
+      if (this.pendingSongKind === 'song') {
         try {
           this.wasmEngine.setTempoScale?.(this.pendingTempoScale);
           this.wasmEngine.play?.();
@@ -1270,14 +1172,11 @@ class FurnaceBridgeEngine {
   public clearLoadedSong() {
     this.pendingSongRaw = null;
     this.pendingSongKind = null;
-    this.pendingGridSong = null;
+    this.pendingSongFileName = 'song.fur';
     this.pendingTempoScale = 1.0;
-    this.ftmInstrumentSyncList = [];
-    this.ftmChannelMapOverride = null;
     if (this.wasmEngine) {
-      try { this.wasmEngine.loadGridSong?.(null); } catch {}
-      try { this.wasmEngine.setCustomChannelMap?.(null); } catch {}
       try { this.wasmEngine.stop?.(); } catch {}
+      try { this.wasmEngine.reset?.(); } catch {}
     }
     this.workletPrimed = false;
     this.workletHandle?.clear();
@@ -2031,96 +1930,213 @@ class FurnaceBridgeEngine {
   }
 
   /**
-   * Loads a `.fur` Furnace song binary (zlib-compressed or raw) into Furnace WASM and updates track state.
+   * Loads ANY song format supported by upstream Furnace DivEngine
+   * (.fur, .dmf, .ftm, .dnm, .eft, .0cc, .s3m, .xm, .mod, .it, .fc13, .fc14, .tfm, .mid)
+   * directly into WASM and returns extracted metadata + pattern rows.
    */
-  public async loadFurBuffer(arrayBuffer: ArrayBuffer, fileName = 'song.fur'): Promise<{
+  public async loadSongBuffer(arrayBuffer: ArrayBuffer, fileName = 'song.fur'): Promise<{
     title: string;
     bpm: number;
+    durationSeconds: number;
     channelsCount: number;
     chipNames: string[];
+    allPatterns?: any[][];
+    channelNames?: string[];
   }> {
     const token = ++this.furLoadToken;
+    const lowerName = fileName.toLowerCase();
+    const cleanFallbackTitle = fileName.replace(/\.[^/.]+$/, '') || 'Furnace Module';
+
     const run = async () => {
-      let raw: Uint8Array = new Uint8Array(arrayBuffer);
-      if (isZlibHeader(raw)) {
-        let decompressedOk = false;
-        if (typeof DecompressionStream !== 'undefined') {
-          try {
-            const ds = new DecompressionStream('deflate');
-            const stream = new Blob([raw]).stream().pipeThrough(ds);
-            const decompressed = await new Response(stream).arrayBuffer();
-            const candidate = new Uint8Array(decompressed);
-            if (candidate.length >= 16) {
-              raw = candidate;
-              decompressedOk = true;
+      let furQuickMeta: ReturnType<typeof parseFurModuleMetadataAndPatterns> | null = null;
+      if (lowerName.endsWith('.fur')) {
+        try {
+          let rawFur: Uint8Array = new Uint8Array(arrayBuffer);
+          if (isZlibHeader(rawFur)) {
+            if (typeof DecompressionStream !== 'undefined') {
+              try {
+                const ds = new DecompressionStream('deflate');
+                const blobBytes = new Uint8Array(rawFur.byteLength);
+                blobBytes.set(rawFur);
+                const stream = new Blob([blobBytes]).stream().pipeThrough(ds);
+                const decompressed = await new Response(stream).arrayBuffer();
+                const cand = new Uint8Array(decompressed);
+                if (cand.length >= 16) rawFur = cand;
+              } catch {
+                rawFur = decompressFurBufferSync(rawFur);
+              }
+            } else {
+              rawFur = decompressFurBufferSync(rawFur);
             }
-          } catch {}
-        }
-        if (!decompressedOk) {
-          raw = decompressFurBufferSync(raw);
+          }
+          furQuickMeta = parseFurModuleMetadataAndPatterns(rawFur, fileName);
+        } catch {
+          furQuickMeta = null;
         }
       }
 
-      const parsed = parseFurModuleMetadataAndPatterns(raw, fileName);
       if (token !== this.furLoadToken) {
         return {
-          title: parsed.title,
-          bpm: parsed.bpm,
-          channelsCount: parsed.totalChannels,
-          chipNames: parsed.chipNames,
+          title: furQuickMeta?.title || cleanFallbackTitle,
+          bpm: furQuickMeta?.bpm || 125,
+          durationSeconds: 0,
+          channelsCount: furQuickMeta?.totalChannels || 8,
+          chipNames: furQuickMeta?.chipNames || [],
         };
       }
 
-      const nextFurSystems: FurnaceChipSlot[] = parsed.systems.map((sys, i) => {
-        const catMatch = FURNACE_CHIP_CATALOG.find((c) => c.id === sys.fileSysId || c.code === sys.code);
-        return {
-          slotId: `fur-slot-${i}-${Date.now()}`,
-          sysId: sys.fileSysId,
-          code: sys.code,
-          name: sys.name,
-          channels: sys.channels,
-          core: catMatch?.cores[0] || sys.cores[0] || 'Furnace',
-          availableCores: catMatch?.cores || sys.cores || ['Furnace'],
-          clockHz: catMatch?.defaultClockHz || sys.defaultClockHz || 3579545,
-          tuningHz: 440,
-          volume: 1.0,
-          pan: 0,
-          mute: false,
-          solo: false,
-        };
-      });
-
-      this.pendingSongRaw = parsed.raw;
-      this.pendingSongKind = 'fur';
-      this.pendingGridSong = null;
+      this.pendingSongRaw = new Uint8Array(arrayBuffer.slice(0));
+      this.pendingSongKind = 'song';
+      this.pendingSongFileName = fileName;
       this.pendingTempoScale = 1.0;
-      this.ftmInstrumentSyncList = [];
-      this.ftmChannelMapOverride = null;
 
-      // Preserve active play state if play() was triggered while decompression was running
       const preservePlaying = this.state.isPlaying;
+      await this.ensureWasmLoaded();
+
+      if (token !== this.furLoadToken) {
+        return {
+          title: furQuickMeta?.title || cleanFallbackTitle,
+          bpm: furQuickMeta?.bpm || 125,
+          durationSeconds: 0,
+          channelsCount: furQuickMeta?.totalChannels || 8,
+          chipNames: furQuickMeta?.chipNames || [],
+        };
+      }
+
+      let metaJson: any = null;
+      let patJson: any = null;
+      if (this.wasmEngine && this.wasmModule?.HEAPU8) {
+        const loaded = this.loadRawSongIntoWasmEngine();
+        if (loaded) {
+          try {
+            if (typeof this.wasmEngine.getSongMetadata === 'function') {
+              metaJson = JSON.parse(this.wasmEngine.getSongMetadata() || '{}');
+            }
+          } catch {
+            metaJson = null;
+          }
+          try {
+            if (typeof this.wasmEngine.getSongPatternsJson === 'function') {
+              patJson = JSON.parse(this.wasmEngine.getSongPatternsJson() || '{}');
+            }
+          } catch {
+            patJson = null;
+          }
+        }
+      }
+
+      const nextSystems: FurnaceChipSlot[] = Array.isArray(metaJson?.systems) && metaJson.systems.length > 0
+        ? metaJson.systems.map((sys: any, i: number) => {
+            const catMatch = FURNACE_CHIP_CATALOG.find(
+              (c) => c.id === sys.sysId || (sys.name && c.name.toLowerCase() === String(sys.name).toLowerCase())
+            );
+            const rawName = String(sys.name || catMatch?.name || `Chip ${i + 1}`);
+            const code = catMatch?.code || rawName.replace(/[^A-Za-z0-9]/g, '').slice(0, 8).toUpperCase() || `CHIP${i + 1}`;
+            return {
+              slotId: `fur-slot-${i}-${Date.now()}`,
+              sysId: Number(sys.sysId) || catMatch?.id || 0x83,
+              code,
+              name: rawName,
+              channels: Math.max(1, Number(sys.channels) || catMatch?.channels || 4),
+              core: catMatch?.cores[0] || 'Furnace',
+              availableCores: catMatch?.cores || ['Furnace'],
+              clockHz: catMatch?.defaultClockHz || 3579545,
+              tuningHz: 440,
+              volume: typeof sys.vol === 'number' ? sys.vol : 1.0,
+              pan: typeof sys.pan === 'number' ? sys.pan : 0,
+              mute: false,
+              solo: false,
+            };
+          })
+        : (furQuickMeta?.systems || []).map((sys, i) => {
+            const catMatch = FURNACE_CHIP_CATALOG.find((c) => c.id === sys.fileSysId || c.code === sys.code);
+            return {
+              slotId: `fur-slot-${i}-${Date.now()}`,
+              sysId: sys.fileSysId,
+              code: sys.code,
+              name: sys.name,
+              channels: sys.channels,
+              core: catMatch?.cores[0] || sys.cores[0] || 'Furnace',
+              availableCores: catMatch?.cores || sys.cores || ['Furnace'],
+              clockHz: catMatch?.defaultClockHz || sys.defaultClockHz || 3579545,
+              tuningHz: 440,
+              volume: 1.0,
+              pan: 0,
+              mute: false,
+              solo: false,
+            };
+          });
+
+      const chCount = Math.max(
+        1,
+        Math.min(
+          48,
+          Number(metaJson?.channelsCount) ||
+            nextSystems.reduce((sum, s) => sum + s.channels, 0) ||
+            furQuickMeta?.totalChannels ||
+            8
+        )
+      );
+
+      let extractedPatterns: any[][] | undefined;
+      if (Array.isArray(patJson?.orders) && patJson.orders.length > 0) {
+        extractedPatterns = patJson.orders.map((ordRows: any[]) =>
+          ordRows.map((cells: any[]) => {
+            const rowObj: any = {};
+            for (let ch0 = 0; ch0 < chCount; ch0++) {
+              const c = cells?.[ch0];
+              rowObj[ch0 + 1] = {
+                note: c?.n || '---',
+                inst: c?.i || '..',
+                vol: c?.v || '..',
+                delay: '000',
+                ...(c?.fx && c.fx !== '...' ? { fx: [c.fx] } : {}),
+              };
+            }
+            return rowObj;
+          })
+        );
+      } else if (furQuickMeta?.trackerPatterns && furQuickMeta.trackerPatterns.length > 0) {
+        extractedPatterns = furQuickMeta.trackerPatterns;
+      }
+
+      const resolvedTitle =
+        (typeof metaJson?.title === 'string' && metaJson.title.trim()) ||
+        furQuickMeta?.title ||
+        cleanFallbackTitle;
+      const resolvedBpm =
+        (typeof metaJson?.bpm === 'number' && metaJson.bpm >= 25 && metaJson.bpm <= 480 ? Math.round(metaJson.bpm) : 0) ||
+        furQuickMeta?.bpm ||
+        125;
+      const resolvedDuration = typeof metaJson?.totalSeconds === 'number' ? metaJson.totalSeconds : 0;
+
       this.state = {
         ...this.state,
-        ...(nextFurSystems.length > 0
+        ...(nextSystems.length > 0
           ? {
-              systems: nextFurSystems,
-              totalChannels: nextFurSystems.reduce((sum, sys) => sum + sys.channels, 0),
+              systems: nextSystems,
+              totalChannels: chCount,
             }
-          : { totalChannels: parsed.totalChannels }),
-        loadedSongName: parsed.title,
+          : { totalChannels: chCount }),
+        loadedSongName: resolvedTitle,
         isPlaying: preservePlaying,
       };
-      this.syncFullStateToWasm();
       if (preservePlaying && this.isWasmReady()) {
         this.ensureWorkletStreaming();
       }
       this.notify();
 
       return {
-        title: parsed.title,
-        bpm: parsed.bpm,
-        channelsCount: Math.max(1, Math.min(48, parsed.totalChannels)),
-        chipNames: parsed.chipNames,
+        title: resolvedTitle,
+        bpm: resolvedBpm,
+        durationSeconds: resolvedDuration,
+        channelsCount: chCount,
+        chipNames:
+          nextSystems.length > 0
+            ? nextSystems.map((s) => s.name)
+            : furQuickMeta?.chipNames || ['Furnace DivEngine'],
+        allPatterns: extractedPatterns,
+        channelNames: Array.isArray(patJson?.channelNames) ? patJson.channelNames : undefined,
       };
     };
 
@@ -2134,10 +2150,22 @@ class FurnaceBridgeEngine {
   }
 
   /**
-   * Diverts a FamiTracker (.ftm, .0cc, .dnm) module into the Furnace Tracker engine:
-   * configures Furnace DivSystem chip racks (RP2A03 + VRC6/VRC7/FDS/MMC5/N163/AY8910),
-   * decodes 1-bit DPCM samples into Furnace's Sample Bank, maps FTM sequences & DPCM maps
-   * for ALL instruments to Furnace macros, and syncs everything to `AriaFurnaceEngine`.
+   * Loads a `.fur` Furnace song binary (zlib-compressed or raw) into Furnace WASM and updates track state.
+   */
+  public async loadFurBuffer(arrayBuffer: ArrayBuffer, fileName = 'song.fur'): Promise<{
+    title: string;
+    bpm: number;
+    channelsCount: number;
+    chipNames: string[];
+    durationSeconds?: number;
+    allPatterns?: any[][];
+  }> {
+    return this.loadSongBuffer(arrayBuffer, fileName);
+  }
+
+  /**
+   * Routes a FamiTracker (.ftm, .0cc, .dnm, .eft) module natively into upstream Furnace DivEngine,
+   * while populating Furnace UI metadata (systems, DPCM samples, wavetables, macro lanes).
    */
   public loadFamiTrackerBuffer(
     arrayBuffer: ArrayBuffer,
@@ -2152,8 +2180,10 @@ class FurnaceBridgeEngine {
     const mod = preParsedMod || parseFamiTrackerBinary(arrayBuffer, fileName);
     const clockHz = mod.machine === 'PAL' ? 1662607 : 1789773;
 
-    this.pendingSongRaw = new Uint8Array(arrayBuffer);
-    this.pendingSongKind = 'ftm';
+    this.pendingSongRaw = new Uint8Array(arrayBuffer.slice(0));
+    this.pendingSongKind = 'song';
+    this.pendingSongFileName = fileName;
+    this.pendingTempoScale = 1.0;
 
     const expToCode = (exp: string): { code: string; customName?: string; channelsOverride?: number } => {
       switch (exp) {
@@ -2198,8 +2228,6 @@ class FurnaceBridgeEngine {
       });
     });
 
-    // Decode 1-bit DPCM samples into Int16 PCM buffers for Furnace Sample Bank & DivEngine upload
-    const dmcIdxBySampleIndex = new Map<number, number>();
     const initialDeltaBySampleIndex = new Map<number, number>();
     for (const ins of mod.instruments) {
       if (Array.isArray(ins.dpcmMap)) {
@@ -2211,7 +2239,6 @@ class FurnaceBridgeEngine {
       }
     }
     const decodedSamples: FurnaceSample[] = mod.dpcmSamples.map((dmc, idx) => {
-      dmcIdxBySampleIndex.set(dmc.index, idx);
       const startCounter = initialDeltaBySampleIndex.get(dmc.index) ?? 64;
       const pcm16 = decodeDpcmToInt16(dmc.data, startCounter);
       return {
@@ -2227,7 +2254,6 @@ class FurnaceBridgeEngine {
       };
     });
 
-    // Build wavetable slots for FDS / N163 instruments (slots 0..1 reserved for defaults, 2+ for song waves)
     const nextWavetables: FurnaceWavetable[] = [
       { id: 0, name: 'Sine 32x32', width: 32, height: 31, data: buildSineWave(32, 31) },
       {
@@ -2239,135 +2265,16 @@ class FurnaceBridgeEngine {
       },
     ];
     let nextWaveSlot = 2;
-
-    // Build per-instrument macro + DPCM + wavetable + VRC7 mappings for EVERY FamiTracker instrument
-    const syncEntries: typeof this.ftmInstrumentSyncList = [];
     for (const ins of mod.instruments) {
-      const findSeq = (seqType: number, seqIdx: number) =>
-        seqIdx >= 0
-          ? mod.sequences.find((s) => s.type === seqType && s.index === seqIdx && s.chip === ins.chip) ||
-            mod.sequences.find((s) => s.type === seqType && s.index === seqIdx)
-          : undefined;
-
-      const macros: Array<{ code: number; speed: number; loop: number; release: number; mode: number; values: number[] }> = [];
-      const ftmMacroSpec: NonNullable<typeof this.ftmInstrumentSyncList[number]['ftmMacroSpec']> = {};
-
-      const volSeq = findSeq(0, ins.seqIndices[0]);
-      if (volSeq && volSeq.items.length > 0) {
-        macros.push({
-          code: 0,
-          speed: 1,
-          loop: volSeq.loopPoint,
-          release: volSeq.releasePoint,
-          mode: 0,
-          values: volSeq.items.map((v) => Math.max(0, Math.min(127, Math.round((Math.max(0, v) / 15) * 127)))),
-        });
-      }
-      const arpSeq = findSeq(1, ins.seqIndices[1]);
-      if (arpSeq && arpSeq.items.length > 0) {
-        const isFixedArp = arpSeq.setting === 1;
-        let arpValues: number[];
-        if (isFixedArp) {
-          arpValues = arpSeq.items.map((v) => {
-            const unsignedNote = v < 0 ? v + 256 : v;
-            return Math.max(12, Math.min(119, unsignedNote + 12));
-          });
-        } else if (arpSeq.setting === 2) {
-          let acc = 0;
-          arpValues = arpSeq.items.map((v) => {
-            const delta = v > 127 ? v - 256 : v;
-            acc = Math.max(-36, Math.min(36, acc + delta));
-            return acc;
-          });
-        } else if (arpSeq.setting === 3) {
-          arpValues = arpSeq.items.map((v) => {
-            const signed6 = ((v & 0x3f) << 26) >> 26;
-            return Math.max(-36, Math.min(36, signed6));
-          });
-        } else {
-          arpValues = arpSeq.items.map((v) => Math.max(-36, Math.min(36, v > 127 ? v - 256 : v)));
-        }
-        ftmMacroSpec.arp = {
-          loop: arpSeq.loopPoint,
-          release: arpSeq.releasePoint,
-          mode: isFixedArp ? 1 : 0,
-          items: arpValues,
-        };
-        macros.push({
-          code: 1,
-          speed: 1,
-          loop: arpSeq.loopPoint,
-          release: arpSeq.releasePoint,
-          mode: isFixedArp ? 1 : 0,
-          values: arpValues,
-        });
-      }
-      const pitchSeq = findSeq(2, ins.seqIndices[2]);
-      if (pitchSeq && pitchSeq.items.length > 0) {
-        const pitchVals = pitchSeq.items.map((v) => Math.max(-128, Math.min(127, v > 127 ? v - 256 : v)));
-        ftmMacroSpec.pitch = {
-          loop: pitchSeq.loopPoint,
-          release: pitchSeq.releasePoint,
-          mode: pitchSeq.setting === 1 ? 1 : 0,
-          items: pitchVals,
-        };
-        macros.push({
-          code: 4,
-          speed: 1,
-          loop: pitchSeq.loopPoint,
-          release: pitchSeq.releasePoint,
-          mode: 2, // Mode 2 tells WASM Lane 3 not to clobber exact period-space pitch computed by stepGridTick
-          values: pitchVals,
-        });
-      }
-      const hiPitchSeq = findSeq(3, ins.seqIndices[3]);
-      if (hiPitchSeq && hiPitchSeq.items.length > 0) {
-        ftmMacroSpec.hiPitch = {
-          loop: hiPitchSeq.loopPoint,
-          release: hiPitchSeq.releasePoint,
-          mode: hiPitchSeq.setting === 1 ? 1 : 0,
-          items: hiPitchSeq.items.map((v) => Math.max(-128, Math.min(127, v > 127 ? v - 256 : v))),
-        };
-      }
-      const dutySeq = findSeq(4, ins.seqIndices[4]);
-      if (dutySeq && dutySeq.items.length > 0) {
-        macros.push({
-          code: 2,
-          speed: 1,
-          loop: dutySeq.loopPoint,
-          release: dutySeq.releasePoint,
-          mode: 0,
-          values: dutySeq.items.map((v) => Math.max(0, Math.min(15, v))),
-        });
-      }
-
-      const dpcmMaps: Array<{ note: number; sampleId: number; rateIdx: number; loop: boolean }> = [];
-      if (Array.isArray(ins.dpcmMap)) {
-        ins.dpcmMap.forEach((entry, k) => {
-          if (entry && entry.sampleIndex >= 0) {
-            const mappedSampleId = dmcIdxBySampleIndex.get(entry.sampleIndex) ?? entry.sampleIndex;
-            dpcmMaps.push({
-              note: k + 12, // FTM C-0 (k=0) -> MIDI 12
-              sampleId: mappedSampleId,
-              rateIdx: Math.max(0, Math.min(15, entry.pitch ?? 15)),
-              loop: Boolean(entry.loop),
-            });
-          }
-        });
-      }
-
-      let waveId: number | undefined;
       if (ins.chip === 'FDS' && ins.fdsWave && ins.fdsWave.length > 0 && nextWaveSlot < 250) {
-        waveId = nextWaveSlot++;
         nextWavetables.push({
-          id: waveId,
+          id: nextWaveSlot++,
           name: `${ins.name} FDS`,
           width: ins.fdsWave.length,
           height: 63,
           data: Array.from(ins.fdsWave),
         });
       } else if (ins.chip === 'N163' && ins.n163Waves && ins.n163Waves.length > 0 && nextWaveSlot < 250) {
-        waveId = nextWaveSlot;
         for (const w of ins.n163Waves) {
           if (nextWaveSlot >= 250) break;
           nextWavetables.push({
@@ -2379,158 +2286,33 @@ class FurnaceBridgeEngine {
           });
         }
       }
-
-      let vrc7Regs: Uint8Array | undefined;
-      if (ins.chip === 'VRC7') {
-        const patchIdx = ins.vrc7Patch ?? 0;
-        if (patchIdx === 0 && ins.vrc7CustomRegs && ins.vrc7CustomRegs.length >= 8) {
-          vrc7Regs = ins.vrc7CustomRegs;
-        } else if (patchIdx > 0 && patchIdx < VRC7_ROM_PATCHES.length) {
-          vrc7Regs = Uint8Array.from(VRC7_ROM_PATCHES[patchIdx]);
-        } else {
-          vrc7Regs = Uint8Array.from(VRC7_ROM_PATCHES[1]);
-        }
-      }
-
-      syncEntries.push({ instIdx: ins.index, waveId, vrc7Regs, ftmMacroSpec, macros, dpcmMaps });
     }
-    this.ftmInstrumentSyncList = syncEntries;
-
-    // Populate UI macro preview from clean neutral lanes + first valid 2A03 instrument
-    const nextMacros = createDefaultMacros();
-    const first2A03Inst = mod.instruments.find((ins) => ins.chip === '2A03') || mod.instruments[0];
-    if (first2A03Inst) {
-      const entry = syncEntries.find((e) => e.instIdx === first2A03Inst.index);
-      const volM = entry?.macros.find((m) => m.code === 0);
-      if (volM) nextMacros.volume = { ...nextMacros.volume, values: volM.values, loop: volM.loop, release: volM.release };
-      const arpM = entry?.macros.find((m) => m.code === 1);
-      if (arpM) {
-        if (arpM.mode === 1) {
-          nextMacros.arpFixed = { ...nextMacros.arpFixed, values: arpM.values, loop: arpM.loop, release: arpM.release };
-        } else {
-          nextMacros.arpRel = { ...nextMacros.arpRel, values: arpM.values, loop: arpM.loop, release: arpM.release };
-        }
-      }
-      const pitchM = entry?.macros.find((m) => m.code === 4);
-      if (pitchM) nextMacros.pitch = { ...nextMacros.pitch, values: pitchM.values, loop: pitchM.loop, release: pitchM.release };
-      const dutyM = entry?.macros.find((m) => m.code === 2);
-      if (dutyM) nextMacros.duty = { ...nextMacros.duty, values: dutyM.values, loop: dutyM.loop, release: dutyM.release };
-    }
-
-    this.ftmChannelMapOverride = (mod.channels || []).slice(0, 48).map((ftCh) => {
-      let chipKind = 2; // NES Pulse default
-      let freqMul = 1.0;
-      let ftmChipIdx = mod.machine === 'PAL' ? 1 : 0;
-      let defaultDuty = ftCh.subChannel === 0 ? 1 : 2;
-      if (ftCh.chip === '2A03') {
-        chipKind =
-          ftCh.subChannel === 2 ? 3 : ftCh.subChannel === 3 ? 4 : ftCh.subChannel === 4 ? 5 : 2;
-        if (ftCh.subChannel === 2) {
-          // FamiTracker Triangle plays 1 octave lower than Pulse for the same written note (CPU / (32*(P+1)))
-          freqMul = 0.5;
-        } else if (ftCh.subChannel === 3) {
-          defaultDuty = 0; // Long white noise mode by default (short loop enabled explicitly via V01 or duty macro)
-        }
-      } else if (ftCh.chip === 'VRC6') {
-        chipKind = ftCh.subChannel === 2 ? 7 : 6;
-        if (ftCh.subChannel === 2) ftmChipIdx = 2;
-      } else if (ftCh.chip === 'VRC7') {
-        chipKind = 11;
-        ftmChipIdx = 3;
-      } else if (ftCh.chip === 'FDS') {
-        chipKind = 8;
-        ftmChipIdx = 4;
-      } else if (ftCh.chip === 'N163') {
-        chipKind = 8;
-        ftmChipIdx = 5;
-      } else if (ftCh.chip === 'MMC5') {
-        chipKind = ftCh.subChannel < 2 ? 2 : 5;
-      } else if (ftCh.chip === 'Sunsoft 5B') {
-        chipKind = 1;
-      }
-      return {
-        chipKind,
-        tuningHz: 440,
-        freqMul,
-        ftmChipIdx,
-        volume: 1.0,
-        pan: 0.0,
-        defaultDuty,
-      };
-    });
 
     const totalCh = nextSystems.reduce((sum, s) => sum + s.channels, 0);
     const title = mod.title || fileName.replace(/\.[^/.]+$/, '');
-    const song = mod.songs[0];
     const conv = convertFamiTrackerToAriaPatterns(mod, 0);
     const effectiveBpm = conv.bpm;
 
-    const seqChCount = Math.min(48, Math.max(5, mod.channels.length || totalCh));
-    const rowCap = Math.max(1, Math.min(256, song?.rowsPerPattern || conv.patterns.length || 64));
-    const frameList = song?.frameList && song.frameList.length > 0 ? song.frameList : [Array.from({ length: seqChCount }, () => 0)];
-
-    // Build gridOrders directly from parsed FTM cells so Pxx/Qxy/Rxy/Wxx/Yxx/Zxx/Hxy/Ixy/=xx never get mangled
-    const gridOrders = frameList.map((orderPats) => {
-      const patRows: Array<Array<{ midi: number; off: boolean; inst: number; vol: number; fx: Array<{ id: number; val: number }> }>> =
-        Array.from({ length: rowCap }, () =>
-          Array.from({ length: seqChCount }, () => ({ midi: -1, off: false, inst: -1, vol: -1, fx: [] }))
-        );
-      for (let ch = 0; ch < seqChCount; ch++) {
-        const patId = orderPats[ch] ?? 0;
-        const cells = song?.patterns[`${ch}:${patId}`] || [];
-        for (const cell of cells) {
-          if (cell.row < 0 || cell.row >= rowCap) continue;
-          const off = cell.note === 97 || cell.note === 98;
-          const midi = !off && cell.note >= 1 && cell.note <= 96 ? cell.note + 11 : -1;
-          const vol = cell.volume >= 0 ? Math.min(100, Math.round((cell.volume / 15) * 100)) : -1;
-          const fx: Array<{ id: number; val: number }> = [];
-          for (const eff of cell.effects) {
-            const id = ftmEffectToNumericId(eff.code);
-            if (id >= 0) {
-              fx.push({ id, val: eff.param & 0xff });
-            }
-          }
-          patRows[cell.row][ch] = {
-            midi,
-            off,
-            inst: cell.instrument >= 0 ? cell.instrument : -1,
-            vol,
-            fx,
-          };
-        }
-      }
-      return patRows;
-    });
-
-    this.pendingTempoScale = 1.0;
-    this.pendingGridSong = {
-      orders: gridOrders,
-      channelCount: seqChCount,
-      speed: Math.max(1, Math.min(255, song?.speed || 6)),
-      tempo: Math.max(2, Math.min(255, song?.tempo || 150)),
-      speedSplitPoint: mod.speedSplitPoint || 32,
-      machine: mod.machine,
-      engineSpeedHz: mod.engineSpeedHz || 0,
-      vibratoStyle: mod.vibratoStyle ?? 1,
-      detuneTable: mod.detuneTable,
-      rowsPerPattern: rowCap,
-    };
-
+    const firstInst = mod.instruments.find((ins) => ins.chip === '2A03') || mod.instruments[0];
     this.state = {
       ...this.state,
       loadedSongName: title,
       systems: nextSystems,
-      activeInstIndex: first2A03Inst?.index ?? 0,
+      activeInstIndex: firstInst?.index ?? 0,
       wavetables: nextWavetables,
       activeWavetableIndex: nextWavetables.length > 2 ? 2 : 0,
       samples: decodedSamples,
       activeSampleIndex: 0,
-      macros: nextMacros,
+      macros: createDefaultMacros(),
       totalChannels: totalCh,
       isPlaying: false,
     };
 
-    this.syncFullStateToWasm();
+    if (this.isWasmReady()) {
+      this.syncFullStateToWasm();
+    } else {
+      void this.ensureWasmLoaded();
+    }
     this.notify();
 
     return {

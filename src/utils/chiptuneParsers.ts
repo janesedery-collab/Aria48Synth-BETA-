@@ -20,6 +20,7 @@ import {
   buildAriaPatternsFromIt,
   parseImpulseTrackerModule,
 } from '../engines/impulseTrackerParser';
+import type { ModuleEngineChoice } from '../components/EngineChoiceModal';
 
 // Exact ProTracker Period Table (Octaves 2 through 6)
 const AMIGA_PERIOD_TABLE: { p: number; n: string }[] = [
@@ -169,7 +170,8 @@ export function analyzePatternMatrix(patterns: any[]): { octaveRange: string; ac
  */
 export function parseChiptuneFile(
   fileName: string, 
-  arrayBuffer: ArrayBuffer
+  arrayBuffer: ArrayBuffer,
+  preferredEngine?: ModuleEngineChoice
 ): ChiptuneImportResult {
   const extension = fileName.substring(fileName.lastIndexOf('.')).toLowerCase();
   const logs: string[] = [`[SYSTEM] Intake file loaded: '${fileName}' (${(arrayBuffer.byteLength / 1024).toFixed(1)} KB)`];
@@ -181,14 +183,23 @@ export function parseChiptuneFile(
     extension === '.midi' ||
     extension === '.kar' ||
     extension === '.rmi' ||
-    extension === '.xmf' ||
-    extension === '.mod' ||
-    extension === '.xm' ||
-    extension === '.s3m'
+    extension === '.xmf'
   ) {
     result = parseBasicMidiSequence(fileName, arrayBuffer, logs);
+  } else if (extension === '.mod' || extension === '.xm') {
+    if (preferredEngine === 'furnace') {
+      result = parseFurnaceModulePlaceholder(fileName, arrayBuffer, logs);
+    } else {
+      result = parseBasicMidiSequence(fileName, arrayBuffer, logs);
+    }
+  } else if (extension === '.s3m' || extension === '.fur') {
+    result = parseFurnaceModulePlaceholder(fileName, arrayBuffer, logs);
   } else if (extension === '.it') {
-    result = parseIT(arrayBuffer, logs, fileName);
+    if (preferredEngine === 'furnace') {
+      result = parseFurnaceModulePlaceholder(fileName, arrayBuffer, logs);
+    } else {
+      result = parseIT(arrayBuffer, logs, fileName);
+    }
   } else if (extension === '.sid' || extension === '.mus' || extension === '.str') {
     result = parseSID(arrayBuffer, logs, fileName);
   } else if (extension === '.nsf' || extension === '.nsfe') {
@@ -203,8 +214,6 @@ export function parseChiptuneFile(
     result = parseSPC(arrayBuffer, logs);
   } else if (extension === '.sunvox' || extension === '.sunsynth') {
     result = parseSunVox(arrayBuffer, logs, fileName);
-  } else if (extension === '.fur') {
-    result = parseFurnaceModulePlaceholder(fileName, arrayBuffer, logs);
   } else if (extension === '.fui' || extension === '.dmp' || extension === '.opm') {
     if (extension === '.fui') FurnaceBridge.importFUI(arrayBuffer, fileName);
     else if (extension === '.dmp') FurnaceBridge.importDMP(arrayBuffer, fileName);
@@ -305,31 +314,73 @@ export function parseChiptuneFile(
 
 export async function parseChiptuneFileAsync(
   fileName: string,
-  arrayBuffer: ArrayBuffer
+  arrayBuffer: ArrayBuffer,
+  preferredEngine?: ModuleEngineChoice
 ): Promise<ChiptuneImportResult> {
-  const result = parseChiptuneFile(fileName, arrayBuffer);
+  const result = parseChiptuneFile(fileName, arrayBuffer, preferredEngine);
   const dotIdx = fileName.lastIndexOf('.');
   const extension = dotIdx >= 0 ? fileName.substring(dotIdx).toLowerCase() : '';
 
-  if (extension === '.fur') {
+  const isFurNativeRoute =
+    extension === '.fur' ||
+    extension === '.s3m' ||
+    ((extension === '.mod' || extension === '.xm' || extension === '.it') && preferredEngine === 'furnace');
+
+  if (isFurNativeRoute) {
     try {
-      const furInfo = await FurnaceBridge.loadFurBuffer(arrayBuffer, fileName);
+      const furInfo = await FurnaceBridge.loadSongBuffer(arrayBuffer, fileName);
       result.title = furInfo.title;
       result.bpm = furInfo.bpm;
+      if (furInfo.durationSeconds > 0) {
+        result.duration = formatDuration(furInfo.durationSeconds);
+      }
       result.channelsCount = furInfo.channelsCount;
       result.chipType = 'Furnace (WASM Chip Core)';
       result.rawFurnaceBuffer = arrayBuffer.slice(0);
-      result.log.push(`[FURNACE] Decoded .fur module "${furInfo.title}" (${furInfo.channelsCount} ch)`);
+      result.rawMidiBuffer = undefined;
+      result.rawItBuffer = undefined;
+      if (furInfo.allPatterns && furInfo.allPatterns.length > 0) {
+        result.allPatterns = furInfo.allPatterns;
+        result.patterns = furInfo.allPatterns[0];
+        const analysis = analyzePatternMatrix(furInfo.allPatterns.flat());
+        if (analysis.octaveRange && analysis.octaveRange !== 'N/A') {
+          result.octaveRange = analysis.octaveRange;
+        }
+      }
+      result.log.push(`[FURNACE] Decoded ${extension.toUpperCase()} module "${furInfo.title}" via DivEngine (${furInfo.channelsCount} ch)`);
     } catch (err: any) {
-      result.log.push(`[FURNACE] .fur decode note: ${err?.message || 'Metadata fallback'}`);
+      result.log.push(`[FURNACE] ${extension.toUpperCase()} decode note: ${err?.message || 'Metadata fallback'}`);
     }
   } else if (isFamiTrackerFileName(fileName)) {
     try {
       const furInfo = FurnaceBridge.loadFamiTrackerBuffer(arrayBuffer, fileName);
-      result.rawFurnaceBuffer = arrayBuffer.slice(0);
       result.log.push(`[FURNACE] Diverted ${extension.toUpperCase()} module "${furInfo.title}" into Furnace Tracker Engine (${furInfo.chipNames.join(' + ')})`);
     } catch (err: any) {
-      result.log.push(`[FURNACE] FTM diversion note: ${err?.message || 'Fallback to pattern grid'}`);
+      result.log.push(`[FURNACE] FTM pre-scan note: ${err?.message || 'Using native DivEngine loader'}`);
+    }
+    try {
+      const songInfo = await FurnaceBridge.loadSongBuffer(arrayBuffer, fileName);
+      if (songInfo.title) result.title = songInfo.title;
+      if (songInfo.bpm) result.bpm = songInfo.bpm;
+      if (songInfo.durationSeconds > 0) {
+        result.duration = formatDuration(songInfo.durationSeconds);
+      }
+      if (songInfo.channelsCount) result.channelsCount = songInfo.channelsCount;
+      result.chipType = 'Furnace (WASM Chip Core)';
+      result.rawFurnaceBuffer = arrayBuffer.slice(0);
+      result.rawMidiBuffer = undefined;
+      result.rawItBuffer = undefined;
+      if (songInfo.allPatterns && songInfo.allPatterns.length > 0) {
+        result.allPatterns = songInfo.allPatterns;
+        result.patterns = songInfo.allPatterns[0];
+        const analysis = analyzePatternMatrix(songInfo.allPatterns.flat());
+        if (analysis.octaveRange && analysis.octaveRange !== 'N/A') {
+          result.octaveRange = analysis.octaveRange;
+        }
+      }
+      result.log.push(`[FURNACE] Upstream DivEngine loaded ${extension.toUpperCase()} natively (${result.channelsCount} ch).`);
+    } catch (err: any) {
+      result.log.push(`[FURNACE] Upstream DivEngine note: ${err?.message || 'Using staged FTM buffer'}`);
     }
   } else if (
     (extension === '.wav' || extension === '.mp3' || extension === '.ogg' || extension === '.flac') &&
@@ -359,39 +410,61 @@ function parseFurnaceModulePlaceholder(
   arrayBuffer: ArrayBuffer,
   logs: string[]
 ): ChiptuneImportResult {
-  try {
-    const parsed = parseFurModuleMetadataAndPatterns(arrayBuffer, fileName);
-    const pats = parsed.trackerPatterns.length > 0 ? parsed.trackerPatterns : [createEmptyPattern(parsed.totalChannels)];
-    return {
-      patterns: pats[0],
-      allPatterns: pats,
-      bpm: parsed.bpm,
-      chipType: 'Furnace (WASM Chip Core)',
-      title: parsed.title,
-      duration: parsed.duration,
-      octaveRange: parsed.octaveRange,
-      channelsCount: parsed.totalChannels,
-      rawFurnaceBuffer: arrayBuffer.slice(0),
-      log: [
-        ...logs,
-        `[FURNACE] Decoded .FUR module "${parsed.title}" (${parsed.totalChannels} ch, ${parsed.ordersLen} orders, chips: ${parsed.chipNames.join(' + ') || 'Auto'}) for DivEngine WASM playback.`,
-      ],
-    };
-  } catch (err: any) {
-    const pat = createEmptyPattern(10);
-    const title = fileName.replace(/\.[^/.]+$/, '') || 'Furnace Module';
-    return {
-      patterns: pat,
-      allPatterns: [pat],
-      bpm: 125,
-      chipType: 'Furnace (WASM Chip Core)',
-      title,
-      duration: '2:00',
-      channelsCount: 10,
-      rawFurnaceBuffer: arrayBuffer.slice(0),
-      log: [...logs, `[FURNACE] Registered .FUR module "${title}" for DivEngine WASM playback (${err?.message || 'stream fallback'}).`],
-    };
+  const dotIdx = fileName.lastIndexOf('.');
+  const extension = dotIdx >= 0 ? fileName.substring(dotIdx).toLowerCase() : '.fur';
+  const title = fileName.replace(/\.[^/.]+$/, '') || 'Furnace Module';
+
+  if (extension === '.fur') {
+    try {
+      const parsed = parseFurModuleMetadataAndPatterns(arrayBuffer, fileName);
+      const pats = parsed.trackerPatterns.length > 0 ? parsed.trackerPatterns : [createEmptyPattern(parsed.totalChannels)];
+      return {
+        patterns: pats[0],
+        allPatterns: pats,
+        bpm: parsed.bpm,
+        chipType: 'Furnace (WASM Chip Core)',
+        title: parsed.title,
+        duration: parsed.duration,
+        octaveRange: parsed.octaveRange,
+        channelsCount: parsed.totalChannels,
+        rawFurnaceBuffer: arrayBuffer.slice(0),
+        log: [
+          ...logs,
+          `[FURNACE] Decoded .FUR module "${parsed.title}" (${parsed.totalChannels} ch, ${parsed.ordersLen} orders, chips: ${parsed.chipNames.join(' + ') || 'Auto'}) for DivEngine WASM playback.`,
+        ],
+      };
+    } catch (err: any) {
+      const pat = createEmptyPattern(10);
+      return {
+        patterns: pat,
+        allPatterns: [pat],
+        bpm: 125,
+        chipType: 'Furnace (WASM Chip Core)',
+        title,
+        duration: '2:00',
+        channelsCount: 10,
+        rawFurnaceBuffer: arrayBuffer.slice(0),
+        log: [...logs, `[FURNACE] Registered .FUR module "${title}" for DivEngine WASM playback (${err?.message || 'stream fallback'}).`],
+      };
+    }
   }
+
+  const defaultCh = extension === '.mod' ? 4 : 16;
+  const pat = createEmptyPattern(defaultCh);
+  return {
+    patterns: pat,
+    allPatterns: [pat],
+    bpm: 125,
+    chipType: 'Furnace (WASM Chip Core)',
+    title,
+    duration: '1:30',
+    channelsCount: defaultCh,
+    rawFurnaceBuffer: arrayBuffer.slice(0),
+    log: [
+      ...logs,
+      `[FURNACE] Staging ${extension.toUpperCase()} module "${title}" for native Furnace DivEngine playback.`,
+    ],
+  };
 }
 
 /**
@@ -853,27 +926,31 @@ function parseNSF(arrayBuffer: ArrayBuffer, logs: string[]): ChiptuneImportResul
 }
 
 function parseFTM(arrayBuffer: ArrayBuffer, logs: string[], fileName = 'module.ftm'): ChiptuneImportResult {
-  const mod = parseFamiTrackerBinary(arrayBuffer, fileName);
-  const conv = convertFamiTrackerToAriaPatterns(mod, 0);
-  const analysis = analyzePatternMatrix(conv.allPatterns.flat());
-  const octaveRange = analysis.octaveRange && analysis.octaveRange !== 'N/A' ? analysis.octaveRange : 'C0 - B7';
-  return {
-    patterns: conv.patterns,
-    allPatterns: conv.allPatterns,
-    bpm: conv.bpm,
-    chipType: conv.chipType,
-    octaveRange,
-    title: mod.title,
-    fileName,
-    duration: formatDuration(conv.durationSeconds),
-    channelsCount: conv.channelsCount,
-    rawFurnaceBuffer: arrayBuffer.slice(0),
-    log: [
-      ...logs,
-      ...mod.parseNotes,
-      `[FURNACE] Parsed ${mod.format.toUpperCase()} ("${mod.title}") -> Diverted to Furnace Engine · ${conv.channelsCount} ch · ${mod.instruments.length} inst · ${mod.dpcmSamples.length} DPCM · Expansions: ${mod.expansions.join(', ')}`
-    ]
-  };
+  try {
+    const mod = parseFamiTrackerBinary(arrayBuffer, fileName);
+    const conv = convertFamiTrackerToAriaPatterns(mod, 0);
+    const analysis = analyzePatternMatrix(conv.allPatterns.flat());
+    const octaveRange = analysis.octaveRange && analysis.octaveRange !== 'N/A' ? analysis.octaveRange : 'C0 - B7';
+    return {
+      patterns: conv.patterns,
+      allPatterns: conv.allPatterns,
+      bpm: conv.bpm,
+      chipType: 'Furnace (WASM Chip Core)',
+      octaveRange,
+      title: mod.title,
+      fileName,
+      duration: formatDuration(conv.durationSeconds),
+      channelsCount: conv.channelsCount,
+      rawFurnaceBuffer: arrayBuffer.slice(0),
+      log: [
+        ...logs,
+        ...mod.parseNotes,
+        `[FURNACE] Parsed ${mod.format.toUpperCase()} ("${mod.title}") -> Diverted to Furnace Engine · ${conv.channelsCount} ch · ${mod.instruments.length} inst · ${mod.dpcmSamples.length} DPCM · Expansions: ${mod.expansions.join(', ')}`
+      ]
+    };
+  } catch {
+    return parseFurnaceModulePlaceholder(fileName, arrayBuffer, logs);
+  }
 }
 
 /**

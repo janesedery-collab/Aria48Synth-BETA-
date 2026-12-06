@@ -13,18 +13,19 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { buildSignedAria48Apk, OfflineBundleAsset } from '../utils/androidApkBuilder';
 import { buildWindowsOfflineExe } from '../utils/windowsExeBuilder';
+import {
+  ARIA48_APP_VERSION,
+  ARIA48_VERSION_CODE,
+  OfflineManifestInfo,
+  resolveUpdateOrigins,
+} from '../utils/appVersion';
+import { getOtaServiceWorkerBytes } from '../utils/packageAutoUpdater';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface ShareApkModalProps {
   isOpen: boolean;
   onClose: () => void;
   trackTitle?: string | null;
-}
-
-interface OfflineManifestResponse {
-  generatedAt?: string;
-  manifestPrefix?: string;
-  files: string[];
 }
 
 export default function ShareApkModal({ isOpen, onClose, trackTitle }: ShareApkModalProps) {
@@ -86,12 +87,19 @@ export default function ShareApkModal({ isOpen, onClose, trackTitle }: ShareApkM
 
   const loadOfflineBundle = async (
     onProgress: (label: string) => void
-  ): Promise<{ offlineFiles: OfflineBundleAsset[]; iconPngBytes: Uint8Array }> => {
+  ): Promise<{
+    offlineFiles: OfflineBundleAsset[];
+    iconPngBytes: Uint8Array;
+    version: string;
+    versionCode: number;
+    buildId: string;
+    updateOrigins: string[];
+  }> => {
     const manifestResp = await fetch('/offline-apk-manifest.json', { cache: 'no-store' });
     if (!manifestResp.ok) {
       throw new Error(`Could not load offline bundle manifest (${manifestResp.status})`);
     }
-    const manifest = (await manifestResp.json()) as OfflineManifestResponse;
+    const manifest = (await manifestResp.json()) as OfflineManifestInfo;
     if (!manifest.files || manifest.files.length === 0) {
       throw new Error('Offline bundle manifest returned no files');
     }
@@ -107,16 +115,7 @@ export default function ShareApkModal({ isOpen, onClose, trackTitle }: ShareApkM
       if (!assetResp.ok) {
         throw new Error(`Failed bundling offline asset ${relPath} (${assetResp.status})`);
       }
-      let bytes: Uint8Array = new Uint8Array(await assetResp.arrayBuffer());
-
-      // Inside self-contained builds, strip PWA SW registration tag so startup is instant with zero SW lookup
-      if (relPath === 'index.html') {
-        const htmlStr = new TextDecoder()
-          .decode(bytes)
-          .replace(/<script[^>]*id=["']vite-plugin-pwa:register-sw["'][^>]*><\/script>/gi, '');
-        bytes = new Uint8Array(new TextEncoder().encode(htmlStr));
-      }
-
+      const bytes: Uint8Array = new Uint8Array(await assetResp.arrayBuffer());
       offlineFiles.push({ path: relPath, data: bytes });
     }
 
@@ -133,7 +132,14 @@ export default function ShareApkModal({ isOpen, onClose, trackTitle }: ShareApkM
       } catch {}
     }
 
-    return { offlineFiles, iconPngBytes };
+    const version = manifest.version || ARIA48_APP_VERSION;
+    const versionCode = manifest.versionCode || ARIA48_VERSION_CODE;
+    const buildId = manifest.buildId || manifest.generatedAt || `v${version}`;
+    const updateOrigins = resolveUpdateOrigins(
+      typeof window !== 'undefined' ? window.location.origin : undefined
+    );
+
+    return { offlineFiles, iconPngBytes, version, versionCode, buildId, updateOrigins };
   };
 
   const triggerBlobDownload = (bytes: Uint8Array, mimeType: string, fileName: string) => {
@@ -151,8 +157,8 @@ export default function ShareApkModal({ isOpen, onClose, trackTitle }: ShareApkM
   };
 
   /**
-   * Compiles a 100% offline signed Android APK v2.5.0 with fixed touch/click detectors
-   * and full WebAudio/WASM/AudioWorklet runtime inside assets/www/.
+   * Compiles a 100% offline signed Android APK with automatic OTA update support,
+   * fixed touch/click detectors, and full WebAudio/WASM/AudioWorklet runtime inside assets/www/.
    */
   const handleDownloadApk = async () => {
     setIsGeneratingApk(true);
@@ -162,15 +168,18 @@ export default function ShareApkModal({ isOpen, onClose, trackTitle }: ShareApkM
     setApkProgressLabel('Preparing offline app bundle...');
 
     try {
-      const { offlineFiles, iconPngBytes } = await loadOfflineBundle(setApkProgressLabel);
+      const { offlineFiles, iconPngBytes, version, versionCode, buildId, updateOrigins } =
+        await loadOfflineBundle(setApkProgressLabel);
       setApkProgressLabel('Compiling Dalvik DEX & signing APK...');
       const { apkBytes, fileName, bundledFilesCount } = await buildSignedAria48Apk({
         offlineFiles,
         iconPngBytes,
         appName: 'Aria48 Tracker',
         packageName: 'com.aria48.tracker',
-        versionName: '2.5.0',
-        versionCode: 250,
+        versionName: version,
+        versionCode,
+        buildId,
+        updateOrigins,
       });
 
       triggerBlobDownload(apkBytes, 'application/vnd.android.package-archive', fileName);
@@ -192,7 +201,7 @@ export default function ShareApkModal({ isOpen, onClose, trackTitle }: ShareApkM
 
   /**
    * Compiles a standalone 64-bit Windows 10 & Windows 11 PE32+ executable (.exe)
-   * containing all compressed Aria48 Tracker web, WASM, and AudioWorklet assets.
+   * with automatic OTA update support and all compressed Aria48 Tracker web/WASM assets.
    */
   const handleDownloadWindowsExe = async () => {
     setIsGeneratingExe(true);
@@ -202,13 +211,21 @@ export default function ShareApkModal({ isOpen, onClose, trackTitle }: ShareApkM
     setExeProgressLabel('Preparing Windows offline bundle...');
 
     try {
-      const { offlineFiles, iconPngBytes } = await loadOfflineBundle(setExeProgressLabel);
+      const { offlineFiles, iconPngBytes, version, versionCode, buildId, updateOrigins } =
+        await loadOfflineBundle(setExeProgressLabel);
+      const exeFiles = [...offlineFiles];
+      if (!exeFiles.some((f) => f.path.replace(/^\/+/, '').toLowerCase() === 'ota-sw.js')) {
+        exeFiles.push({ path: 'ota-sw.js', data: getOtaServiceWorkerBytes() });
+      }
       setExeProgressLabel('Compiling Windows x64 PE32+ executable...');
       const { exeBytes, fileName, bundledFilesCount } = await buildWindowsOfflineExe({
-        offlineFiles,
+        offlineFiles: exeFiles,
         iconPngBytes,
         appName: 'Aria48 Tracker',
-        versionName: '2.5.0',
+        versionName: version,
+        versionCode,
+        buildId,
+        updateOrigins,
       });
 
       triggerBlobDownload(exeBytes, 'application/vnd.microsoft.portable-executable', fileName);
@@ -269,17 +286,17 @@ export default function ShareApkModal({ isOpen, onClose, trackTitle }: ShareApkM
                 </div>
                 <div>
                   <div className="text-xs font-bold text-cyan-300 tabular-nums">
-                    Aria48Tracker-v2.5.0-win-x64-offline.exe
+                    Aria48Tracker-v{ARIA48_APP_VERSION}-win-x64-offline.exe
                   </div>
                   <div className="text-[11px] text-zinc-400 font-sans mt-0.5">
-                    Windows 10 &amp; Windows 11 · 64-bit Standalone Executable · No Installer Required
+                    Windows 10 &amp; Windows 11 · Standalone Executable · Auto-Updates Online
                   </div>
                 </div>
               </div>
             </div>
 
             <p className="text-xs text-zinc-400 font-sans leading-relaxed">
-              Native 64-bit Windows desktop binary bundling the full studio, WASM synths, and AudioWorklet engine in memory. Double-click to launch directly in a standalone desktop window with zero console window and full offline support.
+              Native 64-bit Windows desktop binary bundling the full studio, Impulse Tracker &amp; TinySynth engines, WASM synths, and an automatic updater that syncs new releases when online while remaining 100% offline-capable.
             </p>
 
             {exeError && (
@@ -328,17 +345,17 @@ export default function ShareApkModal({ isOpen, onClose, trackTitle }: ShareApkM
                 </div>
                 <div>
                   <div className="text-xs font-bold text-emerald-300 tabular-nums">
-                    Aria48Tracker-v2.5.0-offline.apk
+                    Aria48Tracker-v{ARIA48_APP_VERSION}-offline.apk
                   </div>
                   <div className="text-[11px] text-zinc-400 font-sans mt-0.5">
-                    Android API 21–33 · Signed v1/v2 · Updated Touch &amp; Click Detectors
+                    Android API 21–33 · Signed v1/v2 · Touch Fixes + Auto-Updates
                   </div>
                 </div>
               </div>
             </div>
 
             <p className="text-xs text-zinc-400 font-sans leading-relaxed">
-              Includes updated Android WebView tap recovery (prevents dropped button taps, 300ms double-tap zoom interception, and touch-drag timeline stalls) plus SunVox, SpessaSynth, and WebSID packed in <code className="text-emerald-300">assets/www/</code>.
+              Includes Android WebView tap recovery, SunVox, SpessaSynth, Impulse Tracker &amp; WebSID inside <code className="text-emerald-300">assets/www/</code>, plus automatic over-the-air updates whenever a new version is released.
             </p>
 
             {apkError && (
@@ -368,7 +385,7 @@ export default function ShareApkModal({ isOpen, onClose, trackTitle }: ShareApkM
                 ) : apkDownloadSuccess ? (
                   <>
                     <Check size={15} />
-                    <span>Offline APK v2.5.0 Downloaded</span>
+                    <span>Offline APK v{ARIA48_APP_VERSION} Downloaded</span>
                   </>
                 ) : (
                   <>

@@ -9,6 +9,13 @@
  * - 4-byte zipaligned STORED system binaries/resources + v1 JAR Signature + APK Signature Scheme v2
  */
 
+import {
+  ARIA48_APP_VERSION,
+  ARIA48_VERSION_CODE,
+  resolveUpdateOrigins,
+} from './appVersion';
+import { preparePackagedIndexHtml } from './packageAutoUpdater';
+
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
@@ -1884,6 +1891,8 @@ export interface ApkBuildInput {
   packageName?: string;
   versionName?: string;
   versionCode?: number;
+  buildId?: string;
+  updateOrigins?: string[];
 }
 
 export async function buildSignedAria48Apk(input: ApkBuildInput): Promise<{
@@ -1898,8 +1907,13 @@ export async function buildSignedAria48Apk(input: ApkBuildInput): Promise<{
 
   const packageName = input.packageName || 'com.aria48.tracker';
   const appName = input.appName || 'Aria48 Tracker';
-  const versionName = input.versionName || '2.5.0';
-  const versionCode = input.versionCode || 250;
+  const versionName = input.versionName || ARIA48_APP_VERSION;
+  const versionCode = input.versionCode || ARIA48_VERSION_CODE;
+  const buildId = input.buildId || `apk-${versionName}-${Date.now()}`;
+  const updateOrigins =
+    input.updateOrigins && input.updateOrigins.length > 0
+      ? input.updateOrigins
+      : resolveUpdateOrigins(typeof window !== 'undefined' ? window.location.origin : undefined);
 
   const iconEntryPath = 'res/mipmap-xxhdpi-v4/ic_launcher.png';
   const manifestXml = buildBinaryAndroidManifest({
@@ -1959,11 +1973,22 @@ export async function buildSignedAria48Apk(input: ApkBuildInput): Promise<{
 
   for (const file of input.offlineFiles) {
     const clean = file.path.replace(/^\/+/, '');
+    let fileData = file.data;
+    if (clean.toLowerCase() === 'index.html') {
+      fileData = preparePackagedIndexHtml(fileData, {
+        platform: 'android-apk',
+        version: versionName,
+        versionCode,
+        buildId,
+        packagedAt: new Date().toISOString(),
+        updateOrigins,
+      });
+    }
     // Keep binary wasm uncompressed if small or deflate JS/CSS/HTML cleanly; AssetManager.open() reads both STORED and DEFLATE
     const isBinaryAsset = clean.endsWith('.png') || clean.endsWith('.ico');
     baseEntries.push({
       name: `assets/www/${clean}`,
-      data: file.data,
+      data: fileData,
       compress: !isBinaryAsset,
     });
   }

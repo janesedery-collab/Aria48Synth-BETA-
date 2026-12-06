@@ -15,6 +15,7 @@ import { onAuthUserChanged, User } from '../utils/cloudSongsService';
 import { WorkletSynthBridge } from '../engines/workletSynthBridge';
 import { SidHeaderMetadata } from '../utils/hvscManager';
 import { PWAInstallButton } from './PWAInstallButton';
+import { requestModuleEngineChoice } from './EngineChoiceModal';
 
 interface HeaderProps {
   isPlaying: boolean;
@@ -421,7 +422,7 @@ export default function Header({
                id="player-tracker-file-file-btn"
                type="file" 
                className="hidden"
-               accept={`.fur,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.0cc,.dnm,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.sunvox,.sunsynth,.nsf,.gbs,.vgm,.spc,.wav,.mp3,.json,${SOUNDFONT_ACCEPT_ATTR}`}
+               accept={`.fur,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.0cc,.dnm,.eft,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.sunvox,.sunsynth,.nsf,.gbs,.vgm,.spc,.wav,.mp3,.json,${SOUNDFONT_ACCEPT_ATTR}`}
                onChange={(e) => {
                  unlockAudioContextSync();
                  const inputEl = e.target;
@@ -432,7 +433,12 @@ export default function Header({
                      const buffer = event.target?.result as ArrayBuffer;
                      if (buffer) {
                        try {
-                         const result = await parseChiptuneFileAsync(file.name, buffer);
+                         const engineChoice = await requestModuleEngineChoice(file.name);
+                         if (engineChoice === null) {
+                           inputEl.value = '';
+                           return;
+                         }
+                         const result = await parseChiptuneFileAsync(file.name, buffer, engineChoice);
                          onImportSequence?.(
                            result.patterns, 
                            result.bpm, 

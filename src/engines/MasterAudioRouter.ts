@@ -197,7 +197,9 @@ class MasterAudioRouterEngine {
       lower.endsWith('.opm') ||
       lower.endsWith('.ftm') ||
       lower.endsWith('.0cc') ||
-      lower.endsWith('.dnm')
+      lower.endsWith('.dnm') ||
+      lower.endsWith('.eft') ||
+      lower.endsWith('.s3m')
     ) {
       return 'FURNACE';
     }
@@ -210,7 +212,7 @@ class MasterAudioRouterEngine {
     if (lower.endsWith('.sf2') || lower.endsWith('.sf3') || lower.endsWith('.sfe') || lower.endsWith('.dls') || lower.endsWith('.sfz')) {
       return 'SF2/SFE';
     }
-    if (lower.endsWith('.mid') || lower.endsWith('.midi') || lower.endsWith('.rmi') || lower.endsWith('.kar') || lower.endsWith('.mod') || lower.endsWith('.xm') || lower.endsWith('.s3m')) {
+    if (lower.endsWith('.mid') || lower.endsWith('.midi') || lower.endsWith('.rmi') || lower.endsWith('.kar') || lower.endsWith('.mod') || lower.endsWith('.xm')) {
       return 'SF2/SFE';
     }
     if (lower.endsWith('.it')) {

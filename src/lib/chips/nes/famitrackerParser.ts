@@ -266,7 +266,12 @@ function toAriaFxToken(eff: FamiTrackerEffectEntry): string {
 
 export function isFamiTrackerFileName(fileName: string): boolean {
   const lower = (fileName || '').toLowerCase();
-  return lower.endsWith('.ftm') || lower.endsWith('.0cc') || lower.endsWith('.dnm');
+  return (
+    lower.endsWith('.ftm') ||
+    lower.endsWith('.0cc') ||
+    lower.endsWith('.dnm') ||
+    lower.endsWith('.eft')
+  );
 }
 
 export function parseFamiTrackerBinary(

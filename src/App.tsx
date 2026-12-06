@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { 
   Play, Square, Settings, Cpu, AlertTriangle, 
   Download, Upload, Music, Radio, Monitor, Cable, Activity,
-  Save, FileAudio, Car, Share2, Users, Sliders
+  Save, FileAudio, Car, Share2, Users, Sliders, RefreshCw, X
 } from 'lucide-react';
 
 import { Channel, MAX_CHANNELS, OscilloscopeConfig } from './types';
@@ -18,6 +18,7 @@ import HardwareConnectionScript from './components/HardwareConnectionScript';
 import ChiptuneRevolutionsHub from './components/ChiptuneRevolutionsHub';
 import ShareApkModal from './components/ShareApkModal';
 import PianoView from './components/PianoView';
+import { EngineChoiceModalHost, requestModuleEngineChoice } from './components/EngineChoiceModal';
 import { 
   playNote, 
   stopChannelSound,
@@ -68,6 +69,15 @@ import { SidHeaderMetadata } from './utils/hvscManager';
 import { isFamiTrackerFileName, parseFamiTrackerBinary } from './lib/chips/nes/famitrackerParser';
 import type { FamiTrackerModule } from './lib/chips/nes/types';
 import { extractMidiSubtitles } from './utils/midiSubtitles';
+import {
+  PackageUpdateState,
+  applyDownloadedPackageUpdateNow,
+  dismissPackageUpdateBanner,
+  getPackageUpdateState,
+  initPackageAutoUpdater,
+  saveUpdatedStandalonePackage,
+  subscribePackageUpdate,
+} from './utils/packageAutoUpdater';
 
 function parseDurationStringSec(dur?: string | null): number | null {
   if (!dur) return null;
@@ -87,6 +97,8 @@ export default function App() {
   const [baseSongBpm, setBaseSongBpm] = useState<number>(125);
   const [activeRow, setActiveRow] = useState(0);
   const [isShareApkOpen, setIsShareApkOpen] = useState(false);
+  const [packageUpdate, setPackageUpdate] = useState<PackageUpdateState>(() => getPackageUpdateState());
+  const [savingUpdatedPkg, setSavingUpdatedPkg] = useState(false);
 
   // WebUSB / Physical Chip connection state
   const [hardwareConnected, setHardwareConnected] = useState(false);
@@ -309,6 +321,34 @@ export default function App() {
       }));
     }
   }, []);
+
+  // Background OTA auto-updater when running inside packaged Windows EXE or Android APK
+  useEffect(() => {
+    const unsub = subscribePackageUpdate((nextState) => {
+      setPackageUpdate(nextState);
+    });
+    const stopUpdater = initPackageAutoUpdater();
+    return () => {
+      unsub();
+      stopUpdater();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (
+      packageUpdate.isPackaged &&
+      packageUpdate.status === 'ready' &&
+      !packageUpdate.dismissed &&
+      !isPlayingRef.current
+    ) {
+      const timer = setTimeout(() => {
+        if (!isPlayingRef.current) {
+          applyDownloadedPackageUpdateNow();
+        }
+      }, 2500);
+      return () => clearTimeout(timer);
+    }
+  }, [packageUpdate.isPackaged, packageUpdate.status, packageUpdate.dismissed]);
 
   // Auto-routing when hardware status updates to active
   useEffect(() => {
@@ -933,6 +973,7 @@ export default function App() {
         }
       });
     } else if (rawFurnaceBuffer) {
+      setChiptuneMode('fur');
       const ctx = unlockAudioContextSync();
       if (ctx) {
         const furBus = MasterAudioRouter.getEngineInput('FURNACE') || ctx.destination;
@@ -948,8 +989,37 @@ export default function App() {
           loadedFtMod = parseFamiTrackerBinary(rawFurnaceBuffer, resolvedName);
           FurnaceBridge.loadFamiTrackerBuffer(rawFurnaceBuffer, resolvedName, loadedFtMod);
         } catch (err) {
-          console.warn('FurnaceBridge FamiTracker diversion failed:', err);
+          console.warn('FurnaceBridge FamiTracker pre-scan note:', err);
         }
+        void FurnaceBridge.loadSongBuffer(rawFurnaceBuffer, resolvedName).then((loadedMeta) => {
+          if (loadedFtMod) return;
+          const furState = FurnaceBridge.getState();
+          const furSystems = furState.systems;
+          const totalFurCh = Math.min(
+            MAX_CHANNELS,
+            Math.max(loadedMeta.channelsCount || 0, furSystems.reduce((s, sys) => s + sys.channels, 0) || 0)
+          );
+          if (totalFurCh <= 0) return;
+          const flatSlots: { label: string; chip: string }[] = [];
+          furSystems.forEach((sys) => {
+            for (let sub = 0; sub < sys.channels; sub++) {
+              flatSlots.push({
+                label: `${sys.code} CH ${sub + 1}`,
+                chip: sys.name || `${sys.code} (Furnace)`,
+              });
+            }
+          });
+          setTrackChannelsCount(totalFurCh);
+          setChannels((prev) =>
+            prev.map((ch, idx) => ({
+              ...ch,
+              enabled: idx < totalFurCh,
+              chip: flatSlots[idx]?.chip || ch.chip,
+              soundFontPreset: undefined,
+              label: flatSlots[idx]?.label || ch.label,
+            }))
+          );
+        });
       } else {
         void FurnaceBridge.loadFurBuffer(rawFurnaceBuffer, resolvedName).then((loadedMeta) => {
           const furState = FurnaceBridge.getState();
@@ -1216,7 +1286,9 @@ export default function App() {
         return;
       }
       try {
-        const res = await parseChiptuneFileAsync(dropped.name, buf);
+        const engineChoice = await requestModuleEngineChoice(dropped.name);
+        if (engineChoice === null) return;
+        const res = await parseChiptuneFileAsync(dropped.name, buf, engineChoice);
         handleImportMasterSequence(
           res.patterns,
           res.bpm,
@@ -1606,6 +1678,91 @@ export default function App() {
         trackTitle={trackTitle}
       />
 
+      {/* PACKAGED EXE/APK AUTOMATIC OTA UPDATE TOAST */}
+      {packageUpdate.isPackaged &&
+        !packageUpdate.dismissed &&
+        (packageUpdate.status === 'downloading' || packageUpdate.status === 'ready') && (
+          <div
+            id="package-ota-update-banner"
+            className="fixed bottom-4 right-4 z-[9990] max-w-sm w-[calc(100vw-2rem)] bg-zinc-950/95 border border-cyan-500/45 rounded-xl shadow-[0_12px_36px_rgba(0,0,0,0.7)] p-3.5 text-zinc-100 backdrop-blur-md font-sans"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-cyan-300 font-mono">
+                <RefreshCw
+                  size={14}
+                  className={packageUpdate.status === 'downloading' ? 'animate-spin' : ''}
+                />
+                <span>
+                  {packageUpdate.status === 'downloading'
+                    ? `Updating to v${packageUpdate.availableVersion || ''}...`
+                    : `Aria48 v${packageUpdate.availableVersion || ''} Ready`}
+                </span>
+              </div>
+              <button
+                onClick={dismissPackageUpdateBanner}
+                aria-label="Dismiss update notification"
+                className="p-1 text-zinc-400 hover:text-white rounded-md transition cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            {packageUpdate.status === 'downloading' ? (
+              <div className="mt-2 flex flex-col gap-1.5">
+                <div className="w-full h-1.5 bg-zinc-900 rounded-md overflow-hidden">
+                  <div
+                    className="h-full bg-cyan-400 transition-[width] duration-150"
+                    style={{
+                      width: `${
+                        packageUpdate.progressTotal > 0
+                          ? Math.round((packageUpdate.progressDone / packageUpdate.progressTotal) * 100)
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+                <div className="text-[11px] text-zinc-400 font-mono tabular-nums">
+                  Syncing offline assets ({packageUpdate.progressDone}/{packageUpdate.progressTotal})
+                </div>
+              </div>
+            ) : (
+              <div className="mt-2.5 flex flex-col gap-2">
+                <p className="text-[11px] text-zinc-300 leading-snug">
+                  {isPlaying
+                    ? 'Update cached offline. Restart when ready without interrupting your song.'
+                    : 'Applying new version automatically for this offline app...'}
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={applyDownloadedPackageUpdateNow}
+                    className="flex-1 py-1.5 px-3 bg-cyan-600 hover:bg-cyan-500 text-white font-bold rounded-lg text-[11px] transition cursor-pointer whitespace-nowrap"
+                  >
+                    Apply &amp; Restart
+                  </button>
+                  <button
+                    disabled={savingUpdatedPkg}
+                    onClick={async () => {
+                      setSavingUpdatedPkg(true);
+                      try {
+                        await saveUpdatedStandalonePackage();
+                      } finally {
+                        setSavingUpdatedPkg(false);
+                      }
+                    }}
+                    className="py-1.5 px-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-semibold rounded-lg text-[11px] transition cursor-pointer whitespace-nowrap disabled:opacity-60"
+                  >
+                    {savingUpdatedPkg
+                      ? 'Building...'
+                      : packageUpdate.platform === 'windows-exe'
+                        ? 'Save .EXE'
+                        : 'Save .APK'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
       {/* 3-SECOND SOUNDFONT SWAP LOADING SCREEN */}
       {soundFontLoading.isLoading && (
         <div
@@ -1639,6 +1796,7 @@ export default function App() {
           </div>
         </div>
       )}
+      <EngineChoiceModalHost />
     </div>
   );
 }

@@ -44,6 +44,7 @@ import {
 import { SpessaSynth, SpessaSoundFont } from '../engines/spressasynthLib';
 import { BasicMIDI } from 'spessasynth_core';
 import { SoundFontBankInfo, SoundFontInstrument } from '../types';
+import { ModuleEngineChoice, requestModuleEngineChoice } from './EngineChoiceModal';
 
 interface FileConverterUIProps {
   onImportSequence?: (
@@ -112,6 +113,7 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
   const sfInputRef = useRef<HTMLInputElement>(null);
   const songlengthsInputRef = useRef<HTMLInputElement>(null);
   const stilInputRef = useRef<HTMLInputElement>(null);
+  const selectedEngineChoiceRef = useRef<ModuleEngineChoice | undefined>(undefined);
 
   useEffect(() => {
     setBankInfo(getSoundFontBankInfo());
@@ -230,7 +232,7 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
           setConversionLog(prev => [...prev, ...sfRes.logs]);
         }
 
-        const result = await parseChiptuneFileAsync(file.name, fileBuffer);
+        const result = await parseChiptuneFileAsync(file.name, fileBuffer, selectedEngineChoiceRef.current);
         setParsedPatterns(result.patterns);
         setParsedAllPatterns(result.allPatterns || [result.patterns]);
         setParsedAudioBuffer(result.audioBuffer || null);
@@ -410,10 +412,15 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
 
   const inspectIncomingIntakeFile = async (incomingName: string, buf: ArrayBuffer) => {
     const lower = incomingName.toLowerCase();
+    selectedEngineChoiceRef.current = undefined;
     if (lower.endsWith('.sid') || lower.endsWith('.mus') || lower.endsWith('.str')) {
       const sidMeta = parseSidHeader(buf, incomingName);
       const hvsc = lookupHvscForSid(sidMeta, sidMeta.startSong);
       setParsedRawSidBuffer(buf.slice(0));
+      setParsedRawSunVoxBuffer(null);
+      setParsedRawFurnaceBuffer(null);
+      setParsedRawItBuffer(null);
+      setParsedItSongMessage(undefined);
       setParsedSidMetadata(sidMeta);
       setParsedHvscLookup(hvsc);
       TinyRsidBridge.registerSidFile(buf, incomingName, sidMeta.startSong);
@@ -434,9 +441,11 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
         `[SYSTEM] Loaded C64 SID binary: '${incomingName}'`,
         ...res.log
       ]);
-      setParsedRawSunVoxBuffer(null);
     } else if (lower.endsWith('.sunvox') || lower.endsWith('.sunsynth')) {
       setParsedRawSidBuffer(null);
+      setParsedRawFurnaceBuffer(null);
+      setParsedRawItBuffer(null);
+      setParsedItSongMessage(undefined);
       setParsedSidMetadata(null);
       setParsedHvscLookup(null);
       const hostCtx = unlockAudioContextSync();
@@ -459,14 +468,16 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
         `[SYSTEM] Loaded SunVox WASM project: '${incomingName}'`,
         ...res.log
       ]);
-      setParsedRawFurnaceBuffer(null);
     } else if (isFamiTrackerFileName(incomingName)) {
+      selectedEngineChoiceRef.current = 'furnace';
       setParsedRawSidBuffer(null);
       setParsedRawSunVoxBuffer(null);
+      setParsedRawItBuffer(null);
+      setParsedItSongMessage(undefined);
       setParsedSidMetadata(null);
       setParsedHvscLookup(null);
       unlockAudioContextSync();
-      const res = await parseChiptuneFileAsync(incomingName, buf);
+      const res = await parseChiptuneFileAsync(incomingName, buf, 'furnace');
       setParsedPatterns(res.patterns);
       setParsedAllPatterns(res.allPatterns || [res.patterns]);
       setParsedAudioBuffer(null);
@@ -483,13 +494,16 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
         `[FURNACE] Loaded ${incomingName} & diverted to Furnace Tracker Engine:`,
         ...res.log
       ]);
-    } else if (lower.endsWith('.fur')) {
+    } else if (lower.endsWith('.fur') || lower.endsWith('.s3m')) {
+      selectedEngineChoiceRef.current = 'furnace';
       setParsedRawSidBuffer(null);
       setParsedRawSunVoxBuffer(null);
+      setParsedRawItBuffer(null);
+      setParsedItSongMessage(undefined);
       setParsedSidMetadata(null);
       setParsedHvscLookup(null);
       unlockAudioContextSync();
-      const res = await parseChiptuneFileAsync(incomingName, buf);
+      const res = await parseChiptuneFileAsync(incomingName, buf, 'furnace');
       setParsedPatterns(res.patterns);
       setParsedAllPatterns(res.allPatterns || [res.patterns]);
       setParsedAudioBuffer(null);
@@ -503,35 +517,69 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
       setParsedChannelsCount(res.channelsCount || 10);
       setParsedOctaveRange(res.octaveRange || 'C-2 - B-6');
       setConversionLog([
-        `[FURNACE] Loaded Furnace module '${incomingName}'`,
+        `[FURNACE] Loaded '${incomingName}' directly into Furnace Tracker Engine:`,
         ...res.log
       ]);
-    } else if (lower.endsWith('.it')) {
+    } else if (lower.endsWith('.mod') || lower.endsWith('.xm') || lower.endsWith('.it')) {
+      const choice = await requestModuleEngineChoice(incomingName);
+      if (choice === null) {
+        setFile(null);
+        setFileBuffer(null);
+        setParsedPatterns(null);
+        setParsedAllPatterns(null);
+        setParsedRawFurnaceBuffer(null);
+        setParsedRawItBuffer(null);
+        setParsedRawMidiBuffer(null);
+        setConversionLog(['[SYSTEM] Intake cancelled.']);
+        return;
+      }
+      selectedEngineChoiceRef.current = choice;
       setParsedRawSidBuffer(null);
       setParsedRawSunVoxBuffer(null);
-      setParsedRawFurnaceBuffer(null);
       setParsedSidMetadata(null);
       setParsedHvscLookup(null);
       unlockAudioContextSync();
-      const res = await parseChiptuneFileAsync(incomingName, buf);
+      const res = await parseChiptuneFileAsync(incomingName, buf, choice);
       setParsedPatterns(res.patterns);
       setParsedAllPatterns(res.allPatterns || [res.patterns]);
       setParsedAudioBuffer(null);
-      setParsedRawMidiBuffer(null);
-      setParsedRawItBuffer(res.rawItBuffer || buf.slice(0));
-      setParsedItSongMessage(res.itSongMessage);
-      setParsedChannelSoundFonts(null);
+      setParsedChannelSoundFonts(res.channelSoundFonts || null);
       setParsedBpm(res.bpm);
       setParsedDuration(res.duration || '1:30');
       setParsedTitle(res.title || incomingName);
       setParsedChipType(res.chipType);
       setParsedChannelsCount(res.channelsCount || 16);
       setParsedOctaveRange(res.octaveRange || 'C-2 - B-6');
-      void ImpulseTrackerBridge.loadItBuffer(res.rawItBuffer || buf.slice(0), incomingName);
-      setConversionLog([
-        `[IMPULSE TRACKER] Loaded '${incomingName}' into Impulse Tracker Mixer Engine:`,
-        ...res.log
-      ]);
+
+      if (choice === 'furnace') {
+        setParsedRawMidiBuffer(null);
+        setParsedRawItBuffer(null);
+        setParsedItSongMessage(undefined);
+        setParsedRawFurnaceBuffer(res.rawFurnaceBuffer || buf.slice(0));
+        setConversionLog([
+          `[FURNACE] Loaded '${incomingName}' into Furnace Tracker Engine:`,
+          ...res.log
+        ]);
+      } else if (choice === 'impulseTracker') {
+        setParsedRawFurnaceBuffer(null);
+        setParsedRawMidiBuffer(null);
+        setParsedRawItBuffer(res.rawItBuffer || buf.slice(0));
+        setParsedItSongMessage(res.itSongMessage);
+        void ImpulseTrackerBridge.loadItBuffer(res.rawItBuffer || buf.slice(0), incomingName);
+        setConversionLog([
+          `[IMPULSE TRACKER] Loaded '${incomingName}' into Impulse Tracker Mixer Engine:`,
+          ...res.log
+        ]);
+      } else {
+        setParsedRawFurnaceBuffer(null);
+        setParsedRawItBuffer(null);
+        setParsedItSongMessage(undefined);
+        setParsedRawMidiBuffer(res.rawMidiBuffer || buf.slice(0));
+        setConversionLog([
+          `[SPESSASYNTH] Loaded '${incomingName}' via SpessaSynth Engine:`,
+          ...res.log
+        ]);
+      }
     } else {
       setParsedRawSidBuffer(null);
       setParsedRawSunVoxBuffer(null);
@@ -785,7 +833,7 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
               <input 
                 type="file" 
                 ref={fileInputRef} 
-                accept={`.fur,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.0cc,.dnm,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.nsf,.nsfe,.gbs,.vgm,.vgz,.spc,.sunvox,.sunsynth,${SOUNDFONT_ACCEPT_ATTR},.wav,.mp3,.ogg,.flac,.json`}
+                accept={`.fur,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.0cc,.dnm,.eft,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.nsf,.nsfe,.gbs,.vgm,.vgz,.spc,.sunvox,.sunsynth,${SOUNDFONT_ACCEPT_ATTR},.wav,.mp3,.ogg,.flac,.json`}
                 onChange={handleFileSelect} 
                 className="hidden" 
               />

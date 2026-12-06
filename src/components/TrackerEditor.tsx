@@ -43,6 +43,7 @@ import SpessaMidiMixerPanel from './SpessaMidiMixerPanel';
 import WasmEngineManagerModal from './WasmEngineManagerModal';
 import { SequenceMetadataStrip } from './WebMidiDeckPanel';
 import { addRecentSong } from '../utils/recentSongsManager';
+import { requestModuleEngineChoice } from './EngineChoiceModal';
 
 interface TrackerEditorProps {
   channels: Channel[];
@@ -332,7 +333,9 @@ export default function TrackerEditor({
     reader.onload = async (event) => {
       if (event.target?.result instanceof ArrayBuffer) {
         try {
-          const result = await parseChiptuneFileAsync(selected.name, event.target.result);
+          const engineChoice = await requestModuleEngineChoice(selected.name);
+          if (engineChoice === null) return;
+          const result = await parseChiptuneFileAsync(selected.name, event.target.result, engineChoice);
 
           if (result.allPatterns && setSongPatterns) {
             setSongPatterns(result.allPatterns);
@@ -1970,7 +1973,7 @@ export default function TrackerEditor({
                   type="file"
                   ref={fileInputRef2}
                   onChange={handleFileImport}
-                  accept={`.fur,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.0cc,.dnm,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.nsf,.nsfe,.gbs,.vgm,.vgz,.spc,.sunvox,.sunsynth,${SOUNDFONT_ACCEPT_ATTR},.wav,.mp3,.ogg,.flac,.json`}
+                  accept={`.fur,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.0cc,.dnm,.eft,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.nsf,.nsfe,.gbs,.vgm,.vgz,.spc,.sunvox,.sunsynth,${SOUNDFONT_ACCEPT_ATTR},.wav,.mp3,.ogg,.flac,.json`}
                   className="hidden"
                 />
                 <Disc3 size={28} className="text-cyan-400 animate-spin-slow" />
@@ -1978,7 +1981,7 @@ export default function TrackerEditor({
                   Choose Music or SoundFont File
                 </span>
                 <span className="text-[9px] text-zinc-500 font-sans max-w-sm leading-normal">
-                  FamiTracker / Dn-FT (.ftm, .0cc, .dnm), Furnace (.fur, .fui, .fuw, .dmp, .opm), MIDI (.mid, .midi, .rmi, .kar, .xmf), Amiga/PC Tracker Modules (.mod, .xm, .s3m, .it), SunVox (.sunvox), C64 (.sid), NES (.nsf/.dmc), Game Boy (.gbs), Sega VGM (.vgm), SNES (.spc/.brr), SoundFonts (.sf2, .sf3, .dls, .sfe), WAV, MP3, and JSON.
+                  FamiTracker / Dn-FT (.ftm, .0cc, .dnm, .eft), Furnace (.fur, .fui, .fuw, .dmp, .opm), MIDI (.mid, .midi, .rmi, .kar, .xmf), Amiga/PC Tracker Modules (.mod, .xm, .s3m, .it), SunVox (.sunvox), C64 (.sid), NES (.nsf/.dmc), Game Boy (.gbs), Sega VGM (.vgm), SNES (.spc/.brr), SoundFonts (.sf2, .sf3, .dls, .sfe), WAV, MP3, and JSON.
                 </span>
               </div>
 

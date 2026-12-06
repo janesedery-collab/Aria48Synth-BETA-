@@ -38,6 +38,10 @@ class ImpulseTrackerMixerProcessor extends AudioWorkletProcessor {
     this.elapsedSeconds = 0;
     this.totalSeconds = 180;
     this.reportFrames = 0;
+    this.scopeWidth = 512;
+    this.scopeWritePos = 0;
+    this.scopeBufs = Array.from({ length: 16 }, () => new Float32Array(512));
+    this.scopeAccum = new Float32Array(16);
 
     // 64 Pattern channel states
     this.chState = Array.from({ length: 64 }, (_, i) => ({
@@ -95,6 +99,7 @@ class ImpulseTrackerMixerProcessor extends AudioWorkletProcessor {
           break;
         case 'pause':
           this.isPlaying = false;
+          for (let c = 0; c < 16; c++) this.scopeBufs[c].fill(0);
           this.postState();
           break;
         case 'stop':
@@ -202,6 +207,7 @@ class ImpulseTrackerMixerProcessor extends AudioWorkletProcessor {
   stopPlayback() {
     this.isPlaying = false;
     this.voices = [];
+    for (let c = 0; c < 16; c++) this.scopeBufs[c].fill(0);
     if (this.mod) {
       this.resetSongState();
     }
@@ -879,19 +885,40 @@ class ImpulseTrackerMixerProcessor extends AudioWorkletProcessor {
         };
       }
     }
-    this.port.postMessage({
-      type: 'state',
-      isPlaying: this.isPlaying,
-      orderIdx: this.ordIdx,
-      rowIdx: this.rowIdx,
-      patIdx: this.mod ? this.mod.orders[this.ordIdx] ?? 0 : 0,
-      tempo: this.tempo,
-      speed: this.speed,
-      elapsedSeconds: this.elapsedSeconds,
-      totalSeconds: this.totalSeconds,
-      ratio: this.totalSeconds > 0 ? Math.max(0, Math.min(1, this.elapsedSeconds / this.totalSeconds)) : 0,
-      activeNotes,
-    });
+
+    const scopeW = this.scopeWidth;
+    const scopeData = new Float32Array(16 * scopeW);
+    const wPos = this.scopeWritePos;
+    const tailLen = scopeW - wPos;
+    for (let c = 0; c < 16; c++) {
+      const ch = this.chState[c];
+      if (!ch.uiEnabled || ch.muted) continue;
+      const dstOff = c * scopeW;
+      const ring = this.scopeBufs[c];
+      scopeData.set(ring.subarray(wPos), dstOff);
+      if (wPos > 0) {
+        scopeData.set(ring.subarray(0, wPos), dstOff + tailLen);
+      }
+    }
+
+    this.port.postMessage(
+      {
+        type: 'state',
+        isPlaying: this.isPlaying,
+        orderIdx: this.ordIdx,
+        rowIdx: this.rowIdx,
+        patIdx: this.mod ? this.mod.orders[this.ordIdx] ?? 0 : 0,
+        tempo: this.tempo,
+        speed: this.speed,
+        elapsedSeconds: this.elapsedSeconds,
+        totalSeconds: this.totalSeconds,
+        ratio: this.totalSeconds > 0 ? Math.max(0, Math.min(1, this.elapsedSeconds / this.totalSeconds)) : 0,
+        activeNotes,
+        scopeWidth: scopeW,
+        scopeData,
+      },
+      [scopeData.buffer]
+    );
   }
 
   process(_inputs, outputs) {
@@ -905,6 +932,8 @@ class ImpulseTrackerMixerProcessor extends AudioWorkletProcessor {
 
     const mixVolScale = this.mod ? Math.max(0.15, (this.mod.mixVol || 64) / 64) : 1.0;
     const invSr = 1 / sampleRate;
+    const scopeW = this.scopeWidth;
+    let hasAudibleVoices = false;
 
     for (let f = 0; f < frames; f++) {
       if (this.isPlaying && this.mod) {
@@ -917,10 +946,12 @@ class ImpulseTrackerMixerProcessor extends AudioWorkletProcessor {
 
       let accL = 0;
       let accR = 0;
+      this.scopeAccum.fill(0);
 
       for (let vi = 0; vi < this.voices.length; vi++) {
         const v = this.voices[vi];
         if (!v.active || !v.smp || v.smp.length === 0) continue;
+        hasAudibleVoices = true;
 
         const ch = this.chState[v.ch];
         if (!ch.uiEnabled || ch.muted) {
@@ -986,8 +1017,14 @@ class ImpulseTrackerMixerProcessor extends AudioWorkletProcessor {
         const gainL = Math.cos(panNorm * Math.PI * 0.5) * gain;
         const gainR = Math.sin(panNorm * Math.PI * 0.5) * gain * (ch.surround ? -1 : 1);
 
-        accL += sL * gainL;
-        accR += sR * gainR;
+        const vOutL = sL * gainL;
+        const vOutR = sR * gainR;
+        accL += vOutL;
+        accR += vOutR;
+
+        if (v.ch < 16) {
+          this.scopeAccum[v.ch] += (vOutL + vOutR) * 0.5;
+        }
 
         // Advance sample playhead
         const vibSemis =
@@ -1016,13 +1053,19 @@ class ImpulseTrackerMixerProcessor extends AudioWorkletProcessor {
         }
       }
 
+      const wp = this.scopeWritePos;
+      for (let c = 0; c < 16; c++) {
+        this.scopeBufs[c][wp] = Math.max(-1.0, Math.min(1.0, this.scopeAccum[c] * 2.4));
+      }
+      this.scopeWritePos = (wp + 1) % scopeW;
+
       // Gentle master soft clip
       outL[f] = Math.tanh(accL * this.masterGain);
       outR[f] = Math.tanh(accR * this.masterGain);
     }
 
     this.reportFrames += frames;
-    if (this.isPlaying && this.reportFrames >= sampleRate * 0.045) {
+    if ((this.isPlaying || hasAudibleVoices) && this.reportFrames >= sampleRate * 0.032) {
       this.reportFrames = 0;
       this.postState();
     }

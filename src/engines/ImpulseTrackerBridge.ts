@@ -8,6 +8,7 @@ import { MasterAudioRouter } from './MasterAudioRouter';
 
 export interface ImpulseTrackerState {
   isReady: boolean;
+  engineEnabled: boolean;
   isLoaded: boolean;
   isPlaying: boolean;
   songTitle: string;
@@ -36,10 +37,13 @@ class ImpulseTrackerBridgeSingleton {
   private parsedMod: ParsedItModule | null = null;
   private interpolationMode: SoundFontInterpolationMode = 'linear';
   private channelMuted = new Uint8Array(64);
+  private channelScopeBuffers: Float32Array[] = Array.from({ length: 16 }, () => new Float32Array(512));
+  private channelScopePeaks = new Float32Array(16);
   private listeners = new Set<(st: ImpulseTrackerState) => void>();
 
   private state: ImpulseTrackerState = {
     isReady: false,
+    engineEnabled: true,
     isLoaded: false,
     isPlaying: false,
     songTitle: '',
@@ -83,9 +87,21 @@ class ImpulseTrackerBridgeSingleton {
 
   public setEngineEnabled(enabled: boolean) {
     this.engineEnabled = enabled;
-    if (!enabled && this.state.isPlaying) {
-      this.pause();
+    this.state.engineEnabled = enabled;
+    if (!enabled) {
+      this.clearScopeBuffers();
+      if (this.state.isPlaying) {
+        this.pause();
+      }
     }
+    this.emit();
+  }
+
+  private clearScopeBuffers() {
+    for (let c = 0; c < 16; c++) {
+      this.channelScopeBuffers[c].fill(0);
+    }
+    this.channelScopePeaks.fill(0);
   }
 
   public async ensureAudioNode(audioCtx?: AudioContext): Promise<boolean> {
@@ -118,6 +134,28 @@ class ImpulseTrackerBridgeSingleton {
         node.port.onmessage = (e) => {
           const msg = e.data;
           if (!msg || msg.type !== 'state') return;
+          if (msg.scopeData && typeof msg.scopeWidth === 'number' && msg.scopeWidth > 0) {
+            const sw = msg.scopeWidth;
+            const src = msg.scopeData as Float32Array;
+            for (let c = 0; c < 16; c++) {
+              const dst = this.channelScopeBuffers[c];
+              if (dst.length !== sw) {
+                this.channelScopeBuffers[c] = new Float32Array(sw);
+              }
+              const targetBuf = this.channelScopeBuffers[c];
+              const off = c * sw;
+              let pk = 0;
+              if (off + sw <= src.length) {
+                for (let k = 0; k < sw; k++) {
+                  const v = src[off + k] || 0;
+                  targetBuf[k] = v;
+                  const av = Math.abs(v);
+                  if (av > pk) pk = av;
+                }
+              }
+              this.channelScopePeaks[c] = pk;
+            }
+          }
           this.state = {
             ...this.state,
             isPlaying: Boolean(msg.isPlaying),
@@ -243,6 +281,8 @@ class ImpulseTrackerBridgeSingleton {
   public pause(): void {
     this.workletNode?.port.postMessage({ type: 'pause' });
     this.state.isPlaying = false;
+    this.state.activeNotes = new Array(16).fill(null);
+    this.clearScopeBuffers();
     this.emit();
   }
 
@@ -254,12 +294,14 @@ class ImpulseTrackerBridgeSingleton {
     this.state.orderIdx = 0;
     this.state.rowIdx = 0;
     this.state.activeNotes = new Array(16).fill(null);
+    this.clearScopeBuffers();
     this.emit();
   }
 
   public clearLoadedSong(): void {
     this.stop();
     this.parsedMod = null;
+    this.clearScopeBuffers();
     this.state = {
       ...this.state,
       isLoaded: false,
@@ -368,6 +410,41 @@ class ImpulseTrackerBridgeSingleton {
 
   public getChannelNoteStates(): Array<{ midiNote: number; freq: number; vel: number } | null> {
     return this.state.activeNotes;
+  }
+
+  public getChannelScopeSamples(
+    channelIndex: number,
+    target: Float32Array
+  ): { hasData: boolean; peak: number; sumSq: number } {
+    target.fill(0);
+    if (!this.engineEnabled || channelIndex < 0 || channelIndex >= 16 || this.isChannelMuted(channelIndex)) {
+      return { hasData: false, peak: 0, sumSq: 0 };
+    }
+    const src = this.channelScopeBuffers[channelIndex];
+    const peakHint = this.channelScopePeaks[channelIndex] || 0;
+    if (!src || src.length === 0 || peakHint <= 0.0005) {
+      return { hasData: false, peak: 0, sumSq: 0 };
+    }
+
+    const srcLen = src.length;
+    const dstLen = target.length;
+    let peak = 0;
+    let sumSq = 0;
+    const ratio = srcLen / Math.max(1, dstLen);
+
+    for (let i = 0; i < dstLen; i++) {
+      const fPos = i * ratio;
+      const idx0 = Math.min(srcLen - 1, Math.floor(fPos));
+      const idx1 = Math.min(srcLen - 1, idx0 + 1);
+      const frac = fPos - idx0;
+      const sample = src[idx0] + (src[idx1] - src[idx0]) * frac;
+      target[i] = sample;
+      const av = Math.abs(sample);
+      if (av > peak) peak = av;
+      sumSq += av * av;
+    }
+
+    return { hasData: peak > 0.0005, peak, sumSq };
   }
 }
 

@@ -11,3 +11,5 @@ createRoot(document.getElementById('root')!).render(
     <App />
   </StrictMode>,
 );
+
+(window as any).__ARIA48_BOOT_OK__ = true;

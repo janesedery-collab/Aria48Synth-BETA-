@@ -9,6 +9,16 @@
  * - Automatically exits when the desktop app window closes via lightweight heartbeat + bye watchdog
  */
 
+import {
+  ARIA48_APP_VERSION,
+  ARIA48_VERSION_CODE,
+  resolveUpdateOrigins,
+} from './appVersion';
+import {
+  getOtaServiceWorkerBytes,
+  preparePackagedIndexHtml,
+} from './packageAutoUpdater';
+
 export interface WinExeBundleAsset {
   path: string;
   data: Uint8Array;
@@ -19,6 +29,9 @@ export interface WinExeBuildInput {
   iconPngBytes: Uint8Array;
   appName?: string;
   versionName?: string;
+  versionCode?: number;
+  buildId?: string;
+  updateOrigins?: string[];
 }
 
 const WIN_EXE_MIME_BY_EXT: Record<string, string> = {
@@ -109,28 +122,7 @@ function concatAll(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-function injectDesktopWatchdogHtml(htmlBytes: Uint8Array): Uint8Array {
-  const rawHtml = new TextDecoder()
-    .decode(htmlBytes)
-    .replace(/<script[^>]*id=["']vite-plugin-pwa:register-sw["'][^>]*><\/script>/gi, '');
-
-  const watchdogScript =
-    `<script>(function(){if(location.hostname!=='127.0.0.1'&&location.hostname!=='localhost')return;` +
-    `var ping=function(){fetch('/__aria48_ping',{cache:'no-store'}).catch(function(){});};` +
-    `ping();setInterval(ping,4000);` +
-    `var bye=function(){if(navigator.sendBeacon){navigator.sendBeacon('/__aria48_bye');}else{fetch('/__aria48_bye',{method:'POST',keepalive:true}).catch(function(){});}};` +
-    `window.addEventListener('pagehide',bye);window.addEventListener('beforeunload',bye);})();</script>`;
-
-  let patched = rawHtml;
-  if (/<\/head>/i.test(rawHtml)) {
-    patched = rawHtml.replace(/<\/head>/i, `${watchdogScript}</head>`);
-  } else if (/<\/body>/i.test(rawHtml)) {
-    patched = rawHtml.replace(/<\/body>/i, `${watchdogScript}</body>`);
-  } else {
-    patched = `${rawHtml}${watchdogScript}`;
-  }
-  return new TextEncoder().encode(patched);
-}
+// ---------- WIN32 PACKAGE HTML INSTRUMENTATION ----------
 
 // ---------- X86-64 ASSEMBLER FOR WIN64 ABI ----------
 const enum Reg64 {
@@ -659,7 +651,7 @@ function buildIconAndManifestResourceSection(rsrcBaseRva: number, iconPngBytes: 
   const manifestBytes = new TextEncoder().encode(
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n` +
       `<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\r\n` +
-      `  <assemblyIdentity version="2.5.0.0" processorArchitecture="amd64" name="Aria48.Tracker.Offline" type="win32"/>\r\n` +
+      `  <assemblyIdentity version="${ARIA48_APP_VERSION}.0" processorArchitecture="amd64" name="Aria48.Tracker.Offline" type="win32"/>\r\n` +
       `  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">\r\n` +
       `    <security>\r\n` +
       `      <requestedPrivileges>\r\n` +
@@ -793,7 +785,13 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
     throw new Error('Offline asset bundle is empty; cannot compile standalone Windows EXE');
   }
 
-  const versionName = input.versionName || '2.5.0';
+  const versionName = input.versionName || ARIA48_APP_VERSION;
+  const versionCode = input.versionCode || ARIA48_VERSION_CODE;
+  const buildId = input.buildId || `win-${versionName}-${Date.now()}`;
+  const updateOrigins =
+    input.updateOrigins && input.updateOrigins.length > 0
+      ? input.updateOrigins
+      : resolveUpdateOrigins(typeof window !== 'undefined' ? window.location.origin : undefined);
   const appName = input.appName || 'Aria48 Tracker';
 
   const SECTION_ALIGN = 0x1000;
@@ -1737,6 +1735,12 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
       data: wrapPngAsIco(effectiveIconPng),
     });
   }
+  if (!bundleFiles.some((f) => f.path.replace(/^\/+/, '').toLowerCase() === 'ota-sw.js')) {
+    bundleFiles.push({
+      path: 'ota-sw.js',
+      data: getOtaServiceWorkerBytes(),
+    });
+  }
 
   let bundledCount = 0;
   for (const file of bundleFiles) {
@@ -1745,7 +1749,14 @@ export async function buildWindowsOfflineExe(input: WinExeBuildInput): Promise<{
     let rawData = file.data;
 
     if (cleanRel.toLowerCase() === 'index.html') {
-      rawData = injectDesktopWatchdogHtml(rawData);
+      rawData = preparePackagedIndexHtml(rawData, {
+        platform: 'windows-exe',
+        version: versionName,
+        versionCode,
+        buildId,
+        packagedAt: new Date().toISOString(),
+        updateOrigins,
+      });
     }
 
     const mime = getMimeForAssetPath(cleanRel);

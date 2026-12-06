@@ -10,6 +10,8 @@ import { WorkletSynthBridge } from './workletSynthBridge';
 import { TinyRsidBridge } from './tinyRsidBridge';
 import { SunVoxBridge } from './sunvoxBridge';
 import { FurnaceBridge } from './FurnaceBridge';
+import { ImpulseTrackerBridge } from './ImpulseTrackerBridge';
+import { MasterAudioRouter } from './MasterAudioRouter';
 
 export const WEBSCOPE_ENGINE_ID = "webscope-oscilloscope-master.zip";
 
@@ -104,6 +106,7 @@ class WebScopeEngine {
   private sidScratchBuffer = new Float32Array(1024);
   private sunvoxScratchBuffer = new Float32Array(1024);
   private furnaceScratchBuffer = new Float32Array(1024);
+  private impulseScratchBuffer = new Float32Array(1024);
   private directAudioAnalysers: AnalyserNode[] = [];
   private directAudioPlaying = false;
 
@@ -244,6 +247,7 @@ class WebScopeEngine {
       const sidState = TinyRsidBridge.getState();
       const sunvoxState = SunVoxBridge.getState();
       const furnaceState = FurnaceBridge.getState();
+      const itState = ImpulseTrackerBridge.getState();
       const useSidTrace =
         sidState.hasSidLoaded &&
         sidState.isPlaying &&
@@ -254,6 +258,11 @@ class WebScopeEngine {
         sunvoxState.hasSunVoxLoaded &&
         sunvoxState.isPlaying &&
         sunvoxState.engineEnabled;
+      const useImpulseTrace =
+        !useSidTrace &&
+        !useSunVoxTrace &&
+        itState.engineEnabled &&
+        (itState.isLoaded || itState.isPlaying || itState.activeNotes.some(Boolean));
       const useFurnaceTrace =
         !useSidTrace &&
         !useSunVoxTrace &&
@@ -276,7 +285,17 @@ class WebScopeEngine {
           sumSquares = svRes.sumSq;
           hasSignal = true;
         }
-      } else if (useFurnaceTrace) {
+      } else if (useImpulseTrace) {
+        const itRes = ImpulseTrackerBridge.getChannelScopeSamples(channelIndex, this.impulseScratchBuffer);
+        if (itRes.hasData) {
+          this.timeDomainBuffer.set(this.impulseScratchBuffer);
+          peakLevel = itRes.peak;
+          sumSquares = itRes.sumSq;
+          hasSignal = true;
+        }
+      }
+
+      if (!hasSignal && useFurnaceTrace) {
         const furRes = FurnaceBridge.getChannelScopeSamples(channelIndex, this.furnaceScratchBuffer);
         if (furRes.hasData) {
           this.timeDomainBuffer.set(this.furnaceScratchBuffer);
@@ -304,6 +323,17 @@ class WebScopeEngine {
           peakLevel = best.peak;
           sumSquares = best.sumSq;
           hasSignal = peakLevel > 0.0005;
+        }
+
+        // Fallback to IT master engine analyser if per-channel trace isn't populated yet during live audition
+        if (!hasSignal && useImpulseTrace && itState.activeNotes[channelIndex]) {
+          const itBusRes = readAnalyser(MasterAudioRouter.getEngineAnalyser('IMPULSE'), this.impulseScratchBuffer);
+          if (itBusRes && itBusRes.peak > 0.0005) {
+            this.timeDomainBuffer.set(itBusRes.buf);
+            peakLevel = itBusRes.peak;
+            sumSquares = itBusRes.sumSq;
+            hasSignal = true;
+          }
         }
       }
     }

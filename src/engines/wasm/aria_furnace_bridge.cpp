@@ -1,17 +1,13 @@
 /**
  * aria_furnace_bridge.cpp
- * Headless Furnace Tracker (DivEngine) Emscripten ES6 WebAssembly / Embind Bridge
+ * Headless Upstream Furnace Tracker (DivEngine) Emscripten ES6 WebAssembly / Embind Bridge
  * for Aria 48 Tracker.
  *
- * Compile with Emscripten (em++):
- *   em++ aria_furnace_bridge.cpp -I<furnace>/src/engine -std=c++17 -O3 \
- *     -s MODULARIZE=1 -s EXPORT_ES6=1 -s EXPORT_NAME=createAriaFurnaceModule \
- *     -s ALLOW_MEMORY_GROWTH=1 -s EXPORTED_RUNTIME_METHODS="['HEAPU8','HEAPF32','HEAP16','HEAP32']" \
- *     --bind -o aria_furnace_all.js
- *
- * Wraps Furnace's cycle-accurate chip cores (Nuked-OPN2, ymfm, NSFPlay, SameBoy,
- * reSIDfp, reSID, snes_spc, HuC6280, AY-3-8910, POKEY, Konami SCC, OPL3, etc.)
- * directly with zero fallback software oscillators.
+ * Wraps tildearrow/furnace DivEngine directly:
+ * - Native file loaders: .fur, .dmf, .ftm/.dnm/.eft, .s3m, .xm, .mod, .it, .fc13/.fc14, .tfm, .mid
+ * - All cycle-accurate & hardware-accurate chip cores compiled from upstream Furnace
+ * - Real DivDispatchOscBuffer per-channel oscilloscopes & DivChannelState / SharedChannel telemetry
+ * - Pattern extraction, seeking, tempo scaling, live note preview, FM/Wave/Sample/Macro/SID/PSG editors
  */
 
 #include <emscripten/bind.h>
@@ -22,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -29,34 +26,86 @@
 #include "instrument.h"
 #include "sample.h"
 #include "song.h"
+#include "sysDef.h"
 #include "wavetable.h"
+#include "ta-log.h"
+
+void reportError(String what) {
+  logE("%s", what.c_str());
+}
 
 using namespace emscripten;
 
 namespace aria {
 
-enum class AriaSystemId : int {
-  YM2612 = DIV_SYSTEM_YM2612,
-  YM2612_EXT = DIV_SYSTEM_YM2612_EXT,
-  SMS = DIV_SYSTEM_SMS,
-  NES = DIV_SYSTEM_NES,
-  VRC6 = DIV_SYSTEM_VRC6,
-  FDS = DIV_SYSTEM_FDS,
-  N163 = DIV_SYSTEM_N163,
-  GB = DIV_SYSTEM_GB,
-  SNES = DIV_SYSTEM_SNES,
-  C64_6581 = DIV_SYSTEM_C64_6581,
-  C64_8580 = DIV_SYSTEM_C64_8580,
-  PCE = DIV_SYSTEM_PCE,
-  YM2151 = DIV_SYSTEM_YM2151,
-  OPL3 = DIV_SYSTEM_OPL3,
-  AY8910 = DIV_SYSTEM_AY8910,
-  POKEY = DIV_SYSTEM_POKEY,
-  SCC = DIV_SYSTEM_SCC,
-};
+namespace {
+
+std::string jsonEscape(const std::string& input) {
+  std::string out;
+  out.reserve(input.size() + 8);
+  for (unsigned char c : input) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+          out += buf;
+        } else {
+          out += static_cast<char>(c);
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+std::string formatFurnaceNote(int furnaceNote) {
+  if (furnaceNote == DIV_NOTE_OFF) return "OFF";
+  if (furnaceNote == DIV_NOTE_REL) return "===";
+  if (furnaceNote == DIV_MACRO_REL) return "~~~";
+  if (furnaceNote < 0 || furnaceNote >= 240) return "---";
+  // Furnace: 60 = C-0, 108 = C-4 -> MIDI: note - 48 (60 = C-4)
+  static const char* kNotes[12] = {
+    "C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-"
+  };
+  int midi = furnaceNote - 48;
+  int semitone = ((midi % 12) + 12) % 12;
+  int octave = static_cast<int>(std::floor(static_cast<double>(midi) / 12.0)) - 1;
+  if (octave < 0) octave = 0;
+  if (octave > 9) octave = 9;
+  char buf[8];
+  std::snprintf(buf, sizeof(buf), "%s%d", kNotes[semitone], octave);
+  return std::string(buf);
+}
+
+int mapChanDefToChipKind(int chanType, DivSystem sys) {
+  if (sys == DIV_SYSTEM_C64_6581 || sys == DIV_SYSTEM_C64_8580 || sys == DIV_SYSTEM_SID2 || sys == DIV_SYSTEM_SID3) {
+    return 10; // SID
+  }
+  if (sys == DIV_SYSTEM_NES || sys == DIV_SYSTEM_MMC5 || sys == DIV_SYSTEM_VRC6) {
+    if (chanType == DIV_CH_NOISE) return 4;
+    if (chanType == DIV_CH_PCM) return 5;
+    if (chanType == DIV_CH_WAVE) return 3;
+    return 2; // Pulse / Saw
+  }
+  if (sys == DIV_SYSTEM_AMIGA || chanType == DIV_CH_PCM) return 9;
+  if (chanType == DIV_CH_FM || chanType == DIV_CH_OP) return 0;
+  if (chanType == DIV_CH_WAVE) return 8;
+  if (chanType == DIV_CH_NOISE) return 4;
+  return 1; // Square / PSG
+}
+
+} // namespace
 
 struct ChipSlotState {
-  int sysId = DIV_SYSTEM_YM2612;
+  int sysId = 0x83; // .fur ID (YM2612) or DivSystem enum value
   int coreIndex = 0;
   double clockHz = 7670454.0;
   float tuningHz = 440.0f;
@@ -68,7 +117,10 @@ struct ChipSlotState {
 
 class AriaFurnaceEngine {
 public:
-  AriaFurnaceEngine() : engine_(std::make_unique<DivEngine>()) {}
+  AriaFurnaceEngine() : engine_(std::make_unique<DivEngine>()) {
+    channelMutes_.assign(DIV_MAX_CHANS, false);
+  }
+
   ~AriaFurnaceEngine() {
     if (initialized_) {
       engine_->quit(false);
@@ -76,49 +128,397 @@ public:
   }
 
   bool init(double sampleRate, int bufferFrames) {
+    if (initialized_) return true;
     sampleRate_ = sampleRate > 8000.0 ? sampleRate : 44100.0;
     bufferFrames_ = std::max(64, std::min(8192, bufferFrames));
-    engine_->preInit();
+
+    engine_->preInit(true);
     engine_->setAudio(DIV_AUDIO_DUMMY);
+    engine_->setConf("renderPoolThreads", 0);
+    engine_->setConf("audioRate", static_cast<int>(std::llround(sampleRate_)));
+
     if (!engine_->init()) {
       return false;
     }
-    engine_->createNew(STANDARD_SONG_FORMAT, "Aria48 Furnace Rack");
-    applyAllSystems();
-    renderL_.assign(static_cast<size_t>(bufferFrames_), 0.0f);
-    renderR_.assign(static_cast<size_t>(bufferFrames_), 0.0f);
+
+    engine_->createNew(NULL, "Aria48 Furnace Rack");
     initialized_ = true;
+    applyAllSystems();
     return true;
+  }
+
+  void setSampleRate(double sampleRate) {
+    if (!initialized_ || sampleRate <= 8000.0) return;
+    if (std::fabs(sampleRate - sampleRate_) < 1.0) return;
+    sampleRate_ = sampleRate;
+    bool wasPlaying = engine_->isPlaying();
+    int prevOrder = engine_->getOrder();
+    int prevRow = engine_->getRow();
+    if (wasPlaying) {
+      engine_->stop();
+    }
+    engine_->setConf("audioRate", static_cast<int>(std::llround(sampleRate_)));
+    engine_->switchMaster(false);
+    if (wasPlaying) {
+      engine_->setOrder(static_cast<unsigned char>(std::max(0, prevOrder)));
+      engine_->playToRow(std::max(0, prevRow));
+    }
   }
 
   void reset() {
     if (!initialized_) return;
     engine_->stop();
-    engine_->synchronized([this]() {
-      engine_->createNew(STANDARD_SONG_FORMAT, "Aria48 Reset");
-      applyAllSystems();
-    });
+    hasSongLoaded_ = false;
+    engine_->createNew(NULL, "Aria48 Reset");
+    applyAllSystems();
+  }
+
+  bool loadSongWithHint(uintptr_t dataPtr, int byteLength, std::string fileNameHint) {
+    if (!initialized_ || dataPtr == 0 || byteLength <= 0) return false;
+    engine_->stop();
+
+    const uint8_t* raw = reinterpret_cast<const uint8_t*>(dataPtr);
+    // Upstream DivEngine::load() takes ownership via delete[] f
+    unsigned char* copy = new unsigned char[static_cast<size_t>(byteLength)];
+    std::memcpy(copy, raw, static_cast<size_t>(byteLength));
+
+    bool ok = engine_->load(
+      copy,
+      static_cast<size_t>(byteLength),
+      fileNameHint.empty() ? nullptr : fileNameHint.c_str()
+    );
+    if (!ok) {
+      hasSongLoaded_ = false;
+      return false;
+    }
+
+    hasSongLoaded_ = true;
+    engine_->changeSongP(0);
+    engine_->calcSongTimestamps();
+    if (engine_->curSubSong) {
+      baseVirtualTempoN_ = std::max<short>(1, engine_->curSubSong->virtualTempoN);
+      baseVirtualTempoD_ = std::max<short>(1, engine_->curSubSong->virtualTempoD);
+    } else {
+      baseVirtualTempoN_ = 150;
+      baseVirtualTempoD_ = 150;
+    }
+    tempoScale_ = 1.0;
+
+    // Sync local slots_ mirror & apply channel mutes
+    slots_.clear();
+    for (int i = 0; i < engine_->song.systemLen; ++i) {
+      ChipSlotState slot;
+      slot.sysId = static_cast<int>(DivEngine::systemToFileFur(engine_->song.system[i]));
+      slot.vol = engine_->song.systemVol[i];
+      slot.pan = engine_->song.systemPan[i];
+      slot.tuningHz = engine_->song.tuning;
+      slots_.push_back(slot);
+    }
+    applyChannelMutesToEngine();
+    return true;
   }
 
   bool loadSong(uintptr_t dataPtr, int byteLength) {
-    if (!initialized_ || dataPtr == 0 || byteLength <= 0) return false;
-    const uint8_t* raw = reinterpret_cast<const uint8_t*>(dataPtr);
-    unsigned char* copy = static_cast<unsigned char*>(std::malloc(static_cast<size_t>(byteLength)));
-    if (!copy) return false;
-    std::memcpy(copy, raw, static_cast<size_t>(byteLength));
-    bool ok = engine_->load(copy, static_cast<size_t>(byteLength));
-    if (ok) {
-      engine_->play();
-    }
-    return ok;
+    return loadSongWithHint(dataPtr, byteLength, "");
   }
 
   void play() {
-    if (initialized_) engine_->play();
+    if (!initialized_) return;
+    if (engine_->isPlaying()) return;
+    engine_->play();
   }
 
   void stop() {
-    if (initialized_) engine_->stop();
+    if (!initialized_) return;
+    engine_->stop();
+  }
+
+  void setTempoScale(double scale) {
+    if (!initialized_ || !engine_->curSubSong) return;
+    tempoScale_ = std::clamp(scale, 0.2, 4.0);
+    short scaledN = static_cast<short>(std::clamp<long>(std::llround(static_cast<double>(baseVirtualTempoN_) * tempoScale_), 1L, 1000L));
+    engine_->curSubSong->virtualTempoN = scaledN;
+    engine_->curSubSong->virtualTempoD = baseVirtualTempoD_;
+    engine_->virtualTempoChanged();
+  }
+
+  void seekToRatio(double ratio) {
+    if (!initialized_ || !engine_->curSubSong) return;
+    double r = std::clamp(ratio, 0.0, 0.999);
+    int ordersLen = std::max(1, engine_->curSubSong->ordersLen);
+    int patLen = std::max(1, engine_->curSubSong->patLen);
+
+    double totalSec = engine_->curSubSong->ts.totalTime.toDouble();
+    int targetOrder = 0;
+    int targetRow = 0;
+
+    if (totalSec > 0.05) {
+      double targetSec = totalSec * r;
+      double bestDiff = 1e12;
+      for (int ord = 0; ord < ordersLen; ++ord) {
+        for (int row = 0; row < patLen; ++row) {
+          TimeMicros tm = engine_->curSubSong->ts.getTimes(ord, row);
+          if (tm.seconds < 0) continue;
+          double tSec = tm.toDouble();
+          double diff = std::fabs(tSec - targetSec);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            targetOrder = ord;
+            targetRow = row;
+          }
+        }
+      }
+    } else {
+      targetOrder = std::clamp(static_cast<int>(std::floor(r * ordersLen)), 0, ordersLen - 1);
+      double ordFrac = (r * ordersLen) - targetOrder;
+      targetRow = std::clamp(static_cast<int>(std::floor(ordFrac * patLen)), 0, patLen - 1);
+    }
+
+    bool wasRunning = engine_->isPlaying();
+    engine_->stop();
+    engine_->setOrder(static_cast<unsigned char>(targetOrder));
+    if (wasRunning) {
+      engine_->playToRow(targetRow);
+    }
+  }
+
+  val getPlaybackProgress() {
+    val obj = val::object();
+    if (!initialized_ || !engine_->curSubSong) {
+      obj.set("orderIdx", 0);
+      obj.set("rowIdx", 0);
+      obj.set("elapsedSeconds", 0.0);
+      obj.set("totalSeconds", 0.0);
+      obj.set("ratio", 0.0);
+      obj.set("isPlaying", false);
+      return obj;
+    }
+
+    int ord = static_cast<int>(engine_->getOrder());
+    int row = engine_->getRow();
+    TimeMicros curTime = engine_->getCurTime();
+    double elapsedSec = std::max(0.0, curTime.toDouble());
+    double totalSec = std::max(0.0, engine_->curSubSong->ts.totalTime.toDouble());
+    double ratio = 0.0;
+    if (totalSec > 0.05) {
+      ratio = std::clamp(std::fmod(elapsedSec, totalSec) / totalSec, 0.0, 1.0);
+    } else if (engine_->curSubSong->ordersLen > 0 && engine_->curSubSong->patLen > 0) {
+      double pos = static_cast<double>(ord) + (static_cast<double>(row) / static_cast<double>(engine_->curSubSong->patLen));
+      ratio = std::clamp(pos / static_cast<double>(engine_->curSubSong->ordersLen), 0.0, 1.0);
+    }
+
+    obj.set("orderIdx", ord);
+    obj.set("rowIdx", row);
+    obj.set("elapsedSeconds", elapsedSec);
+    obj.set("totalSeconds", totalSec);
+    obj.set("ratio", ratio);
+    obj.set("isPlaying", engine_->isPlaying());
+    return obj;
+  }
+
+  std::string getSongMetadata() {
+    if (!initialized_) return "{}";
+    std::ostringstream ss;
+    double totalSec = engine_->curSubSong ? engine_->curSubSong->ts.totalTime.toDouble() : 0.0;
+    float hz = engine_->curSubSong ? engine_->curSubSong->hz : 60.0f;
+    int speed1 = engine_->curSubSong ? static_cast<int>(engine_->curSubSong->speeds.val[0]) : 6;
+    int speed2 = (engine_->curSubSong && engine_->curSubSong->speeds.len > 1)
+      ? static_cast<int>(engine_->curSubSong->speeds.val[1])
+      : speed1;
+    int vtN = engine_->curSubSong ? static_cast<int>(engine_->curSubSong->virtualTempoN) : 150;
+    int vtD = engine_->curSubSong ? static_cast<int>(engine_->curSubSong->virtualTempoD) : 150;
+    double avgSpeed = std::max(1.0, (static_cast<double>(speed1) + static_cast<double>(speed2)) * 0.5);
+    double bpm = ((24.0 * static_cast<double>(hz)) / (4.0 * avgSpeed)) * (static_cast<double>(vtN) / std::max(1.0, static_cast<double>(vtD)));
+    if (bpm < 30.0 || bpm > 480.0 || !std::isfinite(bpm)) bpm = 125.0;
+
+    int ordersLen = engine_->curSubSong ? engine_->curSubSong->ordersLen : 1;
+    int patLen = engine_->curSubSong ? engine_->curSubSong->patLen : 64;
+
+    ss << "{";
+    ss << "\"title\":\"" << jsonEscape(engine_->song.name) << "\",";
+    ss << "\"author\":\"" << jsonEscape(engine_->song.author) << "\",";
+    ss << "\"systemName\":\"" << jsonEscape(engine_->song.systemName) << "\",";
+    ss << "\"hz\":" << hz << ",";
+    ss << "\"speed1\":" << speed1 << ",";
+    ss << "\"speed2\":" << speed2 << ",";
+    ss << "\"bpm\":" << std::llround(bpm) << ",";
+    ss << "\"ordersLen\":" << ordersLen << ",";
+    ss << "\"patLen\":" << patLen << ",";
+    ss << "\"channelsCount\":" << engine_->song.chans << ",";
+    ss << "\"totalSeconds\":" << totalSec << ",";
+    ss << "\"systems\":[";
+    for (int i = 0; i < engine_->song.systemLen; ++i) {
+      DivSystem sys = engine_->song.system[i];
+      const char* sName = engine_->getSystemName(sys);
+      unsigned short furId = DivEngine::systemToFileFur(sys);
+      int chCount = engine_->getChannelCount(sys);
+      if (i > 0) ss << ",";
+      ss << "{";
+      ss << "\"sysId\":" << static_cast<int>(furId) << ",";
+      ss << "\"divSystem\":" << static_cast<int>(sys) << ",";
+      ss << "\"name\":\"" << jsonEscape(sName ? sName : "System") << "\",";
+      ss << "\"channels\":" << chCount << ",";
+      ss << "\"vol\":" << engine_->song.systemVol[i] << ",";
+      ss << "\"pan\":" << engine_->song.systemPan[i];
+      ss << "}";
+    }
+    ss << "]}";
+    return ss.str();
+  }
+
+  std::string getSongPatternsJson() {
+    if (!initialized_ || !engine_->curSubSong) return "{}";
+    DivSubSong* sub = engine_->curSubSong;
+    int chCount = std::clamp(engine_->song.chans, 1, 48);
+    int ordersCount = std::clamp(sub->ordersLen, 1, 128);
+    int rowsPerPat = std::clamp(sub->patLen, 1, 256);
+
+    std::ostringstream ss;
+    ss << "{";
+    ss << "\"channelsCount\":" << chCount << ",";
+    ss << "\"rowsPerPat\":" << rowsPerPat << ",";
+    ss << "\"channelNames\":[";
+    for (int ch = 0; ch < chCount; ++ch) {
+      if (ch > 0) ss << ",";
+      const char* cname = engine_->getChannelName(ch);
+      ss << "\"" << jsonEscape(cname ? cname : ("Ch " + std::to_string(ch + 1))) << "\"";
+    }
+    ss << "],";
+    ss << "\"orders\":[";
+    for (int ord = 0; ord < ordersCount; ++ord) {
+      if (ord > 0) ss << ",";
+      ss << "[";
+      for (int row = 0; row < rowsPerPat; ++row) {
+        if (row > 0) ss << ",";
+        ss << "[";
+        for (int ch = 0; ch < chCount; ++ch) {
+          if (ch > 0) ss << ",";
+          unsigned char patIdx = sub->orders.ord[ch][ord];
+          DivPattern* pat = sub->pat[ch].getPattern(patIdx, false);
+          int noteVal = pat ? pat->newData[row][DIV_PAT_NOTE] : -1;
+          int insVal = pat ? pat->newData[row][DIV_PAT_INS] : -1;
+          int volVal = pat ? pat->newData[row][DIV_PAT_VOL] : -1;
+
+          std::string noteStr = "---";
+          int midiNote = -1;
+          if (noteVal == DIV_NOTE_OFF) {
+            noteStr = "OFF";
+          } else if (noteVal == DIV_NOTE_REL) {
+            noteStr = "===";
+          } else if (noteVal == DIV_MACRO_REL) {
+            noteStr = "~~~";
+          } else if (noteVal >= 0 && noteVal < 240) {
+            noteStr = formatFurnaceNote(noteVal);
+            midiNote = std::clamp(noteVal - 48, 0, 127);
+          }
+
+          char instStr[8] = "..";
+          if (insVal >= 0 && insVal <= 255) {
+            std::snprintf(instStr, sizeof(instStr), "%02X", insVal & 0xff);
+          }
+
+          char volStr[8] = "..";
+          if (volVal >= 0) {
+            int maxV = std::max(1, engine_->getMaxVolumeChan(ch));
+            int scaled = std::clamp(static_cast<int>(std::llround((static_cast<double>(volVal) / static_cast<double>(maxV)) * 99.0)), 0, 99);
+            std::snprintf(volStr, sizeof(volStr), "%02d", scaled);
+          }
+
+          std::string fxStr = "...";
+          int effCols = std::clamp<int>(sub->pat[ch].effectCols, 1, 8);
+          for (int k = 0; k < effCols; ++k) {
+            int fx = pat ? pat->newData[row][DIV_PAT_FX(k)] : -1;
+            int fv = pat ? pat->newData[row][DIV_PAT_FXVAL(k)] : -1;
+            if (fx >= 0) {
+              char fxBuf[12];
+              std::snprintf(fxBuf, sizeof(fxBuf), "%02X%02X", fx & 0xff, std::max(0, fv) & 0xff);
+              fxStr = fxBuf;
+              break;
+            }
+          }
+
+          ss << "{\"n\":\"" << noteStr << "\",\"m\":" << midiNote
+             << ",\"i\":\"" << instStr << "\",\"v\":\"" << volStr
+             << "\",\"fx\":\"" << fxStr << "\"}";
+        }
+        ss << "]";
+      }
+      ss << "]";
+    }
+    ss << "]}";
+    return ss.str();
+  }
+
+  val getChannelNoteStates(int limit) {
+    val arr = val::array();
+    if (!initialized_) return arr;
+    int cap = std::clamp(limit, 1, std::min(DIV_MAX_CHANS, std::max(1, engine_->song.chans)));
+    for (int ch = 0; ch < cap; ++ch) {
+      val item = val::object();
+      DivChannelState* chState = engine_->getChanState(ch);
+      SharedChannel* dState = engine_->getDispatchChanState(ch);
+
+      bool active = false;
+      double fracMidi = -1.0;
+      double curHz = 0.0;
+
+      if (dState) {
+        active = dState->active && !channelMutes_[static_cast<size_t>(ch)];
+        if (active) {
+          if (engine_->song.compatFlags.linearPitch) {
+            int nbase = dState->fixedArp
+              ? ((dState->baseNoteOverride << 7) + dState->pitch + dState->pitch2)
+              : (dState->baseFreq + (dState->arpOff << 7) + dState->pitch + dState->pitch2);
+            double furnaceNote = static_cast<double>(nbase) / 128.0;
+            fracMidi = furnaceNote - 48.0;
+          } else if (dState->note >= 0 && dState->note < 240) {
+            fracMidi = static_cast<double>(dState->note) - 48.0 + static_cast<double>(dState->pitch) / 64.0;
+          }
+        }
+      } else if (chState && chState->note >= 0 && chState->note < 240) {
+        active = !chState->keyOff && !channelMutes_[static_cast<size_t>(ch)];
+        fracMidi = static_cast<double>(chState->note) - 48.0;
+      }
+
+      if (active && std::isfinite(fracMidi) && fracMidi >= 0.0 && fracMidi <= 127.0) {
+        curHz = 440.0 * std::pow(2.0, (fracMidi - 69.0) / 12.0);
+      } else {
+        active = false;
+        fracMidi = -1.0;
+        curHz = 0.0;
+      }
+
+      int chType = engine_->getChannelType(ch);
+      DivSystem sys = engine_->song.sysOfChan[ch];
+      int chipKind = mapChanDefToChipKind(chType, sys);
+
+      item.set("active", active);
+      item.set("chipKind", chipKind);
+      item.set("midiNote", fracMidi >= 0.0 ? fracMidi : -1.0);
+      item.set("curHz", curHz);
+      item.set("muted", static_cast<bool>(channelMutes_[static_cast<size_t>(ch)]));
+      arr.set(ch, item);
+    }
+    return arr;
+  }
+
+  void setChannelMute(int channel, bool isMuted) {
+    if (channel < 0 || channel >= DIV_MAX_CHANS) return;
+    channelMutes_[static_cast<size_t>(channel)] = isMuted;
+    if (initialized_ && channel < engine_->song.chans) {
+      engine_->muteChannel(channel, isMuted);
+    }
+  }
+
+  void syncChannelMutes(val flagsArray) {
+    int len = flagsArray["length"].as<int>();
+    int cap = std::min(len, static_cast<int>(DIV_MAX_CHANS));
+    for (int i = 0; i < cap; ++i) {
+      channelMutes_[static_cast<size_t>(i)] = flagsArray[i].as<bool>();
+    }
+    if (initialized_) {
+      applyChannelMutesToEngine();
+    }
   }
 
   void clearSystems() {
@@ -132,79 +532,120 @@ public:
     slot.clockHz = clockHz;
     slot.tuningHz = tuningHz > 100.0f ? tuningHz : 440.0f;
     slots_.push_back(slot);
-    if (initialized_) applyAllSystems();
+    if (initialized_) {
+      applyAllSystems();
+    }
     return static_cast<int>(slots_.size()) - 1;
   }
 
   bool removeSystem(int slotIndex) {
     if (slotIndex < 0 || slotIndex >= static_cast<int>(slots_.size())) return false;
     slots_.erase(slots_.begin() + slotIndex);
-    if (initialized_) applyAllSystems();
+    if (initialized_) {
+      applyAllSystems();
+    }
     return true;
   }
 
   void setCore(int slotIndex, const std::string& coreName) {
     if (slotIndex < 0 || slotIndex >= static_cast<int>(slots_.size())) return;
-    // Map friendly core names ("nuked", "ymfm", "residfp", "resid", "nsfplay", "sameboy")
-    int coreIdx = 0;
-    if (coreName == "nuked" || coreName == "residfp" || coreName == "nsfplay" || coreName == "sameboy") {
-      coreIdx = 1;
+    std::string lower = coreName;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+
+    bool useYmfm = lower.find("ymfm") != std::string::npos;
+    bool useNuked = lower.find("nuked") != std::string::npos;
+    bool useResidFp = lower.find("residfp") != std::string::npos;
+    bool useNsfPlay = lower.find("nsfplay") != std::string::npos;
+    bool useAsap = lower.find("asap") != std::string::npos;
+
+    if (useYmfm) {
+      engine_->setConf("ym2612Core", 1);
+      engine_->setConf("opl3Core", 1);
+    } else if (useNuked) {
+      engine_->setConf("ym2612Core", 0);
+      engine_->setConf("opl3Core", 0);
     }
-    slots_[slotIndex].coreIndex = coreIdx;
-    if (initialized_) applyAllSystems();
+    if (useResidFp) {
+      engine_->setConf("c64Core", 0);
+    } else if (lower.find("resid") != std::string::npos) {
+      engine_->setConf("c64Core", 1);
+    }
+    if (useNsfPlay) {
+      engine_->setConf("nesCore", 1);
+    } else if (lower.find("punes") != std::string::npos) {
+      engine_->setConf("nesCore", 0);
+    }
+    if (useAsap) {
+      engine_->setConf("pokeyCore", 0);
+    } else if (lower.find("mzpokey") != std::string::npos) {
+      engine_->setConf("pokeyCore", 1);
+    }
+
+    slots_[static_cast<size_t>(slotIndex)].coreIndex = (useYmfm || useNsfPlay || useResidFp) ? 1 : 0;
+    if (initialized_ && !hasSongLoaded_) {
+      applyAllSystems();
+    }
   }
 
   void setClock(int slotIndex, double clockHz) {
     if (slotIndex < 0 || slotIndex >= static_cast<int>(slots_.size())) return;
-    slots_[slotIndex].clockHz = clockHz;
-    if (initialized_) applyAllSystems();
+    slots_[static_cast<size_t>(slotIndex)].clockHz = clockHz;
+    if (initialized_ && slotIndex < engine_->song.systemLen) {
+      int sel = (clockHz < 3560000.0 || (clockHz > 7590000.0 && clockHz < 7620000.0) || (clockHz > 1600000.0 && clockHz < 1680000.0)) ? 1 : 0;
+      engine_->song.systemFlags[slotIndex].set("clockSel", sel);
+      engine_->updateSysFlags(slotIndex, false, false);
+    }
   }
 
   void setTuning(int slotIndex, float tuningHz) {
     if (slotIndex < 0 || slotIndex >= static_cast<int>(slots_.size())) return;
-    slots_[slotIndex].tuningHz = tuningHz;
+    slots_[static_cast<size_t>(slotIndex)].tuningHz = tuningHz > 100.0f ? tuningHz : 440.0f;
     if (initialized_) {
-      engine_->song.tuning = tuningHz;
+      engine_->song.tuning = slots_[static_cast<size_t>(slotIndex)].tuningHz;
     }
   }
 
   void setChipMix(int slotIndex, float vol, float pan, bool mute, bool solo) {
     if (slotIndex < 0 || slotIndex >= static_cast<int>(slots_.size())) return;
-    slots_[slotIndex].vol = std::clamp(vol, 0.0f, 2.0f);
-    slots_[slotIndex].pan = std::clamp(pan, -1.0f, 1.0f);
-    slots_[slotIndex].mute = mute;
-    slots_[slotIndex].solo = solo;
+    slots_[static_cast<size_t>(slotIndex)].vol = std::clamp(vol, 0.0f, 2.0f);
+    slots_[static_cast<size_t>(slotIndex)].pan = std::clamp(pan, -1.0f, 1.0f);
+    slots_[static_cast<size_t>(slotIndex)].mute = mute;
+    slots_[static_cast<size_t>(slotIndex)].solo = solo;
     if (initialized_ && slotIndex < engine_->song.systemLen) {
       bool anySolo = false;
       for (const auto& s : slots_) {
         if (s.solo) { anySolo = true; break; }
       }
       for (size_t i = 0; i < slots_.size() && i < static_cast<size_t>(engine_->song.systemLen); ++i) {
-        bool muted = slots_[i].mute || (anySolo && !slots_[i].solo);
-        engine_->song.systemVol[i] = muted ? 0.0f : slots_[i].vol;
+        bool isMuted = slots_[i].mute || (anySolo && !slots_[i].solo);
+        engine_->song.systemVol[i] = isMuted ? 0.0f : slots_[i].vol;
         engine_->song.systemPan[i] = slots_[i].pan;
       }
     }
   }
 
-  void noteOn(int channel, int note, int velocity, int instIndex) {
+  void noteOn(int channel, int midiNote, int velocity, int instIndex) {
     if (!initialized_) return;
-    int ch = std::clamp(channel, 0, std::max(0, engine_->getTotalChannelCount() - 1));
-    int n = std::clamp(note, 0, 127);
+    int maxCh = std::max(0, engine_->getTotalChannelCount() - 1);
+    int ch = std::clamp(channel, 0, maxCh);
+    // Aria sends MIDI note (60 = C-4); Furnace expects 108 = C-4 (60 = C-0)
+    int furnaceNote = std::clamp(midiNote + 48, 0, 179);
     int vel = std::clamp(velocity, 1, 127);
-    engine_->noteOn(ch, instIndex, n, vel);
+    int ins = std::max(-1, instIndex);
+    engine_->noteOn(ch, ins, furnaceNote, vel);
   }
 
   void noteOff(int channel) {
     if (!initialized_) return;
-    int ch = std::clamp(channel, 0, std::max(0, engine_->getTotalChannelCount() - 1));
+    int maxCh = std::max(0, engine_->getTotalChannelCount() - 1);
+    int ch = std::clamp(channel, 0, maxCh);
     engine_->noteOff(ch);
   }
 
   void setEffect(int channel, int effectId, int effectVal) {
     if (!initialized_) return;
-    int ch = std::clamp(channel, 0, std::max(0, engine_->getTotalChannelCount() - 1));
-    engine_->dispatchCmd(DivCommand(DIV_CMD_HINT_VOLUME, ch));
+    int maxCh = std::max(0, engine_->getTotalChannelCount() - 1);
+    int ch = std::clamp(channel, 0, maxCh);
     switch (effectId) {
       case 0x00: engine_->dispatchCmd(DivCommand(DIV_CMD_HINT_ARPEGGIO, ch, (effectVal >> 4) & 0x0f, effectVal & 0x0f)); break;
       case 0x01: engine_->dispatchCmd(DivCommand(DIV_CMD_NOTE_PORTA, ch, effectVal, 1)); break;
@@ -228,7 +669,7 @@ public:
     DivInstrument* ins = ensureInstrument(instIndex);
     if (!ins) return false;
     SafeReader reader(reinterpret_cast<const void*>(dataPtr), static_cast<size_t>(byteLength));
-    return ins->readInsData(reader, DIV_VERSION_FUI) == DIV_DATA_SUCCESS;
+    return ins->readInsData(reader, DIV_ENGINE_VERSION, &engine_->song) == DIV_DATA_SUCCESS;
   }
 
   void setFMGlobal(int instIndex, int alg, int fb, int fms, int ams, bool is2Op) {
@@ -274,6 +715,7 @@ public:
     while (static_cast<int>(engine_->song.wave.size()) <= waveId) {
       engine_->song.wave.push_back(new DivWavetable());
     }
+    engine_->song.waveLen = static_cast<int>(engine_->song.wave.size());
     DivWavetable* wave = engine_->song.wave[static_cast<size_t>(waveId)];
     wave->len = w;
     wave->max = h;
@@ -285,20 +727,24 @@ public:
     return true;
   }
 
+  void clearSamples() {
+    if (!initialized_) return;
+    engine_->synchronized([this]() {
+      engine_->song.clearSamples();
+    });
+  }
+
   bool uploadSample(int sampleId, int rate, int bitDepth, int loopStart, int loopEnd, uintptr_t pcmPtr, int numFrames) {
     if (!initialized_ || sampleId < 0 || sampleId >= 256 || pcmPtr == 0 || numFrames <= 0) return false;
     while (static_cast<int>(engine_->song.sample.size()) <= sampleId) {
       engine_->song.sample.push_back(new DivSample());
     }
+    engine_->song.sampleLen = static_cast<int>(engine_->song.sample.size());
     DivSample* smp = engine_->song.sample[static_cast<size_t>(sampleId)];
-    DivSampleDepth depth = DIV_SAMPLE_DEPTH_16BIT;
-    if (bitDepth == 8) depth = DIV_SAMPLE_DEPTH_8BIT;
-    else if (bitDepth == 4) depth = DIV_SAMPLE_DEPTH_BRR;
-    else if (bitDepth == 1) depth = DIV_SAMPLE_DEPTH_NES_DPCM;
-    smp->depth = depth;
-    smp->rate = std::max(1000, rate);
-    smp->centerRate = smp->rate;
-    smp->init(static_cast<unsigned int>(numFrames));
+    smp->depth = DIV_SAMPLE_DEPTH_16BIT;
+    smp->centerRate = std::max(1000, rate);
+    smp->legacyRate = smp->centerRate;
+    smp->init(numFrames);
     if (smp->data16) {
       const int16_t* src = reinterpret_cast<const int16_t*>(pcmPtr);
       std::memcpy(smp->data16, src, static_cast<size_t>(numFrames) * sizeof(int16_t));
@@ -306,8 +752,25 @@ public:
     smp->loop = loopEnd > loopStart && loopStart >= 0;
     smp->loopStart = std::max(0, loopStart);
     smp->loopEnd = std::clamp(loopEnd, 0, numFrames);
-    engine_->renderSamples(sampleId);
+    engine_->renderSamplesP(sampleId);
     return true;
+  }
+
+  void clearAllMacros() {
+    if (!initialized_) return;
+    for (DivInstrument* ins : engine_->song.ins) {
+      if (!ins) continue;
+      ins->std.volMacro.len = 0;
+      ins->std.arpMacro.len = 0;
+      ins->std.dutyMacro.len = 0;
+      ins->std.waveMacro.len = 0;
+      ins->std.pitchMacro.len = 0;
+      ins->std.panLMacro.len = 0;
+      ins->std.phaseResetMacro.len = 0;
+      ins->std.ex1Macro.len = 0;
+      ins->std.ex2Macro.len = 0;
+      ins->std.ex3Macro.len = 0;
+    }
   }
 
   void setMacro(
@@ -323,8 +786,8 @@ public:
     if (!macro) return;
     macro->len = static_cast<unsigned char>(safeLen);
     macro->speed = static_cast<unsigned char>(std::clamp(speed, 1, 255));
-    macro->loop = static_cast<unsigned char>(std::clamp(loopPos, -1, safeLen - 1));
-    macro->rel = static_cast<unsigned char>(std::clamp(relPos, -1, safeLen - 1));
+    macro->loop = (loopPos >= 0 && loopPos < safeLen) ? static_cast<unsigned char>(loopPos) : 255;
+    macro->rel = (relPos >= 0 && relPos < safeLen) ? static_cast<unsigned char>(relPos) : 255;
     macro->mode = static_cast<unsigned char>(mode);
     for (int i = 0; i < safeLen; ++i) {
       macro->val[i] = vals[i];
@@ -346,8 +809,8 @@ public:
     ins->c64.pulseOn = (waveMask & 4) != 0;
     ins->c64.noiseOn = (waveMask & 8) != 0;
     ins->c64.duty = std::clamp(pw, 0, 4095);
-    ins->c64.ringMod = ringMod;
-    ins->c64.oscSync = hardSync;
+    ins->c64.ringMod = static_cast<unsigned char>(ringMod ? 1 : 0);
+    ins->c64.oscSync = static_cast<unsigned char>(hardSync ? 1 : 0);
   }
 
   void setPSGParams(int instIndex, int duty, int lfsrMode, int noiseFreq) {
@@ -374,16 +837,42 @@ public:
   int getChannelScope(int channel, uintptr_t outPtr, int frames) {
     if (!initialized_ || outPtr == 0 || frames <= 0) return 0;
     float* out = reinterpret_cast<float*>(outPtr);
-    DivDispatchOscBuffer* oscBuf = engine_->getOscBuffer(channel);
-    if (!oscBuf) {
+    if (channel < 0 || channel >= engine_->song.chans || channelMutes_[static_cast<size_t>(channel)]) {
       std::memset(out, 0, static_cast<size_t>(frames) * sizeof(float));
       return 0;
     }
-    int avail = std::min(frames, static_cast<int>(oscBuf->readNeedle));
-    for (int i = 0; i < frames; ++i) {
-      out[i] = static_cast<float>(oscBuf->data[(oscBuf->needle - frames + i) & 0xffff]) / 32768.0f;
+
+    DivDispatchOscBuffer* oscBuf = engine_->getOscBuffer(channel);
+    if (!oscBuf || oscBuf->needle == 0) {
+      std::memset(out, 0, static_cast<size_t>(frames) * sizeof(float));
+      return 0;
     }
-    return avail;
+
+    // needle is 16.16 fixed point into 65536-sample ring buffer; -1 holds previous sample
+    const unsigned short needlePos = static_cast<unsigned short>(oscBuf->needle >> 16);
+    short lastSample = 0;
+
+    // Warm up lastSample from slightly earlier in ring if starting inside a hold run
+    for (int w = 64; w > 0; --w) {
+      unsigned short idx = static_cast<unsigned short>(needlePos - frames - w);
+      short raw = oscBuf->data[idx];
+      if (raw != -1) {
+        lastSample = raw;
+      }
+    }
+
+    int nonZero = 0;
+    for (int i = 0; i < frames; ++i) {
+      unsigned short idx = static_cast<unsigned short>(needlePos - frames + i);
+      short raw = oscBuf->data[idx];
+      if (raw != -1) {
+        lastSample = (raw == static_cast<short>(0xfffe)) ? -1 : raw;
+      }
+      float f = static_cast<float>(lastSample) / 32768.0f;
+      if (f != 0.0f) ++nonZero;
+      out[i] = f;
+    }
+    return nonZero > 0 ? frames : 0;
   }
 
   int getTotalChannelCount() const {
@@ -399,21 +888,55 @@ public:
   }
 
 private:
+  DivSystem resolveSystemId(int rawId) {
+    if (rawId <= 0) return DIV_SYSTEM_YM2612;
+    DivSystem mapped = DivEngine::systemFromFileFur(static_cast<unsigned short>(rawId));
+    if (mapped != DIV_SYSTEM_NULL) return mapped;
+    if (rawId < DIV_SYSTEM_MAX) {
+      DivSystem direct = static_cast<DivSystem>(rawId);
+      if (DivEngine::getSystemDef(direct) != nullptr) return direct;
+    }
+    return DIV_SYSTEM_YM2612;
+  }
+
+  void applyChannelMutesToEngine() {
+    if (!initialized_) return;
+    int chCount = std::min(engine_->song.chans, static_cast<int>(DIV_MAX_CHANS));
+    for (int ch = 0; ch < chCount; ++ch) {
+      engine_->muteChannel(ch, channelMutes_[static_cast<size_t>(ch)]);
+    }
+  }
+
   void applyAllSystems() {
+    if (!initialized_) return;
     if (slots_.empty()) {
       ChipSlotState def;
       slots_.push_back(def);
     }
-    engine_->synchronized([this]() {
-      const int count = std::min(static_cast<int>(slots_.size()), DIV_MAX_CHIPS);
-      engine_->song.systemLen = static_cast<unsigned char>(count);
-      for (int i = 0; i < count; ++i) {
-        engine_->song.system[i] = static_cast<DivSystem>(slots_[static_cast<size_t>(i)].sysId);
-        engine_->song.systemVol[i] = slots_[static_cast<size_t>(i)].mute ? 0.0f : slots_[static_cast<size_t>(i)].vol;
-        engine_->song.systemPan[i] = slots_[static_cast<size_t>(i)].pan;
-      }
-      engine_->changeSongP(0);
-    });
+
+    bool wasPlaying = engine_->isPlaying();
+    if (wasPlaying) engine_->stop();
+
+    engine_->quitDispatch();
+    const int count = std::min(static_cast<int>(slots_.size()), DIV_MAX_CHIPS);
+    engine_->song.systemLen = static_cast<unsigned char>(count);
+    for (int i = 0; i < count; ++i) {
+      DivSystem sys = resolveSystemId(slots_[static_cast<size_t>(i)].sysId);
+      engine_->song.system[i] = sys;
+      engine_->song.systemChans[i] = static_cast<unsigned short>(std::max(1, engine_->getChannelCount(sys)));
+      engine_->song.systemVol[i] = slots_[static_cast<size_t>(i)].mute ? 0.0f : slots_[static_cast<size_t>(i)].vol;
+      engine_->song.systemPan[i] = slots_[static_cast<size_t>(i)].pan;
+      engine_->song.systemPanFR[i] = 0.0f;
+      engine_->song.systemFlags[i].clear();
+    }
+    engine_->song.tuning = slots_[0].tuningHz > 100.0f ? slots_[0].tuningHz : 440.0f;
+    engine_->song.initDefaultSystemChans();
+    engine_->song.recalcChans();
+    engine_->changeSongP(0);
+    engine_->initDispatch();
+    engine_->renderSamplesP();
+    engine_->syncReset();
+    applyChannelMutesToEngine();
   }
 
   DivInstrument* ensureInstrument(int instIndex) {
@@ -421,6 +944,7 @@ private:
     while (static_cast<int>(engine_->song.ins.size()) <= instIndex) {
       engine_->song.ins.push_back(new DivInstrument());
     }
+    engine_->song.insLen = static_cast<int>(engine_->song.ins.size());
     return engine_->song.ins[static_cast<size_t>(instIndex)];
   }
 
@@ -454,42 +978,36 @@ private:
 
   std::unique_ptr<DivEngine> engine_;
   bool initialized_ = false;
+  bool hasSongLoaded_ = false;
   double sampleRate_ = 44100.0;
   int bufferFrames_ = 1024;
+  short baseVirtualTempoN_ = 150;
+  short baseVirtualTempoD_ = 150;
+  double tempoScale_ = 1.0;
   std::vector<ChipSlotState> slots_;
-  std::vector<float> renderL_;
-  std::vector<float> renderR_;
+  std::vector<bool> channelMutes_;
 };
 
 } // namespace aria
 
 EMSCRIPTEN_BINDINGS(aria_furnace_bridge) {
-  enum_<aria::AriaSystemId>("DivSystem")
-    .value("YM2612", aria::AriaSystemId::YM2612)
-    .value("YM2612_EXT", aria::AriaSystemId::YM2612_EXT)
-    .value("SMS", aria::AriaSystemId::SMS)
-    .value("NES", aria::AriaSystemId::NES)
-    .value("VRC6", aria::AriaSystemId::VRC6)
-    .value("FDS", aria::AriaSystemId::FDS)
-    .value("N163", aria::AriaSystemId::N163)
-    .value("GB", aria::AriaSystemId::GB)
-    .value("SNES", aria::AriaSystemId::SNES)
-    .value("C64_6581", aria::AriaSystemId::C64_6581)
-    .value("C64_8580", aria::AriaSystemId::C64_8580)
-    .value("PCE", aria::AriaSystemId::PCE)
-    .value("YM2151", aria::AriaSystemId::YM2151)
-    .value("OPL3", aria::AriaSystemId::OPL3)
-    .value("AY8910", aria::AriaSystemId::AY8910)
-    .value("POKEY", aria::AriaSystemId::POKEY)
-    .value("SCC", aria::AriaSystemId::SCC);
-
   class_<aria::AriaFurnaceEngine>("AriaFurnaceEngine")
     .constructor<>()
     .function("init", &aria::AriaFurnaceEngine::init)
+    .function("setSampleRate", &aria::AriaFurnaceEngine::setSampleRate)
     .function("reset", &aria::AriaFurnaceEngine::reset)
     .function("loadSong", &aria::AriaFurnaceEngine::loadSong)
+    .function("loadSongWithHint", &aria::AriaFurnaceEngine::loadSongWithHint)
     .function("play", &aria::AriaFurnaceEngine::play)
     .function("stop", &aria::AriaFurnaceEngine::stop)
+    .function("setTempoScale", &aria::AriaFurnaceEngine::setTempoScale)
+    .function("seekToRatio", &aria::AriaFurnaceEngine::seekToRatio)
+    .function("getPlaybackProgress", &aria::AriaFurnaceEngine::getPlaybackProgress)
+    .function("getSongMetadata", &aria::AriaFurnaceEngine::getSongMetadata)
+    .function("getSongPatternsJson", &aria::AriaFurnaceEngine::getSongPatternsJson)
+    .function("getChannelNoteStates", &aria::AriaFurnaceEngine::getChannelNoteStates)
+    .function("setChannelMute", &aria::AriaFurnaceEngine::setChannelMute)
+    .function("syncChannelMutes", &aria::AriaFurnaceEngine::syncChannelMutes)
     .function("clearSystems", &aria::AriaFurnaceEngine::clearSystems)
     .function("addSystem", &aria::AriaFurnaceEngine::addSystem)
     .function("removeSystem", &aria::AriaFurnaceEngine::removeSystem)
@@ -504,7 +1022,9 @@ EMSCRIPTEN_BINDINGS(aria_furnace_bridge) {
     .function("setFMGlobal", &aria::AriaFurnaceEngine::setFMGlobal)
     .function("setFMOperator", &aria::AriaFurnaceEngine::setFMOperator)
     .function("uploadWavetable", &aria::AriaFurnaceEngine::uploadWavetable)
+    .function("clearSamples", &aria::AriaFurnaceEngine::clearSamples)
     .function("uploadSample", &aria::AriaFurnaceEngine::uploadSample)
+    .function("clearAllMacros", &aria::AriaFurnaceEngine::clearAllMacros)
     .function("setMacro", &aria::AriaFurnaceEngine::setMacro)
     .function("setSIDParams", &aria::AriaFurnaceEngine::setSIDParams)
     .function("setPSGParams", &aria::AriaFurnaceEngine::setPSGParams)

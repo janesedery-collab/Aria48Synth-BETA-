@@ -14,13 +14,32 @@ class TinySynthBridgeEngine {
   private instance: any = null;
   private outputGain: GainNode | null = null;
   private enabled = true;
+  private playbackMuted = true;
   private ctx: AudioContext | null = null;
+
+  private updateGain() {
+    const audible = this.enabled && !this.playbackMuted;
+    if (this.outputGain && this.ctx) {
+      this.outputGain.gain.setValueAtTime(audible ? 0.55 : 0, this.ctx.currentTime);
+    }
+    if (!audible && this.instance) {
+      try {
+        this.instance.stopMIDI?.();
+      } catch {}
+      for (let ch = 0; ch < 16; ch++) {
+        try {
+          this.instance.setSustain?.(ch, 0);
+          this.instance.allSoundOff?.(ch);
+        } catch {}
+      }
+    }
+  }
 
   public init(ctx: AudioContext, destinationBus?: AudioNode): any {
     this.ctx = ctx;
     if (!this.outputGain) {
       this.outputGain = ctx.createGain();
-      this.outputGain.gain.setValueAtTime(this.enabled ? 0.55 : 0, ctx.currentTime);
+      this.outputGain.gain.setValueAtTime(this.enabled && !this.playbackMuted ? 0.55 : 0, ctx.currentTime);
     }
     if (destinationBus) {
       try { this.outputGain.disconnect(); } catch {}
@@ -63,22 +82,25 @@ class TinySynthBridgeEngine {
         this.outputGain.connect(destinationBus);
       }
     }
+    this.updateGain();
   }
 
   public setEnabled(enabled: boolean) {
     this.enabled = enabled;
-    if (this.outputGain && this.ctx) {
-      this.outputGain.gain.setValueAtTime(enabled ? 0.55 : 0, this.ctx.currentTime);
-    }
-    if (!enabled && this.instance) {
-      for (let ch = 0; ch < 16; ch++) {
-        try { this.instance.allSoundOff?.(ch); } catch {}
-      }
-    }
+    this.updateGain();
+  }
+
+  public setPlaybackMuted(muted: boolean) {
+    this.playbackMuted = muted;
+    this.updateGain();
+  }
+
+  public isAudible(): boolean {
+    return this.enabled && !this.playbackMuted;
   }
 
   public noteOn(channel16: number, midiNote: number, velocity: number, program?: number) {
-    if (!this.enabled || !this.instance) return;
+    if (!this.enabled || this.playbackMuted || !this.instance) return;
     const ch = Math.max(0, Math.min(15, channel16));
     if (program !== undefined) {
       this.instance.send([0xc0 | ch, program & 0x7f]);

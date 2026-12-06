@@ -24,6 +24,7 @@ import {
 import { WebScope, WebScopePreset, WEBSCOPE_PRESETS } from '../engines/webscopeOscilloscope';
 import { SpessaSynth } from '../engines/spressasynthLib';
 import { WorkletSynthBridge } from '../engines/workletSynthBridge';
+import { ImpulseTrackerBridge } from '../engines/ImpulseTrackerBridge';
 import {
   OfflineSongSnapshot,
   RenderedAudioData,
@@ -854,6 +855,7 @@ class VideoRecorderService {
           this.liveState.isPlaying ||
           isMidiPlaying() ||
           SpessaSynth.isMidiPlaying() ||
+          ImpulseTrackerBridge.getState().isPlaying ||
           WebScope.isDirectAudioPlaying() ||
           getDirectAudioProgress().playing;
         if (currentlyPlaying) {
@@ -1324,6 +1326,7 @@ class VideoRecorderService {
       this.liveState.isPlaying ||
       isMidiPlaying() ||
       SpessaSynth.isMidiPlaying() ||
+      ImpulseTrackerBridge.getState().isPlaying ||
       WebScope.isDirectAudioPlaying() ||
       getDirectAudioProgress().playing;
 

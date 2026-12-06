@@ -398,8 +398,13 @@ export function setSoundEnginesConfig(config: Partial<SoundEnginesConfig>) {
     impulseTracker: config.impulseTracker ?? activeEnginesConfig.impulseTracker,
   };
   
+  const isMidiFilePlaying =
+    isMidiPlayingInternal && isStandardMidiFileName(activeSequenceFileNameCache);
+  const allowTinyAudible =
+    activeEnginesConfig.tinySynth && (isMidiFilePlaying || tinySynthAuditionGateActive);
+
   if (tinySynthMasterGain && audioCtx) {
-    tinySynthMasterGain.gain.setValueAtTime(activeEnginesConfig.tinySynth ? 0.55 : 0, audioCtx.currentTime);
+    tinySynthMasterGain.gain.setValueAtTime(allowTinyAudible ? 0.55 : 0, audioCtx.currentTime);
   }
   if (syntheticMasterGain && audioCtx) {
     syntheticMasterGain.gain.setValueAtTime(activeEnginesConfig.syntheticOsc ? 0.35 : 0, audioCtx.currentTime);
@@ -414,8 +419,9 @@ export function setSoundEnginesConfig(config: Partial<SoundEnginesConfig>) {
   FurnaceBridge.setEngineEnabled(activeEnginesConfig.furnace);
   ImpulseTrackerBridge.setEngineEnabled(activeEnginesConfig.impulseTracker);
   TinySynthBridge.setEnabled(activeEnginesConfig.tinySynth);
+  TinySynthBridge.setPlaybackMuted(!allowTinyAudible);
   MasterAudioRouter.setEngineEnabled('FURNACE', activeEnginesConfig.furnace);
-  MasterAudioRouter.setEngineEnabled('TINYSYNTH', activeEnginesConfig.tinySynth);
+  MasterAudioRouter.setEngineEnabled('TINYSYNTH', allowTinyAudible);
   MasterAudioRouter.setEngineEnabled('SF2/SFE', activeEnginesConfig.spessaSynth || activeEnginesConfig.spessaSynthCore);
   MasterAudioRouter.setEngineEnabled('TINYRSID', activeEnginesConfig.tinyRSid);
   MasterAudioRouter.setEngineEnabled('SUNVOX', activeEnginesConfig.sunvox);
@@ -431,15 +437,18 @@ export function setSoundEnginesConfig(config: Partial<SoundEnginesConfig>) {
   if (!activeEnginesConfig.spessaSynthCore) {
     SpessaSynth.allNotesOff();
   }
-  if (!activeEnginesConfig.tinySynth && tinySynthInstance) {
+  if ((!activeEnginesConfig.tinySynth || !isMidiFilePlaying) && tinySynthInstance) {
     tinySynthParallelMode = false;
     try {
       tinySynthInstance.stopMIDI?.();
-      for (let ch = 0; ch < 16; ch++) tinySynthInstance.allSoundOff?.(ch);
+      for (let ch = 0; ch < 16; ch++) {
+        tinySynthInstance.setSustain?.(ch, 0);
+        tinySynthInstance.allSoundOff?.(ch);
+      }
     } catch(e) {}
   } else if (
     activeEnginesConfig.tinySynth &&
-    isMidiPlayingInternal &&
+    isMidiFilePlaying &&
     useWorkletSequencerActive &&
     !tinySynthParallelMode &&
     activeMidiBufferCache
@@ -528,15 +537,59 @@ function recordLiveChannelNoteOff(ch0to15: number, midiNote?: number) {
   if (idx !== -1) arr.splice(idx, 1);
 }
 
+let tinySynthAuditionGateActive = false;
+let tinySynthAuditionGateTimer: ReturnType<typeof setTimeout> | null = null;
+
+function isStandardMidiFileName(fileName?: string): boolean {
+  const lower = (fileName || '').toLowerCase().trim();
+  return lower.endsWith('.mid') || lower.endsWith('.midi');
+}
+
+function syncTinySynthAudioGate(forceAudition = false) {
+  const allowForMidiSong = isMidiPlayingInternal && isStandardMidiFileName(activeSequenceFileNameCache);
+  const allowAudible = activeEnginesConfig.tinySynth && (allowForMidiSong || forceAudition || tinySynthAuditionGateActive);
+  if (tinySynthMasterGain && audioCtx) {
+    tinySynthMasterGain.gain.setValueAtTime(allowAudible ? 0.55 : 0, audioCtx.currentTime);
+  }
+  TinySynthBridge.setEnabled(activeEnginesConfig.tinySynth);
+  TinySynthBridge.setPlaybackMuted(!allowAudible);
+  MasterAudioRouter.setEngineEnabled('TINYSYNTH', allowAudible);
+
+  if (!allowAudible && tinySynthInstance) {
+    tinySynthParallelMode = false;
+    try {
+      tinySynthInstance.stopMIDI?.();
+      for (let ch = 0; ch < 16; ch++) {
+        tinySynthInstance.setSustain?.(ch, 0);
+        tinySynthInstance.allSoundOff?.(ch);
+      }
+    } catch {}
+  }
+}
+
 export function getLiveEngineChannelNotes(maxChannels = 16): Array<string | null> {
   const count = Math.max(1, Math.min(16, Math.floor(maxChannels)));
   const out = new Array<string | null>(count).fill(null);
 
-  // 1. Furnace / FamiTracker WASM voices
+  // 1a. Impulse Tracker Mixer active channel voices (prioritized when an .IT song is loaded)
+  const itState = ImpulseTrackerBridge.getState();
+  if (activeEnginesConfig.impulseTracker && (itState.isLoaded || itState.isPlaying)) {
+    const itNotes = ImpulseTrackerBridge.getChannelNoteStates();
+    for (let ch = 0; ch < count && ch < itNotes.length; ch++) {
+      const itn = itNotes[ch];
+      if (!itn || itn.midiNote < 0 || ImpulseTrackerBridge.isChannelMuted(ch)) continue;
+      const fromHz = itn.freq > 0 ? frequencyToNoteName(itn.freq) : '---';
+      const fromMidi = midiNoteToName(itn.midiNote);
+      out[ch] = fromHz !== '---' ? fromHz : fromMidi !== '---' ? fromMidi : null;
+    }
+  }
+
+  // 1b. Furnace / FamiTracker WASM voices
   const furnaceState = FurnaceBridge.getState();
   if (furnaceState.engineEnabled && FurnaceBridge.isWasmReady()) {
     const furNotes = FurnaceBridge.getChannelNoteStates(count);
     for (let ch = 0; ch < count && ch < furNotes.length; ch++) {
+      if (out[ch]) continue;
       const fn = furNotes[ch];
       if (!fn || fn.muted || !fn.active) continue;
       if (fn.chipKind === 4) {
@@ -550,20 +603,6 @@ export function getLiveEngineChannelNotes(maxChannels = 16): Array<string | null
         const fromMidi = midiNoteToName(fn.midiNote);
         out[ch] = fromHz !== '---' ? fromHz : fromMidi !== '---' ? fromMidi : null;
       }
-    }
-  }
-
-  // 1b. Impulse Tracker Mixer active channel voices
-  const itState = ImpulseTrackerBridge.getState();
-  if (activeEnginesConfig.impulseTracker && (itState.isLoaded || itState.isPlaying)) {
-    const itNotes = ImpulseTrackerBridge.getChannelNoteStates();
-    for (let ch = 0; ch < count && ch < itNotes.length; ch++) {
-      if (out[ch]) continue;
-      const itn = itNotes[ch];
-      if (!itn || itn.midiNote < 0) continue;
-      const fromHz = itn.freq > 0 ? frequencyToNoteName(itn.freq) : '---';
-      const fromMidi = midiNoteToName(itn.midiNote);
-      out[ch] = fromHz !== '---' ? fromHz : fromMidi !== '---' ? fromMidi : null;
     }
   }
 
@@ -627,6 +666,13 @@ function cancelAllScheduledNotesAndSilence(options?: { keepMidiPlayingFlag?: boo
 
   tsLastNoteAt.fill(0);
   tinySynthParallelMode = false;
+  if (!options?.keepMidiPlayingFlag) {
+    tinySynthAuditionGateActive = false;
+    if (tinySynthAuditionGateTimer) {
+      clearTimeout(tinySynthAuditionGateTimer);
+      tinySynthAuditionGateTimer = null;
+    }
+  }
   for (let ch = 0; ch < 16; ch++) {
     liveMidiChannelNotes[ch].length = 0;
   }
@@ -650,6 +696,9 @@ function cancelAllScheduledNotesAndSilence(options?: { keepMidiPlayingFlag?: boo
     try { v.stop(); } catch {}
   });
   activeSyntheticVoices.length = 0;
+  if (!options?.keepMidiPlayingFlag) {
+    syncTinySynthAudioGate(false);
+  }
 }
 
 function shouldUseWorkletPrimary(): boolean {
@@ -739,8 +788,11 @@ export function hookTinySynthEvents(synth: any) {
       recordLiveChannelNoteOff(ch);
     }
 
-    // 1. Process TinySynth voice synthesis only when enabled, with burst protection under Rush E density
-    if (activeEnginesConfig.tinySynth || (!isNoteOn && !isNoteOff)) {
+    // 1. Process TinySynth voice synthesis ONLY when enabled AND playing a .mid/.midi file (or explicit audition)
+    const tinyMidiActive =
+      activeEnginesConfig.tinySynth &&
+      ((isMidiPlayingInternal && isStandardMidiFileName(activeSequenceFileNameCache)) || tinySynthAuditionGateActive);
+    if (tinyMidiActive) {
       let allowTinySynth = true;
       if (isNoteOn) {
         const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -877,7 +929,7 @@ export function initTinySynth(ctx: AudioContext) {
   try {
     if (!tinySynthMasterGain) {
       tinySynthMasterGain = ctx.createGain();
-      tinySynthMasterGain.gain.setValueAtTime(activeEnginesConfig.tinySynth ? 0.55 : 0, ctx.currentTime);
+      tinySynthMasterGain.gain.setValueAtTime(0, ctx.currentTime);
 
       tinySynthLimiter = ctx.createDynamicsCompressor();
       tinySynthLimiter.threshold.setValueAtTime(-7, ctx.currentTime);
@@ -916,6 +968,7 @@ export function initTinySynth(ctx: AudioContext) {
         ctx,
         tinySynthLimiter || MasterAudioRouter.getEngineInput('TINYSYNTH') || undefined
       );
+      syncTinySynthAudioGate();
     }
   } catch (err) {
     console.warn("TinySynth initialization note:", err);
@@ -1305,6 +1358,7 @@ export function playMidiBuffer(
     isMidiPlayingInternal = true;
 
     const lowerName = resolvedFileName.toLowerCase();
+    const isStandardMidi = isStandardMidiFileName(resolvedFileName);
     const meta = WorkletSynthBridge.getSequenceMetadata();
     activeMidiBaseSongBpmCache = Math.max(30, meta?.bpm || baseSongBpm || 120);
     const isTrackerModule =
@@ -1317,10 +1371,15 @@ export function playMidiBuffer(
       isTrackerModule ||
       (activeEnginesConfig.spessaSynth && WorkletSynthBridge.hasCustomSoundBankActive());
 
+    syncTinySynthAudioGate();
+
     if (!shouldUseWorkletSequencer) {
       useWorkletSequencerActive = false;
-      playMidiViaTinySynthFallback(arrayBuffer, onEnded, targetBpm, baseSongBpm, initialSeekRatio);
-      return;
+      if (isStandardMidi) {
+        playMidiViaTinySynthFallback(arrayBuffer, onEnded, targetBpm, baseSongBpm, initialSeekRatio);
+        syncTinySynthAudioGate();
+        return;
+      }
     }
 
     useWorkletSequencerActive = true;
@@ -1332,8 +1391,12 @@ export function playMidiBuffer(
     SpessaSynth.sendGMReset(true);
     WorkletSynthBridge.stopAll(true);
 
-    if (activeEnginesConfig.tinySynth) {
+    // Strictly mute and bypass TinySynth whenever playback is not a .mid/.midi file
+    if (activeEnginesConfig.tinySynth && isStandardMidi) {
       startTinySynthParallelPlayback(arrayBuffer, resolvedFileName, targetBpm, baseBpm, initialSeekRatio);
+    } else {
+      tinySynthParallelMode = false;
+      syncTinySynthAudioGate();
     }
 
     void WorkletSynthBridge.init(ctx).then(async () => {
@@ -1349,7 +1412,7 @@ export function playMidiBuffer(
             isMidiPlayingInternal = false;
             useWorkletSequencerActive = false;
             tinySynthParallelMode = false;
-            tinySynthInstance?.stopMIDI?.();
+            syncTinySynthAudioGate();
             SpessaSynth.allNotesOff();
             onEnded?.();
           }
@@ -1359,7 +1422,14 @@ export function playMidiBuffer(
       if (!started && midiPlaybackGeneration === genAtStart && isMidiPlayingInternal) {
         useWorkletSequencerActive = false;
         tinySynthParallelMode = false;
-        playMidiViaTinySynthFallback(arrayBuffer, onEnded, targetBpm, baseSongBpm, initialSeekRatio);
+        if (isStandardMidi) {
+          playMidiViaTinySynthFallback(arrayBuffer, onEnded, targetBpm, baseSongBpm, initialSeekRatio);
+          syncTinySynthAudioGate();
+        } else {
+          isMidiPlayingInternal = false;
+          syncTinySynthAudioGate();
+          onEnded?.();
+        }
       }
     });
   } catch (err) {
@@ -1771,9 +1841,24 @@ export function playNote(
       }
     }
 
-    // 2. WebAudio TinySynth Engine (preserves TinySynth's native oscillators for General MIDI)
-    if ((targetEngine === 'TINYSYNTH' || targetEngine === 'SF2/SFE') && activeEnginesConfig.tinySynth && tinySynthInstance) {
+    // 2. WebAudio TinySynth Engine (active only when explicitly selected OR when auditioning a .mid/.midi project)
+    const allowTinyNoteAudition =
+      activeEnginesConfig.tinySynth &&
+      tinySynthInstance &&
+      (targetEngine === 'TINYSYNTH' ||
+        (targetEngine === 'SF2/SFE' &&
+          (isStandardMidiFileName(activeSequenceFileNameCache) ||
+            (!shouldUseWorkletPrimary() && !activeEnginesConfig.spessaSynthCore))));
+    if (allowTinyNoteAudition) {
       try {
+        tinySynthAuditionGateActive = true;
+        if (tinySynthAuditionGateTimer) clearTimeout(tinySynthAuditionGateTimer);
+        tinySynthAuditionGateTimer = setTimeout(() => {
+          tinySynthAuditionGateActive = false;
+          tinySynthAuditionGateTimer = null;
+          syncTinySynthAudioGate(false);
+        }, durMs + 180);
+        syncTinySynthAudioGate(true);
         suppressHookForward = true;
         if (soundFontPreset) {
           tinySynthInstance.send([0xC0 | chIdx, gmProg]);

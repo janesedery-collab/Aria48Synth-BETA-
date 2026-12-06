@@ -1,9 +1,44 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { build, defineConfig, type Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
+
+function readAppVersionMeta(rootDir: string): { version: string; versionCode: number } {
+  const versionFile = path.join(rootDir, 'src', 'utils', 'appVersion.ts');
+  let version = '2.6.0';
+  let versionCode = 260;
+  try {
+    const src = fs.readFileSync(versionFile, 'utf-8');
+    const vMatch = src.match(/ARIA48_APP_VERSION\s*=\s*['"]([^'"]+)['"]/);
+    if (vMatch?.[1]) version = vMatch[1];
+    const cMatch = src.match(/ARIA48_VERSION_CODE\s*=\s*(\d+)/);
+    if (cMatch?.[1]) versionCode = parseInt(cMatch[1], 10) || versionCode;
+  } catch {
+    // Fallback to default version constants
+  }
+  return { version, versionCode };
+}
+
+function computeDistBuildId(distDir: string, files: string[], version: string): string {
+  const hash = crypto.createHash('sha256');
+  hash.update(version);
+  for (const rel of files) {
+    hash.update('|');
+    hash.update(rel);
+    hash.update(':');
+    try {
+      const fullPath = path.join(distDir, rel);
+      const buf = fs.readFileSync(fullPath);
+      hash.update(buf);
+    } catch {
+      hash.update('0');
+    }
+  }
+  return hash.digest('hex').slice(0, 16);
+}
 
 function collectOfflineDistFiles(distDir: string): string[] {
   const results: string[] = [];
@@ -72,6 +107,13 @@ const MIME_BY_EXT: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
+function applyCorsHeaders(res: { setHeader: (k: string, v: string) => void }) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+}
+
 function aria48OfflineApkBundlePlugin(rootDir: string): Plugin {
   const distDir = path.join(rootDir, 'dist');
   const manifestPath = path.join(distDir, 'offline-apk-manifest.json');
@@ -106,10 +148,15 @@ function aria48OfflineApkBundlePlugin(rootDir: string): Plugin {
     closeBundle() {
       if (!fs.existsSync(distDir) || !fs.existsSync(path.join(distDir, 'index.html'))) return;
       const files = collectOfflineDistFiles(distDir);
+      const { version, versionCode } = readAppVersionMeta(rootDir);
+      const buildId = computeDistBuildId(distDir, files, version);
       fs.writeFileSync(
         manifestPath,
         JSON.stringify(
           {
+            version,
+            versionCode,
+            buildId,
             generatedAt: new Date().toISOString(),
             manifestPrefix: '/',
             files,
@@ -120,7 +167,13 @@ function aria48OfflineApkBundlePlugin(rootDir: string): Plugin {
       );
     },
     configureServer(server) {
-      server.middlewares.use('/offline-apk-manifest.json', async (_req, res, next) => {
+      server.middlewares.use('/offline-apk-manifest.json', async (req, res, next) => {
+        applyCorsHeaders(res);
+        if (req.method === 'OPTIONS') {
+          res.statusCode = 204;
+          res.end();
+          return;
+        }
         try {
           await ensureFreshDistForDev();
           const raw = fs.readFileSync(manifestPath, 'utf-8');
@@ -136,6 +189,12 @@ function aria48OfflineApkBundlePlugin(rootDir: string): Plugin {
       });
 
       server.middlewares.use('/__offline_dist', (req, res, next) => {
+        applyCorsHeaders(res);
+        if (req.method === 'OPTIONS') {
+          res.statusCode = 204;
+          res.end();
+          return;
+        }
         const cleanReqUrl = (req.url || '/').split('?')[0].replace(/^\/+/, '');
         if (!cleanReqUrl || cleanReqUrl.includes('..')) {
           res.statusCode = 400;
@@ -213,7 +272,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
+          maximumFileSizeToCacheInBytes: 24 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,wasm,woff,woff2}'],
           runtimeCaching: [
             {
@@ -246,6 +305,11 @@ export default defineConfig(() => {
     build: {
       target: ['es2022', 'chrome120', 'edge120', 'firefox120', 'safari17.4'],
       cssTarget: ['chrome120', 'edge120', 'firefox120', 'safari17.4'],
+      rollupOptions: {
+        output: {
+          inlineDynamicImports: true,
+        },
+      },
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
@@ -253,6 +317,18 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      headers: {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+        'Access-Control-Allow-Private-Network': 'true',
+      },
+    },
+    preview: {
+      headers: {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+        'Access-Control-Allow-Private-Network': 'true',
+      },
     },
   };
 });
