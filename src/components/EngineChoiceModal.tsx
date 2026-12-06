@@ -45,6 +45,7 @@ export function requestModuleEngineChoice(fileName: string): Promise<ModuleEngin
     if (
       ext === '.s3m' ||
       ext === '.fur' ||
+      ext === '.dmf' ||
       ext === '.ftm' ||
       ext === '.0cc' ||
       ext === '.dnm' ||

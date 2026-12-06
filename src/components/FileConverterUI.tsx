@@ -45,6 +45,7 @@ import { SpessaSynth, SpessaSoundFont } from '../engines/spressasynthLib';
 import { BasicMIDI } from 'spessasynth_core';
 import { SoundFontBankInfo, SoundFontInstrument } from '../types';
 import { ModuleEngineChoice, requestModuleEngineChoice } from './EngineChoiceModal';
+import { resolveArchiveIntake } from './ArchivePickerModal';
 
 interface FileConverterUIProps {
   onImportSequence?: (
@@ -494,7 +495,7 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
         `[FURNACE] Loaded ${incomingName} & diverted to Furnace Tracker Engine:`,
         ...res.log
       ]);
-    } else if (lower.endsWith('.fur') || lower.endsWith('.s3m')) {
+    } else if (lower.endsWith('.fur') || lower.endsWith('.s3m') || lower.endsWith('.dmf')) {
       selectedEngineChoiceRef.current = 'furnace';
       setParsedRawSidBuffer(null);
       setParsedRawSunVoxBuffer(null);
@@ -592,50 +593,53 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
     }
   };
 
+  const handleSelectedIntakeFile = (selected: File) => {
+    setConvertedFileUrl(null);
+    setParsedPatterns(null);
+
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      const rawBuf = event.target?.result;
+      if (!(rawBuf instanceof ArrayBuffer)) return;
+
+      const intake = await resolveArchiveIntake(selected.name, rawBuf);
+      if (!intake) {
+        setConversionLog([`[ARCHIVE] No tracker file selected from '${selected.name}'.`]);
+        return;
+      }
+
+      const targetName = intake.fileName;
+      const dotIdx = targetName.lastIndexOf('.');
+      setFile({
+        name: targetName,
+        size: intake.buffer.byteLength,
+        type: dotIdx >= 0 ? targetName.slice(dotIdx) : '',
+      });
+      setFileBuffer(intake.buffer);
+      await inspectIncomingIntakeFile(targetName, intake.buffer);
+      if (intake.fromArchive && intake.scanSummary) {
+        setConversionLog((prev) => [
+          `[ARCHIVE] Extracted '${targetName}' (${intake.scanSummary}).`,
+          ...prev,
+        ]);
+      }
+    };
+    reader.readAsArrayBuffer(selected);
+  };
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     unlockAudioContextSync();
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      const dropped = e.dataTransfer.files[0];
-      setFile({
-        name: dropped.name,
-        size: dropped.size,
-        type: dropped.name.slice(dropped.name.lastIndexOf('.'))
-      });
-      setConvertedFileUrl(null);
-      setParsedPatterns(null);
-
-      const reader = new FileReader();
-      reader.onload = async (event) => {
-        if (event.target?.result instanceof ArrayBuffer) {
-          setFileBuffer(event.target.result);
-          await inspectIncomingIntakeFile(dropped.name, event.target.result);
-        }
-      };
-      reader.readAsArrayBuffer(dropped);
+      handleSelectedIntakeFile(e.dataTransfer.files[0]);
     }
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     unlockAudioContextSync();
     if (e.target.files && e.target.files[0]) {
-      const selected = e.target.files[0];
-      setFile({
-        name: selected.name,
-        size: selected.size,
-        type: selected.name.slice(selected.name.lastIndexOf('.'))
-      });
-      setConvertedFileUrl(null);
-      setParsedPatterns(null);
-
-      const reader = new FileReader();
-      reader.onload = async (event) => {
-        if (event.target?.result instanceof ArrayBuffer) {
-          setFileBuffer(event.target.result);
-          await inspectIncomingIntakeFile(selected.name, event.target.result);
-        }
-      };
-      reader.readAsArrayBuffer(selected);
+      handleSelectedIntakeFile(e.target.files[0]);
+      e.target.value = '';
     }
   };
 
@@ -646,7 +650,7 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
            Universal Music & SoundFont Station
          </h2>
          <p className="text-zinc-400 text-[11px] mt-1 font-sans">
-           Translate and play Standard MIDI (.mid, .midi, .rmi, .kar, .xmf), FamiTracker / Dn-FT (.ftm, .0cc, .dnm), SunVox (.sunvox, .sunsynth), Amiga ProTracker (.mod), FastTracker (.xm), ScreamTracker (.s3m), Impulse Tracker (.it), C64 (.sid), NES (.nsf), Game Boy (.gbs), Sega VGM (.vgm), SNES (.spc), SoundFonts (.sf2, .sf3, .sfe, .dls), and Audio files.
+           Translate and play archives (.zip, .rar), Standard MIDI (.mid, .midi, .rmi, .kar, .xmf), FamiTracker / Dn-FT (.ftm, .0cc, .dnm), SunVox (.sunvox, .sunsynth), Amiga ProTracker (.mod), FastTracker (.xm), ScreamTracker (.s3m), Impulse Tracker (.it), C64 (.sid), NES (.nsf), Game Boy (.gbs), Sega VGM (.vgm), SNES (.spc), SoundFonts (.sf2, .sf3, .sfe, .dls), and Audio files.
          </p>
        </div>
 
@@ -833,7 +837,7 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
               <input 
                 type="file" 
                 ref={fileInputRef} 
-                accept={`.fur,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.0cc,.dnm,.eft,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.nsf,.nsfe,.gbs,.vgm,.vgz,.spc,.sunvox,.sunsynth,${SOUNDFONT_ACCEPT_ATTR},.wav,.mp3,.ogg,.flac,.json`}
+                accept={`.zip,.rar,.fur,.dmf,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.0cc,.dnm,.eft,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.mus,.str,.nsf,.nsfe,.gbs,.vgm,.vgz,.spc,.sunvox,.sunsynth,${SOUNDFONT_ACCEPT_ATTR},.wav,.mp3,.ogg,.flac,.json`}
                 onChange={handleFileSelect} 
                 className="hidden" 
               />
@@ -849,13 +853,13 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
                 </div>
               ) : (
                 <div className="flex flex-col items-center gap-1.5">
-                  <div className="font-bold text-xs text-zinc-200">Drag &amp; drop any music file or chiptune here</div>
+                  <div className="font-bold text-xs text-zinc-200">Drag &amp; drop any music file, chiptune, or .zip/.rar here</div>
                   <div className="text-zinc-600 text-[9px] font-sans">or</div>
                   <div className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-cyan-950/50 hover:bg-cyan-900/60 text-cyan-400 rounded-lg font-bold text-[10.5px] border border-cyan-800/40 font-mono tracking-widest shadow-sm transition uppercase">
                      Browse Files
                   </div>
                   <div className="text-[8.5px] text-zinc-500 mt-1.5 font-sans leading-relaxed max-w-xs">
-                     Accepts MIDI (.mid, .rmi, .kar, .xmf), FamiTracker (.ftm, .0cc, .dnm), MOD, XM, S3M, IT, C64 (.sid), SunVox (.sunvox), NES (.nsf), Game Boy (.gbs), Sega VGM, SNES SPC, SoundFonts (.sf2/.sf3/.dls/.sfe), WAV, MP3
+                     Accepts ZIP/RAR archives (.zip, .rar), MIDI (.mid, .rmi, .kar, .xmf), FamiTracker (.ftm, .0cc, .dnm), Furnace (.fur, .dmf), MOD, XM, S3M, IT, C64 (.sid), SunVox (.sunvox), NES (.nsf), Game Boy (.gbs), Sega VGM, SNES SPC, SoundFonts (.sf2/.sf3/.dls/.sfe), WAV, MP3
                   </div>
                 </div>
               )}

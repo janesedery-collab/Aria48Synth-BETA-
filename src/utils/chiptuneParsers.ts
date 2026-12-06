@@ -192,7 +192,7 @@ export function parseChiptuneFile(
     } else {
       result = parseBasicMidiSequence(fileName, arrayBuffer, logs);
     }
-  } else if (extension === '.s3m' || extension === '.fur') {
+  } else if (extension === '.s3m' || extension === '.fur' || extension === '.dmf') {
     result = parseFurnaceModulePlaceholder(fileName, arrayBuffer, logs);
   } else if (extension === '.it') {
     if (preferredEngine === 'furnace') {
@@ -324,6 +324,7 @@ export async function parseChiptuneFileAsync(
   const isFurNativeRoute =
     extension === '.fur' ||
     extension === '.s3m' ||
+    extension === '.dmf' ||
     ((extension === '.mod' || extension === '.xm' || extension === '.it') && preferredEngine === 'furnace');
 
   if (isFurNativeRoute) {

@@ -44,6 +44,7 @@ import WasmEngineManagerModal from './WasmEngineManagerModal';
 import { SequenceMetadataStrip } from './WebMidiDeckPanel';
 import { addRecentSong } from '../utils/recentSongsManager';
 import { requestModuleEngineChoice } from './EngineChoiceModal';
+import { resolveArchiveIntake } from './ArchivePickerModal';
 
 interface TrackerEditorProps {
   channels: Channel[];
@@ -290,34 +291,6 @@ export default function TrackerEditor({
       ? selected.name.substring(selected.name.lastIndexOf('.')).toLowerCase()
       : '';
 
-    if (isSoundFontFileName(selected.name)) {
-      const reader = new FileReader();
-      reader.onload = async (event) => {
-        if (event.target?.result instanceof ArrayBuffer) {
-          try {
-            const { soundFont: spessaSf } = await loadSoundFontIntoCoreAndLib(event.target.result, selected.name);
-            saveSelectedSoundFont(spessaSf.id);
-            setSoundFontInstruments(getAvailableSoundFontInstruments());
-            setImportFeedback({
-              success: true,
-              msg: `Loaded SoundFont "${spessaSf.name}" (${spessaSf.format || 'SoundBank'}, ${spessaSf.instrumentCount} presets) via spressasynth_core -> spressasynth_lib!`
-            });
-            setTimeout(() => {
-              setIsImportModalOpen(false);
-              setImportFeedback(null);
-            }, 2500);
-          } catch (err: any) {
-            setImportFeedback({
-              success: false,
-              msg: `SoundFont parsing error: ${err.message || "Invalid SoundFont file"}`
-            });
-          }
-        }
-      };
-      reader.readAsArrayBuffer(selected);
-      return;
-    }
-
     if (extension === '.json') {
       const reader = new FileReader();
       reader.onload = (event) => {
@@ -333,9 +306,45 @@ export default function TrackerEditor({
     reader.onload = async (event) => {
       if (event.target?.result instanceof ArrayBuffer) {
         try {
-          const engineChoice = await requestModuleEngineChoice(selected.name);
+          const intake = await resolveArchiveIntake(selected.name, event.target.result);
+          if (!intake) return;
+
+          const targetName = intake.fileName;
+          const targetBuf = intake.buffer;
+          const targetExt = targetName.includes('.')
+            ? targetName.substring(targetName.lastIndexOf('.')).toLowerCase()
+            : '';
+
+          if (isSoundFontFileName(targetName)) {
+            try {
+              const { soundFont: spessaSf } = await loadSoundFontIntoCoreAndLib(targetBuf, targetName);
+              saveSelectedSoundFont(spessaSf.id);
+              setSoundFontInstruments(getAvailableSoundFontInstruments());
+              setImportFeedback({
+                success: true,
+                msg: `Loaded SoundFont "${spessaSf.name}" (${spessaSf.format || 'SoundBank'}, ${spessaSf.instrumentCount} presets) via spressasynth_core -> spressasynth_lib!`
+              });
+              setTimeout(() => {
+                setIsImportModalOpen(false);
+                setImportFeedback(null);
+              }, 2500);
+            } catch (err: any) {
+              setImportFeedback({
+                success: false,
+                msg: `SoundFont parsing error: ${err.message || "Invalid SoundFont file"}`
+              });
+            }
+            return;
+          }
+
+          if (targetExt === '.json') {
+            handleImportJson(new TextDecoder().decode(new Uint8Array(targetBuf)));
+            return;
+          }
+
+          const engineChoice = await requestModuleEngineChoice(targetName);
           if (engineChoice === null) return;
-          const result = await parseChiptuneFileAsync(selected.name, event.target.result, engineChoice);
+          const result = await parseChiptuneFileAsync(targetName, targetBuf, engineChoice);
 
           if (result.allPatterns && setSongPatterns) {
             setSongPatterns(result.allPatterns);
@@ -355,7 +364,7 @@ export default function TrackerEditor({
               result.audioBuffer,
               result.channelSoundFonts,
               result.rawMidiBuffer,
-              result.fileName || selected.name,
+              result.fileName || targetName,
               result.rawSidBuffer,
               result.sidMetadata,
               result.rawSunVoxBuffer,
@@ -365,7 +374,7 @@ export default function TrackerEditor({
             );
           }
           addRecentSong({
-            title: result.title || selected.name,
+            title: result.title || targetName,
             chipType: result.chipType,
             duration: result.duration,
             bpm: result.bpm,
@@ -377,9 +386,10 @@ export default function TrackerEditor({
           });
           const durationInfo = result.duration ? ` (Length: ${result.duration})` : "";
           const patsCount = result.allPatterns?.length || 1;
+          const archiveNote = intake.fromArchive ? ` from ${intake.fromArchive}` : "";
           setImportFeedback({
             success: true,
-            msg: `Imported "${result.title || selected.name}"${durationInfo} [${result.chipType}] with ${patsCount} sequential patterns & ${result.channelsCount || 8} channels!`
+            msg: `Imported "${result.title || targetName}"${archiveNote}${durationInfo} [${result.chipType}] with ${patsCount} sequential patterns & ${result.channelsCount || 8} channels!`
           });
           if (result.channelsCount && result.channelsCount > 8) {
             setSelectedBank('all');
@@ -1973,15 +1983,15 @@ export default function TrackerEditor({
                   type="file"
                   ref={fileInputRef2}
                   onChange={handleFileImport}
-                  accept={`.fur,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.0cc,.dnm,.eft,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.nsf,.nsfe,.gbs,.vgm,.vgz,.spc,.sunvox,.sunsynth,${SOUNDFONT_ACCEPT_ATTR},.wav,.mp3,.ogg,.flac,.json`}
+                  accept={`.zip,.rar,.fur,.dmf,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.0cc,.dnm,.eft,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.mus,.str,.nsf,.nsfe,.gbs,.vgm,.vgz,.spc,.sunvox,.sunsynth,${SOUNDFONT_ACCEPT_ATTR},.wav,.mp3,.ogg,.flac,.json`}
                   className="hidden"
                 />
                 <Disc3 size={28} className="text-cyan-400 animate-spin-slow" />
                 <span className="font-bold text-[11px] text-white uppercase bg-cyan-950/50 hover:bg-cyan-900 px-4 py-2 rounded-lg border border-cyan-800/40 shadow-sm">
-                  Choose Music or SoundFont File
+                  Choose Music, SoundFont, or Archive File
                 </span>
                 <span className="text-[9px] text-zinc-500 font-sans max-w-sm leading-normal">
-                  FamiTracker / Dn-FT (.ftm, .0cc, .dnm, .eft), Furnace (.fur, .fui, .fuw, .dmp, .opm), MIDI (.mid, .midi, .rmi, .kar, .xmf), Amiga/PC Tracker Modules (.mod, .xm, .s3m, .it), SunVox (.sunvox), C64 (.sid), NES (.nsf/.dmc), Game Boy (.gbs), Sega VGM (.vgm), SNES (.spc/.brr), SoundFonts (.sf2, .sf3, .dls, .sfe), WAV, MP3, and JSON.
+                  Archives (.zip, .rar), FamiTracker / Dn-FT (.ftm, .0cc, .dnm, .eft), Furnace (.fur, .dmf, .fui, .fuw, .dmp, .opm), MIDI (.mid, .midi, .rmi, .kar, .xmf), Amiga/PC Tracker Modules (.mod, .xm, .s3m, .it), SunVox (.sunvox), C64 (.sid), NES (.nsf/.dmc), Game Boy (.gbs), Sega VGM (.vgm), SNES (.spc/.brr), SoundFonts (.sf2, .sf3, .dls, .sfe), WAV, MP3, and JSON.
                 </span>
               </div>
 

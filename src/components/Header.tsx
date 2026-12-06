@@ -10,12 +10,13 @@ import ShareApkModal from './ShareApkModal';
 import CloudSongsModal from './CloudSongsModal';
 import { addRecentSong, RecentSong, saveSelectedSoundFont } from '../utils/recentSongsManager';
 import { getAvailableSoundFontInstruments } from '../utils/soundFontEngine';
-import { loadSoundFontIntoCoreAndLib, SOUNDFONT_ACCEPT_ATTR, unlockAudioContextSync } from './AudioEngine';
+import { isSoundFontFileName, loadSoundFontIntoCoreAndLib, SOUNDFONT_ACCEPT_ATTR, unlockAudioContextSync } from './AudioEngine';
 import { onAuthUserChanged, User } from '../utils/cloudSongsService';
 import { WorkletSynthBridge } from '../engines/workletSynthBridge';
 import { SidHeaderMetadata } from '../utils/hvscManager';
 import { PWAInstallButton } from './PWAInstallButton';
 import { requestModuleEngineChoice } from './EngineChoiceModal';
+import { resolveArchiveIntake } from './ArchivePickerModal';
 
 interface HeaderProps {
   isPlaying: boolean;
@@ -390,7 +391,7 @@ export default function Header({
                  if (fileInput) fileInput.click();
                }}
                className="p-1 px-2.5 bg-zinc-900 border border-zinc-800 hover:border-cyan-500/50 text-cyan-400 hover:text-white hover:bg-cyan-950/30 rounded font-bold text-[9.5px] uppercase tracking-wider transition cursor-pointer flex items-center gap-1.5"
-               title="Import tracking, MIDI, SID, or SunVox sequence (.mid, .mod, .xm, .s3m, .rmi, .kar, .xmf, .it, .sid, .sunvox, .nsf, .sf2, .sfe)"
+               title="Import tracking, MIDI, SID, SunVox, or ZIP/RAR archive (.mid, .mod, .xm, .s3m, .it, .fur, .ftm, .sid, .nsf, .zip, .rar)"
              >
                <Upload size={11} className="text-cyan-400" />
                <span>Import Song</span>
@@ -422,7 +423,7 @@ export default function Header({
                id="player-tracker-file-file-btn"
                type="file" 
                className="hidden"
-               accept={`.fur,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.0cc,.dnm,.eft,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.sunvox,.sunsynth,.nsf,.gbs,.vgm,.spc,.wav,.mp3,.json,${SOUNDFONT_ACCEPT_ATTR}`}
+               accept={`.zip,.rar,.fur,.dmf,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.0cc,.dnm,.eft,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.mus,.str,.sunvox,.sunsynth,.nsf,.nsfe,.gbs,.vgm,.vgz,.spc,.wav,.mp3,.ogg,.flac,.json,${SOUNDFONT_ACCEPT_ATTR}`}
                onChange={(e) => {
                  unlockAudioContextSync();
                  const inputEl = e.target;
@@ -430,15 +431,28 @@ export default function Header({
                  if (file) {
                    const reader = new FileReader();
                    reader.onload = async (event) => {
-                     const buffer = event.target?.result as ArrayBuffer;
-                     if (buffer) {
+                     const rawBuffer = event.target?.result as ArrayBuffer;
+                     if (rawBuffer) {
                        try {
-                         const engineChoice = await requestModuleEngineChoice(file.name);
+                         const intake = await resolveArchiveIntake(file.name, rawBuffer);
+                         if (!intake) {
+                           inputEl.value = '';
+                           return;
+                         }
+                         const targetName = intake.fileName;
+                         const buffer = intake.buffer;
+                         if (isSoundFontFileName(targetName)) {
+                           const res = await loadSoundFontIntoCoreAndLib(buffer, targetName);
+                           saveSelectedSoundFont(res.soundFont.id);
+                           inputEl.value = '';
+                           return;
+                         }
+                         const engineChoice = await requestModuleEngineChoice(targetName);
                          if (engineChoice === null) {
                            inputEl.value = '';
                            return;
                          }
-                         const result = await parseChiptuneFileAsync(file.name, buffer, engineChoice);
+                         const result = await parseChiptuneFileAsync(targetName, buffer, engineChoice);
                          onImportSequence?.(
                            result.patterns, 
                            result.bpm, 
@@ -451,7 +465,7 @@ export default function Header({
                            result.audioBuffer,
                            result.channelSoundFonts,
                            result.rawMidiBuffer,
-                           result.fileName || file.name,
+                           result.fileName || targetName,
                            result.rawSidBuffer,
                            result.sidMetadata,
                            result.rawSunVoxBuffer,

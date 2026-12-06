@@ -19,6 +19,7 @@ import ChiptuneRevolutionsHub from './components/ChiptuneRevolutionsHub';
 import ShareApkModal from './components/ShareApkModal';
 import PianoView from './components/PianoView';
 import { EngineChoiceModalHost, requestModuleEngineChoice } from './components/EngineChoiceModal';
+import { ArchivePickerModalHost, resolveArchiveIntake } from './components/ArchivePickerModal';
 import { 
   playNote, 
   stopChannelSound,
@@ -1535,12 +1536,16 @@ export default function App() {
     unlockAudioContextSync();
     const reader = new FileReader();
     reader.onload = async (ev) => {
-      const buf = ev.target?.result;
-      if (!(buf instanceof ArrayBuffer)) return;
-      const lowerName = dropped.name.toLowerCase();
-      if (isSoundFontFileName(dropped.name)) {
+      const rawBuf = ev.target?.result;
+      if (!(rawBuf instanceof ArrayBuffer)) return;
+      const intake = await resolveArchiveIntake(dropped.name, rawBuf);
+      if (!intake) return;
+      const targetName = intake.fileName;
+      const buf = intake.buffer;
+      const lowerName = targetName.toLowerCase();
+      if (isSoundFontFileName(targetName)) {
         try {
-          await loadSoundFontIntoCoreAndLib(buf, dropped.name);
+          await loadSoundFontIntoCoreAndLib(buf, targetName);
         } catch (err) {
           console.warn('Global SoundFont drop error:', err);
         }
@@ -1557,15 +1562,15 @@ export default function App() {
         try {
           const { FurnaceBridge } = await import('./engines/FurnaceBridge');
           if (lowerName.endsWith('.fui')) {
-            FurnaceBridge.importFUI(buf, dropped.name);
+            FurnaceBridge.importFUI(buf, targetName);
           } else if (lowerName.endsWith('.dmp')) {
-            FurnaceBridge.importDMP(buf, dropped.name);
+            FurnaceBridge.importDMP(buf, targetName);
           } else if (lowerName.endsWith('.opm')) {
-            FurnaceBridge.importOPM(new TextDecoder().decode(buf), dropped.name);
+            FurnaceBridge.importOPM(new TextDecoder().decode(buf), targetName);
           } else if (lowerName.endsWith('.fuw')) {
-            FurnaceBridge.importFUW(buf, dropped.name);
+            FurnaceBridge.importFUW(buf, targetName);
           } else if (lowerName.endsWith('.dmc') || lowerName.endsWith('.brr')) {
-            FurnaceBridge.importSampleFile(buf, dropped.name);
+            FurnaceBridge.importSampleFile(buf, targetName);
           }
           setActiveTab('furnace');
         } catch (err) {
@@ -1574,9 +1579,9 @@ export default function App() {
         return;
       }
       try {
-        const engineChoice = await requestModuleEngineChoice(dropped.name);
+        const engineChoice = await requestModuleEngineChoice(targetName);
         if (engineChoice === null) return;
-        const res = await parseChiptuneFileAsync(dropped.name, buf, engineChoice);
+        const res = await parseChiptuneFileAsync(targetName, buf, engineChoice);
         handleImportMasterSequence(
           res.patterns,
           res.bpm,
@@ -1589,7 +1594,7 @@ export default function App() {
           res.audioBuffer,
           res.channelSoundFonts,
           res.rawMidiBuffer,
-          res.fileName || dropped.name,
+          res.fileName || targetName,
           res.rawSidBuffer,
           res.sidMetadata,
           res.rawSunVoxBuffer,
@@ -2110,6 +2115,7 @@ export default function App() {
         </div>
       )}
       <EngineChoiceModalHost />
+      <ArchivePickerModalHost />
     </div>
   );
 }
