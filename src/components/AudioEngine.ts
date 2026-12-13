@@ -626,6 +626,8 @@ let directAudioPlaybackRate = 1.0;
 let isMidiPlayingInternal = false;
 let midiBaseDurationSecCache = 0;
 let midiMaxTickCache = 1;
+let midiFallbackStartMs = 0;
+let midiFallbackStartRatio = 0;
 
 interface ActiveOscVoice {
   stop: () => void;
@@ -698,8 +700,11 @@ function syncTinySynthAudioGate(forceAudition = false) {
 
     if (!allowAudible && tinySynthInstance) {
       tinySynthParallelMode = false;
+      const isTinyClockOwner = isMidiPlayingInternal && !useWorkletSequencerActive;
       try {
-        tinySynthInstance.stopMIDI?.();
+        if (!isTinyClockOwner) {
+          tinySynthInstance.stopMIDI?.();
+        }
         for (let ch = 0; ch < 16; ch++) {
           tinySynthInstance.setSustain?.(ch, 0);
           tinySynthInstance.allSoundOff?.(ch);
@@ -1457,6 +1462,8 @@ function playMidiViaTinySynthFallback(
   }
 
   isMidiPlayingInternal = true;
+  midiFallbackStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  midiFallbackStartRatio = Math.max(0, Math.min(0.995, initialSeekRatio));
 
   if (midiPlaybackWatchdogTimer) clearInterval(midiPlaybackWatchdogTimer);
   if (midiEndTailTimer) {
@@ -1530,7 +1537,8 @@ export function playMidiBuffer(
 
       const shouldUseWorkletSequencer =
         isTrackerModule ||
-        (activeEnginesConfig.spessaSynth && WorkletSynthBridge.hasCustomSoundBankActive());
+        (activeEnginesConfig.spessaSynth && WorkletSynthBridge.hasCustomSoundBankActive()) ||
+        !activeEnginesConfig.tinySynth;
 
       syncTinySynthAudioGate();
 
@@ -1655,12 +1663,16 @@ export function seekMidiPlayback(ratio0to1: number, targetBpm?: number, baseSong
   if (targetBpm) {
     setMidiTempoBpm(targetBpm, baseSongBpm);
   }
+  midiFallbackStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  midiFallbackStartRatio = clamped;
 }
 
 export function stopMidiPlayback() {
   try {
     isMidiPlayingInternal = false;
     useWorkletSequencerActive = false;
+    midiFallbackStartMs = 0;
+    midiFallbackStartRatio = 0;
     WorkletSynthBridge.pauseSequencer();
     if (midiPlaybackWatchdogTimer) {
       clearInterval(midiPlaybackWatchdogTimer);
@@ -1720,7 +1732,7 @@ export function getMidiPlaybackProgress(targetBpm?: number, baseSongBpm?: number
   const st = getMidiPlayStatus();
   const maxTick = Math.max(1, st.maxTick || midiMaxTickCache || 1);
   const curTick = Math.max(0, Math.min(maxTick, st.curTick || 0));
-  const ratio = Math.max(0, Math.min(1, curTick / maxTick));
+  let ratio = Math.max(0, Math.min(1, curTick / maxTick));
 
   const synth = tinySynthInstance;
   const baseBpm = Math.max(30, (synth as any)?.__ariaBaseBpm || baseSongBpm || 120);
@@ -1729,10 +1741,18 @@ export function getMidiPlaybackProgress(targetBpm?: number, baseSongBpm?: number
 
   const baseTotal = midiBaseDurationSecCache > 0 ? midiBaseDurationSecCache : 60;
   const totalSeconds = Math.max(0.5, baseTotal / rate);
+
+  // If TinySynth's tick counter hasn't advanced or is unavailable while playing, fall back to wall-clock progress
+  if (isMidiPlayingInternal && midiFallbackStartMs > 0 && ratio <= 0.0001) {
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const wallElapsed = Math.max(0, (nowMs - midiFallbackStartMs) / 1000);
+    ratio = Math.max(0, Math.min(1, midiFallbackStartRatio + wallElapsed / totalSeconds));
+  }
+
   const elapsedSeconds = ratio * totalSeconds;
   return {
     play: st.play,
-    curTick,
+    curTick: st.curTick > 0 ? curTick : Math.round(ratio * maxTick),
     maxTick,
     ratio,
     elapsedSeconds,

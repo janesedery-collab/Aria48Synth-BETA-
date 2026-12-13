@@ -166,9 +166,6 @@ class TinySynthBridgeEngine {
       this.outputGain.gain.setValueAtTime(target, this.ctx.currentTime);
     }
     if (!audible && this.instance) {
-      try {
-        this.instance.stopMIDI?.();
-      } catch {}
       for (let ch = 0; ch < 16; ch++) {
         try {
           this.instance.setSustain?.(ch, 0);
