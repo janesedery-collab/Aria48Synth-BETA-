@@ -41,3 +41,11 @@ code, pre, .font-mono, [id^="bpm-input"] {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.3);
 }
+
+/* Universal gaming controller spatial focus indicator */
+[data-gamepad-focus="true"] {
+  outline: 2px solid #22d3ee !important;
+  outline-offset: 2px !important;
+  box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.28) !important;
+}
+

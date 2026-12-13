@@ -11,7 +11,9 @@ import Header from './components/Header';
 import TimeBar from './components/TimeBar';
 import TrackerEditor from './components/TrackerEditor';
 import ChipConfigurator from './components/ChipConfigurator';
+import TinySynthConfigurator from './components/TinySynthConfigurator';
 import FurnaceControlDeck from './components/FurnaceControlDeck';
+import FamiStudioDeck from './components/FamiStudioDeck';
 import MixerEQ from './components/MixerEQ';
 import FileConverterUI from './components/FileConverterUI';
 import HardwareConnectionScript from './components/HardwareConnectionScript';
@@ -79,6 +81,7 @@ import {
   saveUpdatedStandalonePackage,
   subscribePackageUpdate,
 } from './utils/packageAutoUpdater';
+import { registerGamepadController } from './utils/gamepadController';
 
 function parseDurationStringSec(dur?: string | null): number | null {
   if (!dur) return null;
@@ -178,9 +181,13 @@ export default function App() {
   const [loadedSunVoxFileName, setLoadedSunVoxFileName] = useState<string>('project.sunvox');
   const [sunvoxRuntime, setSunvoxRuntime] = useState(() => SunVoxBridge.getState());
   const [loadedFurBuffer, setLoadedFurBuffer] = useState<ArrayBuffer | null>(null);
+  const [loadedFurExportBuffer, setLoadedFurExportBuffer] = useState<ArrayBuffer | null>(null);
+  const [loadedFurFileName, setLoadedFurFileName] = useState<string>('module.fur');
   const [loadedFtmDiverted, setLoadedFtmDiverted] = useState<boolean>(false);
   const [furnaceLiveTotalSec, setFurnaceLiveTotalSec] = useState<number | null>(null);
   const furWasActiveRef = useRef<boolean>(false);
+  const livePlayheadRef = useRef({ currentPatternIndex: 0, activeRow: 0, isPlaying: false });
+  livePlayheadRef.current = { currentPatternIndex, activeRow, isPlaying };
   const [loadedItBuffer, setLoadedItBuffer] = useState<ArrayBuffer | null>(null);
   const [loadedItFileName, setLoadedItFileName] = useState<string>('module.it');
   const [loadedItMessage, setLoadedItMessage] = useState<string | null>(null);
@@ -359,6 +366,13 @@ export default function App() {
         ...ch,
         enabled: idx < 16,
         chip: 'Impulse Tracker (IT Mixer)',
+        soundFontPreset: undefined
+      })));
+    } else if (mode === 'fur') {
+      setChannels(prev => prev.map((ch, idx) => ({
+        ...ch,
+        enabled: idx < 8,
+        chip: idx < 4 ? 'YM2151 (OPM)' : 'SN76489 (PSG)',
         soundFontPreset: undefined
       })));
     }
@@ -560,6 +574,91 @@ export default function App() {
     return () => unsubSv();
   }, []);
 
+  // Sync full 48-channel extracted SunVox patterns into Aria48 tracker grid & PianoView
+  useEffect(() => {
+    if (!loadedSunVoxBuffer || sunvoxRuntime.timelineRevision <= 0) return;
+    const svPatterns = SunVoxBridge.getExtractedAriaPatterns();
+    if (svPatterns && svPatterns.length > 0) {
+      setSongPatterns(svPatterns);
+      const clampedOrd = Math.max(0, Math.min(svPatterns.length - 1, currentPatternIndex));
+      setCurrentPatternIndex(clampedOrd);
+      setPatterns(svPatterns[clampedOrd] || svPatterns[0]);
+    }
+  }, [loadedSunVoxBuffer, sunvoxRuntime.timelineRevision]);
+
+  // Universal USB / Bluetooth Gaming Controller (Xbox / PlayStation / Switch / Steam Deck / 8BitDo / Generic HID)
+  const gamepadHandlersRef = useRef({
+    onTogglePlay: () => {},
+    onStop: () => {},
+    onTogglePlayMode: () => {},
+    onCycleTab: (_dir: 1 | -1) => {},
+    onAdjustBpm: (_delta: number) => {},
+    onSelectPatternOffset: (_delta: number) => {},
+    onEscape: () => {},
+  });
+  gamepadHandlersRef.current = {
+    onTogglePlay: () => {
+      unlockAudioContextSync();
+      setIsPlaying((p) => !p);
+    },
+    onStop: () => {
+      setIsPlaying(false);
+      setActiveRow(0);
+      pendingSeekRatioRef.current = 0;
+      setLiveElapsedSec(0);
+      stopAllChannelsSound();
+    },
+    onTogglePlayMode: () => {
+      handleSetPlayMode((m) => (m === 'pattern' ? 'song' : 'pattern'));
+    },
+    onCycleTab: (direction: 1 | -1) => {
+      if (driveMode) return;
+      const tabs = ['tracker', 'piano', 'mixer', 'chips', 'tinysynth', 'furnace', 'famistudio', 'convert', 'hardware', 'community'];
+      setActiveTab((prev) => {
+        const idx = tabs.indexOf(prev);
+        const curIdx = idx >= 0 ? idx : 0;
+        return tabs[(curIdx + direction + tabs.length) % tabs.length];
+      });
+    },
+    onAdjustBpm: (delta: number) => {
+      setBpm((prev) => Math.max(30, Math.min(320, prev + delta)));
+    },
+    onSelectPatternOffset: (delta: number) => {
+      handleUserSelectPatternIndex(currentPatternIndex + delta, true);
+    },
+    onEscape: () => {
+      if (isShareApkOpen) {
+        setIsShareApkOpen(false);
+        return;
+      }
+      if (showDriveWarning) {
+        setShowDriveWarning(false);
+        return;
+      }
+      const modalClose = document.querySelector<HTMLElement>(
+        '.fixed.inset-0 button[aria-label="Close"], .fixed.inset-0 [data-close-modal="true"]'
+      );
+      if (modalClose) {
+        modalClose.click();
+        return;
+      }
+      setIsPlaying(false);
+      stopAllChannelsSound();
+    },
+  };
+
+  useEffect(() => {
+    return registerGamepadController({
+      onTogglePlay: () => gamepadHandlersRef.current.onTogglePlay(),
+      onStop: () => gamepadHandlersRef.current.onStop(),
+      onTogglePlayMode: () => gamepadHandlersRef.current.onTogglePlayMode(),
+      onCycleTab: (dir) => gamepadHandlersRef.current.onCycleTab(dir),
+      onAdjustBpm: (delta) => gamepadHandlersRef.current.onAdjustBpm(delta),
+      onSelectPatternOffset: (delta) => gamepadHandlersRef.current.onSelectPatternOffset(delta),
+      onEscape: () => gamepadHandlersRef.current.onEscape(),
+    });
+  }, []);
+
   // Sync channel mute/solo/enable state post-render (avoids cross-component setState during render)
   useEffect(() => {
     syncChannelMuteSolo(channels);
@@ -599,44 +698,65 @@ export default function App() {
 
     VideoRecorder.setLiveTrackerState({
       songPatterns,
-      currentPatternIndex,
-      activeRow,
+      currentPatternIndex: livePlayheadRef.current.currentPatternIndex,
+      activeRow: livePlayheadRef.current.activeRow,
       channels,
       bpm,
       baseSongBpm,
       trackTitle,
       knownDurationSeconds,
-      isPlaying,
+      isPlaying: livePlayheadRef.current.isPlaying,
       loadedAudioBuffer,
       loadedMidiBuffer,
+      loadedFurBuffer: loadedFurExportBuffer,
+      loadedFurFileName,
+      loadedFtmDiverted,
+      loadedItBuffer,
+      loadedItFileName,
+      loadedSidBuffer,
+      loadedSidFileName,
+      sidSubtune: sidRuntime.currentSubtune,
+      sidChipOverride: sidRuntime.chipModelOverride,
+      sidClockOverride: sidRuntime.clockOverride,
+      loadedSunVoxBuffer,
+      loadedSunVoxFileName,
       oscPreset: oscConfig.preset,
       oscAmplifier: oscConfig.amplifier
     });
   }, [
     songPatterns,
-    currentPatternIndex,
-    activeRow,
     channels,
     bpm,
     baseSongBpm,
     trackTitle,
     trackDuration,
     sidRuntime.durationSeconds,
+    sidRuntime.currentSubtune,
+    sidRuntime.chipModelOverride,
+    sidRuntime.clockOverride,
     sunvoxRuntime.durationSeconds,
     furnaceLiveTotalSec,
     itLiveTotalSec,
     midiLiveTotalSec,
     loadedSidBuffer,
+    loadedSidFileName,
     loadedSunVoxBuffer,
+    loadedSunVoxFileName,
     loadedFurBuffer,
+    loadedFurExportBuffer,
+    loadedFurFileName,
     loadedFtmDiverted,
     loadedItBuffer,
-    isPlaying,
+    loadedItFileName,
     loadedAudioBuffer,
     loadedMidiBuffer,
     oscConfig.preset,
     oscConfig.amplifier
   ]);
+
+  useEffect(() => {
+    VideoRecorder.setLivePlayhead(currentPatternIndex, activeRow, isPlaying);
+  }, [currentPatternIndex, activeRow, isPlaying]);
 
   // Synchronous Audio Playback Lifecycle (only triggers on play/pause or buffer swap)
   useEffect(() => {
@@ -1239,6 +1359,8 @@ export default function App() {
     setLoadedSidBuffer(rawSidBuffer || null);
     setLoadedSunVoxBuffer(rawSunVoxBuffer || null);
     setLoadedFurBuffer(isFurNative ? rawFurnaceBuffer! : null);
+    setLoadedFurExportBuffer(rawFurnaceBuffer || null);
+    setLoadedFurFileName(rawFurnaceBuffer ? resolvedName : 'module.fur');
     setLoadedFtmDiverted(isFamiTrackerDiverted);
     setLoadedItBuffer(rawItBuffer || null);
     setLoadedItFileName(resolvedName);
@@ -1794,11 +1916,27 @@ export default function App() {
               disabled={driveMode} 
             />
             <NavBtn 
+              icon={<Radio />} 
+              tab="tinysynth" 
+              active={activeTab} 
+              setTab={setActiveTab} 
+              label="TinySynth" 
+              disabled={driveMode} 
+            />
+            <NavBtn 
               icon={<Sliders />} 
               tab="furnace" 
               active={activeTab} 
               setTab={setActiveTab} 
               label="Furnace" 
+              disabled={driveMode} 
+            />
+            <NavBtn 
+              icon={<Music />} 
+              tab="famistudio" 
+              active={activeTab} 
+              setTab={setActiveTab} 
+              label="FamiStudio" 
               disabled={driveMode} 
             />
             <NavBtn 
@@ -1944,6 +2082,10 @@ export default function App() {
                   loadedFurBuffer={loadedFurBuffer}
                   loadedFtmDiverted={loadedFtmDiverted}
                   loadedItBuffer={loadedItBuffer}
+                  loadedSidBuffer={loadedSidBuffer}
+                  loadedSidFileName={loadedSidFileName}
+                  loadedSunVoxBuffer={loadedSunVoxBuffer}
+                  loadedSunVoxFileName={loadedSunVoxFileName}
                   liveElapsedSec={liveElapsedSec ?? 0}
                   seekRatio={pendingSeekRatioRef.current}
                 />
@@ -1955,8 +2097,28 @@ export default function App() {
                   hardwareConnected={hardwareConnected} 
                 />
               )}
+              {activeTab === 'tinysynth' && (
+                <TinySynthConfigurator channels={channels} />
+              )}
               {activeTab === 'furnace' && (
                 <FurnaceControlDeck />
+              )}
+              {activeTab === 'famistudio' && (
+                <FamiStudioDeck
+                  onSyncPatterns={(syncedPatterns, _title, nextBpm) => {
+                    const keys = Object.keys(syncedPatterns).sort();
+                    const list = keys.map((k) => syncedPatterns[k]);
+                    if (list.length > 0) {
+                      setSongPatterns(list);
+                      setCurrentPatternIndex(0);
+                      setPatterns(list[0]);
+                    }
+                    if (nextBpm > 0) {
+                      setBpm(nextBpm);
+                      setBaseSongBpm(nextBpm);
+                    }
+                  }}
+                />
               )}
               {activeTab === 'mixer' && (
                 <MixerEQ 

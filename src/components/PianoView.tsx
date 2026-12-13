@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Eye, EyeOff, Pause, Play, PlayCircle, Repeat, Volume2, VolumeX } from 'lucide-react';
-import { Channel } from '../types';
+import { Channel, MAX_CHANNELS } from '../types';
 import {
   extractPianoTimelineFromBasicMidi,
   extractPianoTimelineFromPatterns,
@@ -21,6 +21,7 @@ import {
   stopChannelSound,
   unlockAudioContextSync
 } from './AudioEngine';
+import { extractSidPianoTimelineAsync } from '../engines/tinyRsidBridge';
 import { extractItPianoTimeline } from '../engines/impulseTrackerParser';
 import { WorkletSynthBridge } from '../engines/workletSynthBridge';
 import { SpessaSynth } from '../engines/spressasynthLib';
@@ -45,6 +46,10 @@ interface PianoViewProps {
   loadedFurBuffer: ArrayBuffer | null;
   loadedFtmDiverted: boolean;
   loadedItBuffer?: ArrayBuffer | null;
+  loadedSidBuffer?: ArrayBuffer | null;
+  loadedSidFileName?: string;
+  loadedSunVoxBuffer?: ArrayBuffer | null;
+  loadedSunVoxFileName?: string;
   liveElapsedSec: number;
   seekRatio: number;
 }
@@ -195,6 +200,10 @@ export default function PianoView({
   loadedFurBuffer,
   loadedFtmDiverted,
   loadedItBuffer = null,
+  loadedSidBuffer = null,
+  loadedSidFileName = 'tune.sid',
+  loadedSunVoxBuffer = null,
+  loadedSunVoxFileName = 'project.sunvox',
   liveElapsedSec,
   seekRatio
 }: PianoViewProps) {
@@ -229,7 +238,7 @@ export default function PianoView({
   const pointerPressedMidiRef = useRef<number | null>(null);
   const isPointerDownRef = useRef<boolean>(false);
 
-  // Smooth sub-row interpolation reference for non-MIDI pattern / Furnace modes
+  // Smooth sub-row / phase-locked 60fps playback clock follower across all engines
   const stepSyncRef = useRef<{ key: string; wallTimeMs: number }>({
     key: '',
     wallTimeMs: performance.now()
@@ -238,6 +247,98 @@ export default function PianoView({
     key: '',
     wallTimeMs: performance.now()
   });
+  const svStepSyncRef = useRef<{ line: number; wallTimeMs: number }>({
+    line: -1,
+    wallTimeMs: performance.now()
+  });
+  const smoothClockRef = useRef<{
+    tlRef: PianoTimelineData | null;
+    smoothSec: number;
+    lastFrameMs: number;
+    lastRawSec: number;
+    tickKey: string;
+    lastTickSec: number;
+    windowStartSec: number;
+    windowStartMs: number;
+    adaptiveSpeed: number;
+    wasPlaying: boolean;
+  }>({
+    tlRef: null,
+    smoothSec: 0,
+    lastFrameMs: 0,
+    lastRawSec: 0,
+    tickKey: '',
+    lastTickSec: 0,
+    windowStartSec: 0,
+    windowStartMs: 0,
+    adaptiveSpeed: 1.0,
+    wasPlaying: false
+  });
+  const cachedKeyGradsRef = useRef<{
+    hitLineY: number;
+    kbH: number;
+    whiteIdle: CanvasGradient | null;
+    blackIdle: CanvasGradient | null;
+  }>({ hitLineY: -1, kbH: -1, whiteIdle: null, blackIdle: null });
+
+  const [svTimelineRev, setSvTimelineRev] = useState<number>(() => SunVoxBridge.getState().timelineRevision);
+  useEffect(() => {
+    return SunVoxBridge.subscribe((next) => {
+      setSvTimelineRev((prev) => (prev !== next.timelineRevision ? next.timelineRevision : prev));
+    });
+  }, []);
+
+  const [sidRuntime, setSidRuntime] = useState(() => TinyRsidBridge.getState());
+  useEffect(() => {
+    return TinyRsidBridge.subscribe((next) => {
+      setSidRuntime((prev) =>
+        prev.hasSidLoaded === next.hasSidLoaded &&
+        prev.currentSubtune === next.currentSubtune &&
+        prev.chipModelOverride === next.chipModelOverride &&
+        prev.clockOverride === next.clockOverride &&
+        prev.durationSeconds === next.durationSeconds
+          ? prev
+          : next
+      );
+    });
+  }, []);
+
+  const [sidTimeline, setSidTimeline] = useState<PianoTimelineData | null>(null);
+  useEffect(() => {
+    if (!loadedSidBuffer) {
+      setSidTimeline(null);
+      return;
+    }
+    const ac = new AbortController();
+    void extractSidPianoTimelineAsync(loadedSidBuffer, loadedSidFileName, {
+      bpm,
+      durationSec: sidRuntime.hasSidLoaded ? sidRuntime.durationSeconds : undefined,
+      subtune1Based: sidRuntime.hasSidLoaded ? sidRuntime.currentSubtune : undefined,
+      chipModelOverride: sidRuntime.chipModelOverride,
+      clockOverride: sidRuntime.clockOverride,
+      signal: ac.signal
+    })
+      .then((tlData) => {
+        if (!ac.signal.aborted) {
+          setSidTimeline(tlData);
+        }
+      })
+      .catch((err) => {
+        if (err?.name !== 'AbortError') {
+          console.warn('SID piano timeline extraction warning:', err);
+        }
+      });
+    return () => ac.abort();
+  }, [
+    loadedSidBuffer,
+    loadedSidFileName,
+    bpm,
+    sidRuntime.hasSidLoaded,
+    sidRuntime.currentSubtune,
+    sidRuntime.chipModelOverride,
+    sidRuntime.clockOverride,
+    sidRuntime.durationSeconds
+  ]);
 
   // Keep latest reactive props accessible to the 60fps requestAnimationFrame loop
   const liveStateRef = useRef({
@@ -251,6 +352,8 @@ export default function PianoView({
     loadedFurBuffer,
     loadedFtmDiverted,
     loadedItBuffer,
+    loadedSidBuffer,
+    loadedSunVoxBuffer,
     liveElapsedSec,
     seekRatio,
     lookaheadSec,
@@ -277,6 +380,8 @@ export default function PianoView({
       loadedFurBuffer,
       loadedFtmDiverted,
       loadedItBuffer,
+      loadedSidBuffer,
+      loadedSunVoxBuffer,
       liveElapsedSec,
       seekRatio,
       lookaheadSec,
@@ -297,6 +402,8 @@ export default function PianoView({
     loadedFurBuffer,
     loadedFtmDiverted,
     loadedItBuffer,
+    loadedSidBuffer,
+    loadedSunVoxBuffer,
     liveElapsedSec,
     seekRatio,
     lookaheadSec,
@@ -309,6 +416,13 @@ export default function PianoView({
 
   // Extract full falling-note + pitch-bend timeline
   const timeline: PianoTimelineData = useMemo(() => {
+    if (loadedSidBuffer && sidTimeline && sidTimeline.notes.length > 0) {
+      return sidTimeline;
+    }
+    if (loadedSunVoxBuffer) {
+      const svTl = SunVoxBridge.getExtractedPianoTimeline();
+      if (svTl && svTl.notes.length > 0) return svTl;
+    }
     if (loadedItBuffer) {
       const itTl = extractItPianoTimeline(loadedItBuffer);
       if (itTl.notes.length > 0) return itTl;
@@ -318,7 +432,18 @@ export default function PianoView({
       if (midiTl.notes.length > 0) return midiTl;
     }
     return extractPianoTimelineFromPatterns(songPatterns, bpm, channels);
-  }, [loadedItBuffer, loadedMidiBuffer, loadedMidiFileName, songPatterns, bpm, channels]);
+  }, [
+    loadedSidBuffer,
+    sidTimeline,
+    loadedSunVoxBuffer,
+    svTimelineRev,
+    loadedItBuffer,
+    loadedMidiBuffer,
+    loadedMidiFileName,
+    songPatterns,
+    bpm,
+    channels
+  ]);
 
   const timelineRef = useRef<PianoTimelineData>(timeline);
   useEffect(() => {
@@ -329,7 +454,7 @@ export default function PianoView({
     if (timeline.activeChannels.length > 0) return timeline.activeChannels;
     return channels
       .filter((c) => c.enabled)
-      .slice(0, 16)
+      .slice(0, MAX_CHANNELS)
       .map((c) => ({
         channel: c.id - 1,
         name: c.label || c.soundFontPreset?.replace(/^gm_/, '').toUpperCase() || c.chip.split(' ')[0],
@@ -381,7 +506,7 @@ export default function PianoView({
   useEffect(() => {
     let rafId = 0;
 
-    const renderFrame = () => {
+    const renderFrame = (frameTimeMs: number) => {
       rafId = requestAnimationFrame(renderFrame);
       const canvas = canvasRef.current;
       const ctx = canvas?.getContext('2d');
@@ -402,30 +527,78 @@ export default function PianoView({
       const geom = keyGeomRef.current;
       const { keys, keyByMidi, centers, whiteKeyW } = geom;
 
-      // 1. Resolve high-precision current playback timestamp inside timeline
-      let curTime = 0;
+      // 1. Resolve raw playback position + smooth 60fps phase-locked clock across all engines
+      let rawTime = 0;
+      let enginePlaying = st.isPlaying;
+      let baseSpeed = 1.0;
+      let tickKey = '';
+      let tickSec = 0;
+
       const rate = Math.max(0.25, Math.min(4.0, st.bpm / (st.baseSongBpm || 125)));
-      if (tl.sourceKind === 'midi' && st.loadedMidiBuffer) {
-        if (st.isPlaying && WorkletSynthBridge.isSequencerPlaying()) {
-          curTime = WorkletSynthBridge.getSequencerProgress(rate).currentTime;
-        } else if (st.isPlaying) {
-          curTime = getMidiPlaybackProgress(st.bpm, st.baseSongBpm).ratio * tl.durationSeconds;
+      const sidLoadedNow = TinyRsidBridge.getState().hasSidLoaded;
+
+      if (tl.sourceKind === 'sid' && st.loadedSidBuffer) {
+        if (sidLoadedNow) {
+          const sidProg = TinyRsidBridge.getProgress();
+          rawTime = sidProg.elapsedSeconds;
+          enginePlaying = st.isPlaying && sidProg.playing;
         } else if (st.seekRatio > 0) {
-          curTime = st.seekRatio * tl.durationSeconds;
+          rawTime = st.seekRatio * tl.durationSeconds;
         } else {
-          curTime = st.liveElapsedSec * rate;
+          rawTime = st.liveElapsedSec;
         }
+        baseSpeed = 1.0;
+      } else if (tl.sourceKind === 'sunvox' && st.loadedSunVoxBuffer) {
+        const svProg = SunVoxBridge.getProgress();
+        enginePlaying = st.isPlaying || svProg.playing;
+        if (svProg.playing) {
+          if (svStepSyncRef.current.line !== svProg.currentLine) {
+            svStepSyncRef.current = { line: svProg.currentLine, wallTimeMs: frameTimeMs };
+          }
+          const curLineSec = SunVoxBridge.getElapsedSecondsForLine(svProg.currentLine);
+          const nextLineSec = SunVoxBridge.getElapsedSecondsForLine(svProg.currentLine + 1);
+          const lineDur = Math.max(0.02, nextLineSec - curLineSec);
+          const subSec = Math.min(
+            lineDur * 1.15,
+            Math.max(0, (frameTimeMs - svStepSyncRef.current.wallTimeMs) / 1000)
+          );
+          rawTime = curLineSec + subSec;
+          tickKey = `sv:${svProg.currentLine}`;
+          tickSec = curLineSec;
+        } else {
+          rawTime = svProg.elapsedSeconds;
+        }
+        baseSpeed = 1.0;
+      } else if (tl.sourceKind === 'midi' && st.loadedMidiBuffer) {
+        if (st.isPlaying && WorkletSynthBridge.isSequencerPlaying()) {
+          rawTime = WorkletSynthBridge.getSequencerProgress(rate).currentTime;
+        } else if (st.isPlaying) {
+          rawTime = getMidiPlaybackProgress(st.bpm, st.baseSongBpm).ratio * tl.durationSeconds;
+        } else if (st.seekRatio > 0) {
+          rawTime = st.seekRatio * tl.durationSeconds;
+        } else {
+          rawTime = st.liveElapsedSec * rate;
+        }
+        baseSpeed = rate;
       } else if (st.loadedItBuffer) {
+        const itRate = Math.max(0.25, Math.min(3.0, st.bpm / (st.baseSongBpm || 125)));
         const itProg = ImpulseTrackerBridge.getPlaybackProgress();
         if (itProg.totalSeconds > 0) {
-          curTime = itProg.ratio * tl.durationSeconds;
+          rawTime = itProg.ratio * tl.durationSeconds;
+          enginePlaying = st.isPlaying && itProg.isPlaying;
         } else {
           const secPerRow = 60 / Math.max(30, st.bpm) / 4;
-          const subRow = st.isPlaying
-            ? Math.min(1, (performance.now() - stepSyncRef.current.wallTimeMs) / (secPerRow * 1000))
+          const baseRowSec = (st.currentPatternIndex * st.rowsPerPattern + st.activeRow) * secPerRow;
+          const subSec = st.isPlaying
+            ? Math.min(secPerRow * 1.15, Math.max(0, (frameTimeMs - stepSyncRef.current.wallTimeMs) / 1000))
             : 0;
-          curTime = (st.currentPatternIndex * st.rowsPerPattern + st.activeRow + subRow) * secPerRow;
+          rawTime = baseRowSec + subSec;
+          if (st.isPlaying) {
+            tickKey = `it:${st.currentPatternIndex}:${st.activeRow}`;
+            tickSec = baseRowSec;
+          }
         }
+        baseSpeed = itRate;
       } else if (st.loadedFurBuffer || st.loadedFtmDiverted) {
         const secPerRow = 60 / Math.max(30, st.bpm) / 4;
         const orderOffsets = tl.orderStartSec;
@@ -433,42 +606,142 @@ export default function PianoView({
           const furProg = FurnaceBridge.getPlaybackProgress();
           const furOrder = Math.max(0, furProg.orderIdx || 0);
           const furRow = Math.max(0, furProg.rowIdx || 0);
-          const furKey = `${furOrder}:${furRow}`;
+          const furKey = `fur:${furOrder}:${furRow}`;
           if (furStepSyncRef.current.key !== furKey) {
-            furStepSyncRef.current = { key: furKey, wallTimeMs: performance.now() };
+            furStepSyncRef.current = { key: furKey, wallTimeMs: frameTimeMs };
           }
-          const subRow = Math.min(
-            0.98,
-            Math.max(0, (performance.now() - furStepSyncRef.current.wallTimeMs) / (secPerRow * 1000))
-          );
           if (orderOffsets && orderOffsets.length > 0 && furOrder < orderOffsets.length) {
-            curTime = orderOffsets[furOrder] + (furRow + subRow) * secPerRow;
+            const baseRowSec = orderOffsets[furOrder] + furRow * secPerRow;
+            const subSec = Math.min(
+              secPerRow * 1.15,
+              Math.max(0, (frameTimeMs - furStepSyncRef.current.wallTimeMs) / 1000)
+            );
+            rawTime = baseRowSec + subSec;
+            tickKey = furKey;
+            tickSec = baseRowSec;
           } else if (furProg.totalSeconds > 0) {
-            curTime = furProg.ratio * tl.durationSeconds;
+            rawTime = furProg.ratio * tl.durationSeconds;
           } else {
-            curTime = (furOrder * st.rowsPerPattern + furRow + subRow) * secPerRow;
+            const baseRowSec = (furOrder * st.rowsPerPattern + furRow) * secPerRow;
+            const subSec = Math.min(
+              secPerRow * 1.15,
+              Math.max(0, (frameTimeMs - furStepSyncRef.current.wallTimeMs) / 1000)
+            );
+            rawTime = baseRowSec + subSec;
+            tickKey = furKey;
+            tickSec = baseRowSec;
           }
         } else {
           const baseOrdSec =
             orderOffsets && st.currentPatternIndex < orderOffsets.length
               ? orderOffsets[st.currentPatternIndex]
               : st.currentPatternIndex * st.rowsPerPattern * secPerRow;
-          curTime = baseOrdSec + st.activeRow * secPerRow;
+          rawTime = baseOrdSec + st.activeRow * secPerRow;
         }
+        baseSpeed = 1.0;
       } else {
         const secPerRow = 60 / Math.max(30, st.bpm) / 4;
-        const subRow = st.isPlaying
-          ? Math.min(0.98, Math.max(0, (performance.now() - stepSyncRef.current.wallTimeMs) / (secPerRow * 1000)))
-          : 0;
         const orderOffsets = tl.orderStartSec;
         const baseOrdSec =
           orderOffsets && st.currentPatternIndex < orderOffsets.length
             ? orderOffsets[st.currentPatternIndex]
             : st.currentPatternIndex * st.rowsPerPattern * secPerRow;
-        curTime = baseOrdSec + (st.activeRow + subRow) * secPerRow;
+        const baseRowSec = baseOrdSec + st.activeRow * secPerRow;
+        const subSec = st.isPlaying
+          ? Math.min(secPerRow * 1.15, Math.max(0, (frameTimeMs - stepSyncRef.current.wallTimeMs) / 1000))
+          : 0;
+        rawTime = baseRowSec + subSec;
+        if (st.isPlaying) {
+          tickKey = `pat:${st.currentPatternIndex}:${st.activeRow}`;
+          tickSec = baseRowSec;
+        }
+        baseSpeed = 1.0;
       }
 
-      curTime = Math.max(0, Math.min(tl.durationSeconds, curTime));
+      rawTime = Math.max(0, Math.min(tl.durationSeconds, rawTime));
+
+      const sc = smoothClockRef.current;
+      const frameDt = sc.lastFrameMs > 0
+        ? Math.min(0.05, Math.max(0, (frameTimeMs - sc.lastFrameMs) / 1000))
+        : 0;
+      sc.lastFrameMs = frameTimeMs;
+
+      let curTime = rawTime;
+      if (!enginePlaying) {
+        sc.smoothSec = rawTime;
+        sc.lastRawSec = rawTime;
+        sc.tickKey = '';
+        sc.lastTickSec = rawTime;
+        sc.windowStartSec = rawTime;
+        sc.windowStartMs = frameTimeMs;
+        sc.adaptiveSpeed = baseSpeed;
+        sc.wasPlaying = false;
+        sc.tlRef = tl;
+        curTime = rawTime;
+      } else if (!sc.wasPlaying || sc.tlRef !== tl) {
+        sc.smoothSec = rawTime;
+        sc.lastRawSec = rawTime;
+        sc.tickKey = tickKey;
+        sc.lastTickSec = tickSec;
+        sc.windowStartSec = tickSec;
+        sc.windowStartMs = frameTimeMs;
+        sc.adaptiveSpeed = baseSpeed;
+        sc.wasPlaying = true;
+        sc.tlRef = tl;
+        curTime = rawTime;
+      } else {
+        const activeSpeed = tickKey ? sc.adaptiveSpeed : baseSpeed;
+        const predSec = sc.smoothSec + frameDt * activeSpeed;
+        const wrappedBack =
+          rawTime < sc.lastRawSec - 0.25 ||
+          (Boolean(tickKey) && tickKey !== sc.tickKey && tickSec < sc.lastTickSec - 0.15);
+        const jumpDiff = Math.abs(rawTime - predSec);
+
+        if (wrappedBack || jumpDiff > 0.55) {
+          sc.smoothSec = rawTime;
+          sc.adaptiveSpeed = baseSpeed;
+          sc.tickKey = tickKey;
+          sc.lastTickSec = tickSec;
+          sc.windowStartSec = tickSec;
+          sc.windowStartMs = frameTimeMs;
+        } else if (tickKey) {
+          let nextSec = predSec;
+          if (tickKey !== sc.tickKey) {
+            const dWindowTick = tickSec - sc.windowStartSec;
+            const dWindowWall = (frameTimeMs - sc.windowStartMs) / 1000;
+            if (dWindowWall >= 0.35 && dWindowTick > 0.02) {
+              const measured = Math.max(0.25, Math.min(4.0, dWindowTick / dWindowWall));
+              sc.adaptiveSpeed = sc.adaptiveSpeed * 0.45 + measured * 0.55;
+              sc.windowStartSec = tickSec;
+              sc.windowStartMs = frameTimeMs;
+            } else if (dWindowWall < 0 || dWindowTick < 0) {
+              sc.windowStartSec = tickSec;
+              sc.windowStartMs = frameTimeMs;
+            }
+            nextSec += (tickSec - nextSec) * 0.28;
+            sc.tickKey = tickKey;
+            sc.lastTickSec = tickSec;
+          } else {
+            const drift = tickSec - nextSec;
+            if (Math.abs(drift) > 0.4) {
+              nextSec += drift * 0.25;
+            }
+          }
+          sc.smoothSec = nextSec;
+        } else {
+          let nextSec = predSec;
+          const err = rawTime - nextSec;
+          if (Math.abs(rawTime - sc.lastRawSec) > 1e-5) {
+            nextSec += err * Math.min(0.45, Math.max(0.15, frameDt * 12));
+          } else if (Math.abs(err) > 0.25) {
+            nextSec += err * Math.min(0.35, frameDt * 8);
+          }
+          sc.smoothSec = nextSec;
+        }
+        sc.lastRawSec = rawTime;
+        curTime = Math.max(0, Math.min(tl.durationSeconds, sc.smoothSec));
+      }
+
       const lookahead = st.lookaheadSec;
       const pxPerSec = hitLineY / Math.max(0.5, lookahead);
 
@@ -492,13 +765,15 @@ export default function PianoView({
         }
       }
 
-      // Horizontal scrolling beat/half-second grid lines
-      const gridStepSec = 0.5;
+      // Horizontal scrolling beat grid lines synchronized with BPM
+      const beatSec = 60 / Math.max(30, st.bpm);
+      const gridStepSec = beatSec * 0.5;
       const firstGrid = Math.ceil(curTime / gridStepSec) * gridStepSec;
       for (let gt = firstGrid; gt <= curTime + lookahead; gt += gridStepSec) {
         const gy = hitLineY - (gt - curTime) * pxPerSec;
-        const isWholeSec = Math.abs(gt - Math.round(gt)) < 0.01;
-        ctx.strokeStyle = isWholeSec ? 'rgba(148, 163, 184, 0.11)' : 'rgba(148, 163, 184, 0.04)';
+        const beatIdx = gt / beatSec;
+        const isWholeBeat = Math.abs(beatIdx - Math.round(beatIdx)) < 0.02;
+        ctx.strokeStyle = isWholeBeat ? 'rgba(148, 163, 184, 0.13)' : 'rgba(148, 163, 184, 0.045)';
         ctx.beginPath();
         ctx.moveTo(0, gy);
         ctx.lineTo(w, gy);
@@ -695,6 +970,33 @@ export default function PianoView({
         }
       }
 
+      // Overlay live C64 SID register gate + frequency states synced to ticker
+      if (st.loadedSidBuffer && st.isPlaying && TinyRsidBridge.getState().hasSidLoaded) {
+        const sidStates = TinyRsidBridge.getVoiceNoteStates();
+        for (let v = 0; v < sidStates.length; v++) {
+          const vs = sidStates[v];
+          if (!vs || !vs.active || vs.muted || !(vs.midiNote > 0)) continue;
+          if (!isChannelVisible(v)) continue;
+          const color = getPianoChannelColor(v);
+          const curX = midiToCanvasX(vs.midiNote, centers);
+          const snapped = Math.max(MIN_PIANO_MIDI, Math.min(MAX_PIANO_MIDI, Math.round(vs.midiNote)));
+          const isFractionalSlide = Math.abs(vs.midiNote - snapped) > 0.06;
+          activeKeyMap.set(snapped, {
+            color,
+            channel: v,
+            exactX: curX,
+            isSliding: isFractionalSlide || Boolean(activeKeyMap.get(snapped)?.isSliding)
+          });
+          if (isFractionalSlide) {
+            slideCursors.push({
+              x: curX,
+              color,
+              midiLabel: midiNoteToName(snapped)
+            });
+          }
+        }
+      }
+
       // Overlay any live interactive pointer-pressed key
       if (pointerPressedMidiRef.current !== null) {
         const pm = pointerPressedMidiRef.current;
@@ -743,6 +1045,27 @@ export default function PianoView({
       ctx.fillStyle = '#09090b';
       ctx.fillRect(0, hitLineY, w, kbH);
 
+      const gCache = cachedKeyGradsRef.current;
+      if (gCache.hitLineY !== hitLineY || gCache.kbH !== kbH || !gCache.whiteIdle || !gCache.blackIdle) {
+        const whiteKeyTop = hitLineY + 1;
+        const whiteKeyHeight = kbH - 2;
+        const wGrad = ctx.createLinearGradient(0, whiteKeyTop, 0, whiteKeyTop + whiteKeyHeight);
+        wGrad.addColorStop(0, '#e4e4e7');
+        wGrad.addColorStop(0.85, '#fafafa');
+        wGrad.addColorStop(1, '#d4d4d8');
+
+        const blackKeyHeight = kbH * 0.62;
+        const bGrad = ctx.createLinearGradient(0, whiteKeyTop, 0, whiteKeyTop + blackKeyHeight);
+        bGrad.addColorStop(0, '#27272a');
+        bGrad.addColorStop(0.75, '#09090b');
+        bGrad.addColorStop(1, '#18181b');
+
+        gCache.hitLineY = hitLineY;
+        gCache.kbH = kbH;
+        gCache.whiteIdle = wGrad;
+        gCache.blackIdle = bGrad;
+      }
+
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         if (k.isBlack) continue;
@@ -756,11 +1079,7 @@ export default function PianoView({
           grad.addColorStop(1, '#ffffff');
           ctx.fillStyle = grad;
         } else {
-          const grad = ctx.createLinearGradient(0, keyTop, 0, keyTop + keyHeight);
-          grad.addColorStop(0, '#e4e4e7');
-          grad.addColorStop(0.85, '#fafafa');
-          grad.addColorStop(1, '#d4d4d8');
-          ctx.fillStyle = grad;
+          ctx.fillStyle = gCache.whiteIdle!;
         }
 
         ctx.fillRect(k.x + 0.5, keyTop, Math.max(1, k.w - 1), keyHeight);
@@ -792,11 +1111,7 @@ export default function PianoView({
           ctx.lineWidth = 1;
           ctx.strokeRect(k.x, keyTop, k.w, k.h);
         } else {
-          const grad = ctx.createLinearGradient(0, keyTop, 0, keyTop + k.h);
-          grad.addColorStop(0, '#27272a');
-          grad.addColorStop(0.75, '#09090b');
-          grad.addColorStop(1, '#18181b');
-          ctx.fillStyle = grad;
+          ctx.fillStyle = gCache.blackIdle!;
           ctx.fillRect(k.x, keyTop, k.w, k.h);
           ctx.strokeStyle = '#000000';
           ctx.lineWidth = 1;
@@ -807,6 +1122,10 @@ export default function PianoView({
       // 6. Update top channel mini-scopes if visible
       if (st.showScopes) {
         const scratch = scopeScratchRef.current;
+        const svReadyForScope = SunVoxBridge.getState().hasSunVoxLoaded;
+        const itReadyForScope = Boolean(st.loadedItBuffer) || ImpulseTrackerBridge.getState().isLoaded;
+        const furReadyForScope = FurnaceBridge.isWasmReady();
+
         for (const chKey of Object.keys(scopeCanvasRefs.current)) {
           const chIdx = Number(chKey);
           const scCanvas = scopeCanvasRefs.current[chIdx];
@@ -823,13 +1142,13 @@ export default function PianoView({
 
           let hasScopeSamples = false;
           if (!isMuted) {
-            if (TinyRsidBridge.getState().hasSidLoaded) {
+            if (sidLoadedNow) {
               hasScopeSamples = TinyRsidBridge.getVoiceScopeSamples(chIdx, scratch).hasData;
-            } else if (SunVoxBridge.getState().hasSunVoxLoaded) {
+            } else if (svReadyForScope) {
               hasScopeSamples = SunVoxBridge.getModuleScopeSamples(chIdx, scratch).hasData;
-            } else if (st.loadedItBuffer || ImpulseTrackerBridge.getState().isLoaded) {
+            } else if (itReadyForScope) {
               hasScopeSamples = ImpulseTrackerBridge.getChannelScopeSamples(chIdx, scratch).hasData;
-            } else if (FurnaceBridge.isWasmReady()) {
+            } else if (furReadyForScope) {
               hasScopeSamples = FurnaceBridge.getChannelScopeSamples(chIdx, scratch).hasData;
             }
 
@@ -979,7 +1298,7 @@ export default function PianoView({
 
           <div className="flex items-center gap-2 text-[11px] font-mono text-zinc-400 truncate">
             <span className="text-zinc-200 font-semibold truncate max-w-[180px] sm:max-w-[260px]">
-              {trackTitle || loadedMidiFileName || 'Untitled Sequence'}
+              {trackTitle || loadedSidFileName || loadedSunVoxFileName || loadedMidiFileName || 'Untitled Sequence'}
             </span>
             <span className="text-zinc-600">·</span>
             <span className="tabular-nums text-cyan-400">
@@ -1087,10 +1406,10 @@ export default function PianoView({
         </div>
       </div>
 
-      {/* CHANNEL MINI-SCOPES STRIP (like SpessaSynth top bar) */}
+      {/* CHANNEL MINI-SCOPES STRIP (up to 48 active channels across SunVox/Furnace/SID/MIDI) */}
       {showScopes && visibleChannelsList.length > 0 && (
-        <div className="grid grid-cols-4 sm:grid-cols-8 xl:grid-cols-[repeat(16,minmax(0,1fr))] gap-1 px-2 py-1.5 bg-[#08090e] border-b border-zinc-800/70">
-          {visibleChannelsList.slice(0, 16).map((chInfo) => {
+        <div className="grid grid-cols-4 sm:grid-cols-8 xl:grid-cols-[repeat(16,minmax(0,1fr))] gap-1 px-2 py-1.5 bg-[#08090e] border-b border-zinc-800/70 max-h-[124px] overflow-y-auto">
+          {visibleChannelsList.slice(0, MAX_CHANNELS).map((chInfo) => {
             const color = getPianoChannelColor(chInfo.channel);
             const chMeta = channels[chInfo.channel];
             const isMuted = Boolean(chMeta?.mute) || (anySoloActive && !chMeta?.solo);
@@ -1171,7 +1490,7 @@ export default function PianoView({
                 No sequence notes in current song buffer yet
               </div>
               <div className="text-[11px] font-mono text-zinc-600 mt-1">
-                Load an .IT, .XM, .MOD, .S3M, .MID, .FUR, or .FTM track to see falling and sliding lines
+                Load an .IT, .XM, .MOD, .S3M, .MID, .SID, .SUNVOX, .FUR, or .FTM track to see falling and sliding lines
               </div>
             </div>
           </div>

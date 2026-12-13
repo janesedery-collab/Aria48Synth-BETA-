@@ -32,7 +32,7 @@ export interface PianoTimelineData {
   maxNoteDurationSec: number;
   activeChannels: PianoChannelSummary[];
   hasSlidingNotes: boolean;
-  sourceKind: 'midi' | 'pattern';
+  sourceKind: 'midi' | 'pattern' | 'sunvox' | 'sid';
   orderStartSec?: number[];
 }
 

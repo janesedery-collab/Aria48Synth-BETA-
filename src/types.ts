@@ -48,7 +48,7 @@ export interface OscilloscopeConfig {
   phaseSync: boolean; // Stabilize waveform at zero-crossing (true) or free-drifting phase (false)
 }
 
-export type EngineKind = 'FURNACE' | 'SF2/SFE' | 'TINYRSID' | 'SUNVOX' | 'TINYSYNTH' | 'IMPULSE';
+export type EngineKind = 'FURNACE' | 'SF2/SFE' | 'TINYRSID' | 'SUNVOX' | 'TINYSYNTH' | 'IMPULSE' | 'FAMISTUDIO';
 
 export interface SoundEnginesConfig {
   spessaSynth: boolean;     // SpessaSynth (WorkletSynthesizer SF2/SF3/DLS/SFe & 16-channel MIDI)
@@ -59,6 +59,7 @@ export interface SoundEnginesConfig {
   sunvox: boolean;          // SunVox WASM (Modular tracker engine for .sunvox)
   furnace: boolean;         // Furnace WASM (Cycle-accurate headless DivEngine chip cores)
   impulseTracker: boolean;  // Impulse Tracker Engine (.IT mixer with NNA, envelopes & SVF filter)
+  famiStudio: boolean;      // FamiStudio Engine (NES 2A03 + VRC6/VRC7/FDS/MMC5/N163/S5B/EPSM)
 }
 
 export type SoundFontInterpolationMode =
@@ -75,6 +76,30 @@ export interface PatternCellData {
   delay?: string;
   fx?: string[]; // Up to 4 Furnace effect columns (e.g. ["0037", "0448", "EC06", "0880"])
 }
+
+export const EMPTY_TRACKER_CELL: Readonly<PatternCellData> = Object.freeze({
+  note: '---',
+  inst: '..',
+  vol: '..',
+  delay: '000',
+});
+
+export const EMPTY_IT_CELL: Readonly<PatternCellData> = Object.freeze({
+  note: '---',
+  inst: '--',
+  vol: '--',
+  fx: Object.freeze([]) as unknown as string[],
+});
+
+export const EMPTY_FTM_FX: readonly string[] = Object.freeze(['....', '....', '....', '....']);
+
+export const EMPTY_FTM_CELL: Readonly<PatternCellData> = Object.freeze({
+  note: '---',
+  inst: '..',
+  vol: '..',
+  delay: '000',
+  fx: EMPTY_FTM_FX as string[],
+});
 
 export type WasmBundleStatus = 'unloaded' | 'loading' | 'ready' | 'error';
 

@@ -36,6 +36,7 @@ class MasterAudioRouterEngine {
     ['TINYRSID', { enabled: true, gain: 0.95 }],
     ['SUNVOX', { enabled: true, gain: 0.95 }],
     ['IMPULSE', { enabled: true, gain: 0.95 }],
+    ['FAMISTUDIO', { enabled: true, gain: 0.95 }],
     ['TINYSYNTH', { enabled: true, gain: 0.65 }],
   ]);
   private masterMixBus: GainNode | null = null;
@@ -46,6 +47,7 @@ class MasterAudioRouterEngine {
   private spectrumScratch = new Uint8Array(512);
   private initialized = false;
   private listeners: Array<() => void> = [];
+  private recordingDestinations = new Set<AudioNode>();
 
   public subscribe(cb: () => void): () => void {
     this.listeners.push(cb);
@@ -79,7 +81,7 @@ class MasterAudioRouterEngine {
     this.masterGain.gain.setValueAtTime(0.95, ctx.currentTime);
 
     this.masterAnalyser = ctx.createAnalyser();
-    this.masterAnalyser.fftSize = 4096;
+    this.masterAnalyser.fftSize = 2048;
     this.masterAnalyser.smoothingTimeConstant = 0.78;
     this.timeDomainScratch = new Float32Array(this.masterAnalyser.fftSize);
     this.spectrumScratch = new Uint8Array(this.masterAnalyser.frequencyBinCount);
@@ -88,12 +90,15 @@ class MasterAudioRouterEngine {
     this.masterLimiter.connect(this.masterGain);
     this.masterGain.connect(this.masterAnalyser);
     this.masterAnalyser.connect(ctx.destination);
+    this.recordingDestinations.forEach((dest) => {
+      try { this.masterGain?.connect(dest); } catch {}
+    });
 
     this.busConfig.forEach((cfg, kind) => {
       const gainNode = ctx.createGain();
       gainNode.gain.setValueAtTime(cfg.enabled ? cfg.gain : 0, ctx.currentTime);
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 4096;
+      analyser.fftSize = 1024;
       analyser.smoothingTimeConstant = 0.75;
       gainNode.connect(analyser);
       analyser.connect(this.masterMixBus!);
@@ -116,6 +121,24 @@ class MasterAudioRouterEngine {
     void ImpulseTrackerBridge.ensureAudioNode(ctx);
 
     return ctx;
+  }
+
+  public connectRecordingDestination(dest: AudioNode) {
+    this.recordingDestinations.add(dest);
+    if (this.masterGain) {
+      try {
+        this.masterGain.connect(dest);
+      } catch {}
+    }
+  }
+
+  public disconnectRecordingDestination(dest: AudioNode) {
+    this.recordingDestinations.delete(dest);
+    if (this.masterGain) {
+      try {
+        this.masterGain.disconnect(dest);
+      } catch {}
+    }
   }
 
   public getAudioContext(): AudioContext | null {
@@ -150,8 +173,11 @@ class MasterAudioRouterEngine {
 
   public setEngineEnabled(kind: EngineKind, enabled: boolean) {
     const cfg = this.busConfig.get(kind);
-    if (cfg) cfg.enabled = enabled;
     const bus = this.buses.get(kind);
+    if (cfg && cfg.enabled === enabled && (!bus || bus.enabled === enabled)) {
+      return;
+    }
+    if (cfg) cfg.enabled = enabled;
     if (bus) {
       bus.enabled = enabled;
       if (this.ctx) {
@@ -159,7 +185,7 @@ class MasterAudioRouterEngine {
       }
     }
     if (kind === 'FURNACE') FurnaceBridge.setEngineEnabled(enabled);
-    if (kind === 'TINYSYNTH') TinySynthBridge.setEnabled(enabled);
+    if (kind === 'TINYSYNTH') TinySynthBridge.setPlaybackMuted(!enabled);
     if (kind === 'IMPULSE') ImpulseTrackerBridge.setEngineEnabled(enabled);
     this.notify();
   }
@@ -217,6 +243,9 @@ class MasterAudioRouterEngine {
     }
     if (lower.endsWith('.it')) {
       return 'IMPULSE';
+    }
+    if (lower.endsWith('.fms')) {
+      return 'FAMISTUDIO';
     }
     return 'FURNACE';
   }

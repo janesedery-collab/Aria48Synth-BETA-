@@ -88,6 +88,14 @@ export interface SpessaCoreBankMetadata {
   loadedAt: number;
 }
 
+export interface SpessaCoreDlsWaveDesc {
+  pcmOffset: number;
+  pcmBytes: number;
+  channels: number;
+  bitsPerSample: number;
+  sampleRate: number;
+}
+
 export interface SpessaCoreSoundFont {
   id: string;
   name: string;
@@ -100,6 +108,12 @@ export interface SpessaCoreSoundFont {
   presetHeaders: SpessaCorePresetHeader[];
   zones: SpessaCoreZone[];
   metadata: SpessaCoreBankMetadata;
+  sourceKind?: 'sfbk' | 'dls' | 'sfe' | 'sfz' | 'pat' | 'fallback';
+  rawBufferRef?: ArrayBuffer;
+  sampleDataStart?: number;
+  sampleDataLen?: number;
+  dlsWaveDescs?: SpessaCoreDlsWaveDesc[];
+  sfeBankRef?: any;
 }
 
 export interface SpessaCoreParseResult {
@@ -162,6 +176,7 @@ class SpessaSynthCoreEngine {
   public readonly engineId = SPRESSASYNTH_CORE_ENGINE_ID;
   private loadedSoundFonts: Map<string, SpessaCoreSoundFont> = new Map();
   private activeSoundFontId: string | null = null;
+  private lastAudioCtx: AudioContext | undefined = undefined;
   private coreLogs: string[] = [];
 
   constructor() {
@@ -250,15 +265,41 @@ class SpessaSynthCoreEngine {
       }
     }
 
+    if (audioCtx) {
+      this.lastAudioCtx = audioCtx;
+    }
+
     const slug = fileName.replace(/\.[^/.]+$/, '').toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 28) || 'bank';
     const finalId = forcedId || `spessa-sf-${slug}-${u8.length}`;
     result.soundFont.id = finalId;
 
     this.loadedSoundFonts.set(result.soundFont.id, result.soundFont);
     this.activeSoundFontId = result.soundFont.id;
+    this.trimDormantBankMemory(result.soundFont.id);
     this.syncCatalogForActiveSoundFont();
     this.coreLogs.push(...logs.slice(-4));
     return result;
+  }
+
+  private trimDormantBankMemory(keepId?: string | null) {
+    // Keep ALL loaded banks in loadedSoundFonts so UI & engine IDs never desync,
+    // while freeing heavy AudioBuffer PCM caches and redundant raw blobs on older dormant banks (>2).
+    if (this.loadedSoundFonts.size <= 2) return;
+    const keys = Array.from(this.loadedSoundFonts.keys());
+    const recentKeep = new Set<string>();
+    if (keepId) recentKeep.add(keepId);
+    if (this.activeSoundFontId) recentKeep.add(this.activeSoundFontId);
+    for (let i = keys.length - 1; i >= 0 && recentKeep.size < 2; i--) {
+      recentKeep.add(keys[i]);
+    }
+    for (const [oldId, oldSf] of this.loadedSoundFonts.entries()) {
+      if (recentKeep.has(oldId)) continue;
+      for (const sh of oldSf.sampleHeaders) {
+        sh.audioBuffer = undefined;
+      }
+      oldSf.rawBufferRef = undefined;
+      oldSf.sfeBankRef = undefined;
+    }
   }
 
   private looksLikeSfzText(u8: Uint8Array): boolean {
@@ -494,6 +535,10 @@ class SpessaSynthCoreEngine {
       sampleHeaders,
       presetHeaders: validPresets,
       zones,
+      sourceKind: 'sfbk',
+      rawBufferRef: arrayBuffer,
+      sampleDataStart,
+      sampleDataLen,
       metadata: {
         engineId: SPRESSASYNTH_CORE_ENGINE_ID,
         bankName,
@@ -772,6 +817,8 @@ class SpessaSynthCoreEngine {
     const presetHeaders: SpessaCorePresetHeader[] = [];
     const zones: SpessaCoreZone[] = [];
 
+    const dlsWaveDescs: SpessaCoreDlsWaveDesc[] = [];
+
     const parseDlsWave = (listStart: number, listEnd: number, idx: number) => {
       let pos = listStart;
       let sampleRate = 22050;
@@ -818,6 +865,8 @@ class SpessaSynthCoreEngine {
         }
         pos += 8 + clen + (clen % 2);
       }
+
+      dlsWaveDescs.push({ pcmOffset, pcmBytes, channels, bitsPerSample, sampleRate });
 
       let audioBuffer: AudioBuffer | undefined;
       if (audioCtx && pcmOffset > 0 && pcmBytes > 0 && sampleHeaders.length < 192) {
@@ -988,6 +1037,9 @@ class SpessaSynthCoreEngine {
       sampleHeaders,
       presetHeaders,
       zones,
+      sourceKind: 'dls',
+      rawBufferRef: arrayBuffer,
+      dlsWaveDescs,
       metadata: {
         engineId: SPRESSASYNTH_CORE_ENGINE_ID,
         bankName,
@@ -1417,6 +1469,8 @@ class SpessaSynthCoreEngine {
         sampleHeaders,
         presetHeaders,
         zones,
+        sourceKind: 'sfe',
+        sfeBankRef: bank,
         metadata: {
           engineId: SPRESSASYNTH_CORE_ENGINE_ID,
           bankName,
@@ -1636,32 +1690,128 @@ class SpessaSynthCoreEngine {
     }
   }
 
+  private canSampleProduceAudio(sf: SpessaCoreSoundFont, sh: SpessaCoreSampleHeader | undefined): boolean {
+    if (!sh) return false;
+    if (sh.audioBuffer) return true;
+    if (sf.sourceKind === 'sfbk' && sf.rawBufferRef && (sf.sampleDataStart || 0) > 0 && sh.end > sh.start) {
+      return true;
+    }
+    if (sf.sourceKind === 'dls' && sf.rawBufferRef && sf.dlsWaveDescs) {
+      return true;
+    }
+    if (sf.sourceKind === 'sfe' && sf.sfeBankRef?.samples) {
+      return true;
+    }
+    return false;
+  }
+
+  private ensureSampleBufferSync(sf: SpessaCoreSoundFont, shIdx: number): AudioBuffer | undefined {
+    const sh = sf.sampleHeaders[shIdx];
+    if (!sh) return undefined;
+    if (sh.audioBuffer) return sh.audioBuffer;
+    const ctx = this.lastAudioCtx;
+    if (!ctx) return undefined;
+
+    if (sf.sourceKind === 'sfbk' && sf.rawBufferRef && sf.sampleDataStart && sf.sampleDataLen) {
+      if (sh.isCompressed) {
+        const startByte = sf.sampleDataStart + sh.start;
+        const endByte = sf.sampleDataStart + sh.end;
+        if (endByte > startByte && endByte <= sf.rawBufferRef.byteLength) {
+          const packet = sf.rawBufferRef.slice(startByte, endByte);
+          void ctx.decodeAudioData(packet).then((decoded) => {
+            sh.audioBuffer = decoded;
+          }).catch(() => {});
+        }
+        return undefined;
+      }
+      const totalPcmSamples = Math.floor(sf.sampleDataLen / 2);
+      const len = Math.max(0, sh.end - sh.start);
+      if (len > 0 && sh.start + len <= totalPcmSamples) {
+        try {
+          const view = new DataView(sf.rawBufferRef);
+          const sr = Math.max(8000, Math.min(96000, sh.sampleRate || 44100));
+          const audioBuf = ctx.createBuffer(1, len, sr);
+          const channelData = audioBuf.getChannelData(0);
+          const byteBase = sf.sampleDataStart + sh.start * 2;
+          for (let i = 0; i < len; i++) {
+            channelData[i] = view.getInt16(byteBase + i * 2, true) / 32768.0;
+          }
+          sh.audioBuffer = audioBuf;
+          return audioBuf;
+        } catch {}
+      }
+    } else if (sf.sourceKind === 'dls' && sf.rawBufferRef && sf.dlsWaveDescs?.[shIdx]) {
+      const desc = sf.dlsWaveDescs[shIdx];
+      const bytesPerFrame = desc.channels * (desc.bitsPerSample === 8 ? 1 : desc.bitsPerSample === 24 ? 3 : 2);
+      const frameCount = Math.floor(desc.pcmBytes / Math.max(1, bytesPerFrame));
+      if (desc.pcmOffset > 0 && frameCount > 0) {
+        try {
+          const u8 = new Uint8Array(sf.rawBufferRef);
+          const view = new DataView(sf.rawBufferRef);
+          const sr = Math.max(8000, Math.min(96000, desc.sampleRate || 22050));
+          const audioBuf = ctx.createBuffer(1, frameCount, sr);
+          const chData = audioBuf.getChannelData(0);
+          for (let f = 0; f < frameCount; f++) {
+            const framePos = desc.pcmOffset + f * bytesPerFrame;
+            if (desc.bitsPerSample === 8) {
+              chData[f] = (u8[framePos] - 128) / 128.0;
+            } else if (desc.bitsPerSample === 24 && framePos + 2 < u8.length) {
+              let s24 = u8[framePos] | (u8[framePos + 1] << 8) | (u8[framePos + 2] << 16);
+              if (s24 & 0x800000) s24 |= ~0xffffff;
+              chData[f] = s24 / 8388608.0;
+            } else if (framePos + 1 < u8.length) {
+              chData[f] = view.getInt16(framePos, true) / 32768.0;
+            }
+          }
+          sh.audioBuffer = audioBuf;
+          return audioBuf;
+        } catch {}
+      }
+    } else if (sf.sourceKind === 'sfe' && sf.sfeBankRef?.samples?.[shIdx]) {
+      try {
+        const s = sf.sfeBankRef.samples[shIdx];
+        const floatData = typeof s.getAudioData === 'function' ? s.getAudioData() : null;
+        if (floatData && floatData.length > 0) {
+          const sr = Math.max(8000, Math.min(96000, Number(s.sampleRate) || 44100));
+          const decodedAudio = ctx.createBuffer(1, floatData.length, sr);
+          decodedAudio.getChannelData(0).set(floatData);
+          sh.audioBuffer = decodedAudio;
+          return decodedAudio;
+        }
+      } catch {}
+    }
+    return undefined;
+  }
+
   /**
    * Direct sample lookup used by spressasynth_lib-master.zip (`SpessaSynthEngine.noteOn`)
    * to render authentic SoundFont samples decoded by `spressasynth_core-master.zip`!
    */
-  public resolveSampleVoice(bank: number, program: number, midiNote: number): SpessaResolvedVoice | null {
+  public resolveSampleVoice(bank: number, program: number, midiNote: number, audioCtx?: AudioContext): SpessaResolvedVoice | null {
+    if (audioCtx && !this.lastAudioCtx) {
+      this.lastAudioCtx = audioCtx;
+    }
     const sf = this.getActiveSoundFont();
     if (!sf || !sf.isCustom || sf.sampleHeaders.length === 0) return null;
 
-    // 1. Exact bank + program + MIDI key range match
+    // 1. Exact bank + program + MIDI key range match (supporting lazy sample decode!)
     let matchedZone = sf.zones.find(
       z =>
         z.bank === bank &&
         z.program === program &&
         midiNote >= z.keyLow &&
         midiNote <= z.keyHigh &&
-        sf.sampleHeaders[z.sampleIndex]?.audioBuffer
+        this.canSampleProduceAudio(sf, sf.sampleHeaders[z.sampleIndex])
     );
 
     // 2. Same bank + program (nearest zone if key outside defined range)
     if (!matchedZone) {
       matchedZone = sf.zones.find(
-        z => z.bank === bank && z.program === program && sf.sampleHeaders[z.sampleIndex]?.audioBuffer
+        z => z.bank === bank && z.program === program && this.canSampleProduceAudio(sf, sf.sampleHeaders[z.sampleIndex])
       );
     }
 
-    // 3. Fallback to Bank 0 + program (or drum bank 128)
+    // 3. Fallback to Bank 0 + program (or first matching preset zone)
     if (!matchedZone && bank !== 0) {
       matchedZone = sf.zones.find(
         z =>
@@ -1669,21 +1819,22 @@ class SpessaSynthCoreEngine {
           z.program === program &&
           midiNote >= z.keyLow &&
           midiNote <= z.keyHigh &&
-          sf.sampleHeaders[z.sampleIndex]?.audioBuffer
-      ) || sf.zones.find(z => z.bank === 0 && z.program === program && sf.sampleHeaders[z.sampleIndex]?.audioBuffer);
+          this.canSampleProduceAudio(sf, sf.sampleHeaders[z.sampleIndex])
+      ) || sf.zones.find(z => z.bank === 0 && z.program === program && this.canSampleProduceAudio(sf, sf.sampleHeaders[z.sampleIndex]));
     }
 
-    // 4. Fallback to any decoded zone in the SoundFont matching program family or index
+    // 4. Match found: lazily decode its AudioBuffer if beyond initial decode limit
     if (matchedZone) {
       const sh = sf.sampleHeaders[matchedZone.sampleIndex];
-      if (sh?.audioBuffer) {
-        const bufSr = sh.audioBuffer.sampleRate || sh.sampleRate || 44100;
+      const audioBuf = sh?.audioBuffer || this.ensureSampleBufferSync(sf, matchedZone.sampleIndex);
+      if (sh && audioBuf) {
+        const bufSr = audioBuf.sampleRate || sh.sampleRate || 44100;
         const hasLoop =
           matchedZone.loopMode > 0 &&
           sh.endLoop > sh.startLoop &&
-          (sh.endLoop - sh.start) <= sh.audioBuffer.length;
+          (sh.endLoop - sh.start) <= audioBuf.length;
         return {
-          buffer: sh.audioBuffer,
+          buffer: audioBuf,
           rootKey: matchedZone.rootKey || sh.originalPitch || 60,
           pitchCorrection: sh.pitchCorrection || 0,
           loopStart: hasLoop ? Math.max(0, sh.startLoop - sh.start) / bufSr : undefined,
@@ -1697,29 +1848,44 @@ class SpessaSynthCoreEngine {
     }
 
     // 5. Fallback if file only had raw samples without pdta preset zones
-    if (sf.zones.length === 0) {
-      const decoded = sf.sampleHeaders.filter(s => s.audioBuffer);
-      if (decoded.length > 0) {
-        const sh = decoded[program % decoded.length];
-        if (sh.audioBuffer) {
-          const bufSr = sh.audioBuffer.sampleRate || sh.sampleRate || 44100;
-          const hasLoop = sh.endLoop > sh.startLoop && (sh.endLoop - sh.start) <= sh.audioBuffer.length;
-          return {
-            buffer: sh.audioBuffer,
-            rootKey: sh.originalPitch || 60,
-            pitchCorrection: sh.pitchCorrection || 0,
-            loopStart: hasLoop ? Math.max(0, sh.startLoop - sh.start) / bufSr : undefined,
-            loopEnd: hasLoop ? Math.max(0, sh.endLoop - sh.start) / bufSr : undefined,
-            attenuationGain: 1.0,
-            sampleRate: bufSr,
-            sampleName: sh.name,
-            soundFontName: sf.name
-          };
-        }
+    if (sf.zones.length === 0 && sf.sampleHeaders.length > 0) {
+      const sIdx = program % sf.sampleHeaders.length;
+      const sh = sf.sampleHeaders[sIdx];
+      const audioBuf = sh?.audioBuffer || this.ensureSampleBufferSync(sf, sIdx);
+      if (sh && audioBuf) {
+        const bufSr = audioBuf.sampleRate || sh.sampleRate || 44100;
+        const hasLoop = sh.endLoop > sh.startLoop && (sh.endLoop - sh.start) <= audioBuf.length;
+        return {
+          buffer: audioBuf,
+          rootKey: sh.originalPitch || 60,
+          pitchCorrection: sh.pitchCorrection || 0,
+          loopStart: hasLoop ? Math.max(0, sh.startLoop - sh.start) / bufSr : undefined,
+          loopEnd: hasLoop ? Math.max(0, sh.endLoop - sh.start) / bufSr : undefined,
+          attenuationGain: 1.0,
+          sampleRate: bufSr,
+          sampleName: sh.name,
+          soundFontName: sf.name
+        };
       }
     }
 
     return null;
+  }
+
+  public needsHydration(id: string): boolean {
+    const sf = this.loadedSoundFonts.get(id);
+    if (!sf || !sf.isCustom) return false;
+    if (sf.rawBufferRef || sf.sfeBankRef) return false;
+    return !sf.sampleHeaders.some(sh => Boolean(sh.audioBuffer));
+  }
+
+  public async hydrateFromBinary(
+    id: string,
+    arrayBuffer: ArrayBuffer,
+    fileName: string,
+    audioCtx?: AudioContext
+  ): Promise<void> {
+    await this.parseAsync(arrayBuffer, audioCtx || this.lastAudioCtx, fileName, id);
   }
 
   private syncCatalogForActiveSoundFont() {
@@ -1738,6 +1904,7 @@ class SpessaSynthCoreEngine {
     }
     if (this.loadedSoundFonts.has(id)) {
       this.activeSoundFontId = id;
+      this.trimDormantBankMemory(id);
     } else {
       // Built-in default IDs disable custom SF sample override so built-in synth voices run
       this.activeSoundFontId = null;
@@ -1747,6 +1914,12 @@ class SpessaSynthCoreEngine {
 
   public removeSoundFont(id: string) {
     if (!id) return;
+    const sf = this.loadedSoundFonts.get(id);
+    if (sf) {
+      for (const sh of sf.sampleHeaders) {
+        sh.audioBuffer = undefined;
+      }
+    }
     this.loadedSoundFonts.delete(id);
     if (this.activeSoundFontId === id) {
       this.activeSoundFontId = null;

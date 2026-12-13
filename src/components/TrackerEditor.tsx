@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Monitor, Music2, Edit3, HelpCircle, Volume2, Upload, Download, CheckCircle2, AlertCircle, Layers, Disc3, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Repeat, PlayCircle, Cpu, Activity, Star, Trash2, Check, Sliders, Zap } from 'lucide-react';
-import { Channel, SoundFontInstrument, SoundEnginesConfig, SoundFontInterpolationMode } from '../types';
+import { Channel, EMPTY_TRACKER_CELL, SoundFontInstrument, SoundEnginesConfig, SoundFontInterpolationMode } from '../types';
 import {
   playNote,
   getSoundEnginesConfig,
@@ -19,6 +19,7 @@ import {
   ImpulseTrackerBridge,
   MasterAudioRouter,
   getAudioContext,
+  selectActiveSoundFont,
   unlockAudioContextSync
 } from './AudioEngine';
 import { SidChipOverride, SidClockOverride } from '../engines/tinyRsidBridge';
@@ -30,7 +31,6 @@ import {
   setInterpolationMode,
   onInterpolationModeChange
 } from '../engines/soundFontInterpolation';
-import { saveSelectedSoundFont } from '../utils/recentSongsManager';
 import { parseChiptuneFileAsync } from '../utils/chiptuneParsers';
 import { getAvailableSoundFontInstruments } from '../utils/soundFontEngine';
 import {
@@ -219,7 +219,8 @@ export default function TrackerEditor({
       tinyRSid: true,
       sunvox: true,
       furnace: true,
-      impulseTracker: true
+      impulseTracker: true,
+      famiStudio: true
     });
   };
 
@@ -231,7 +232,8 @@ export default function TrackerEditor({
     enginesConfig.tinyRSid,
     enginesConfig.sunvox,
     enginesConfig.furnace,
-    enginesConfig.impulseTracker
+    enginesConfig.impulseTracker,
+    enginesConfig.famiStudio
   ].filter(Boolean).length;
 
   const handleTogglePatternChannelMute = (chId: number) => {
@@ -318,7 +320,6 @@ export default function TrackerEditor({
           if (isSoundFontFileName(targetName)) {
             try {
               const { soundFont: spessaSf } = await loadSoundFontIntoCoreAndLib(targetBuf, targetName);
-              saveSelectedSoundFont(spessaSf.id);
               setSoundFontInstruments(getAvailableSoundFontInstruments());
               setImportFeedback({
                 success: true,
@@ -452,7 +453,6 @@ export default function TrackerEditor({
         if (evt.target?.result instanceof ArrayBuffer) {
           try {
             const { soundFont: spessaSf } = await loadSoundFontIntoCoreAndLib(evt.target.result, file.name);
-            saveSelectedSoundFont(spessaSf.id);
             const updatedInstruments = getAvailableSoundFontInstruments();
             setSoundFontInstruments(updatedInstruments);
 
@@ -545,7 +545,7 @@ export default function TrackerEditor({
     const token = normalizeEffectToken(rawToken);
     const updatePat = (prevPat: any[]) => {
       const updated = [...prevPat];
-      const prevCell = updated[rowIndex]?.[chId] || { note: '---', inst: '..', vol: '..', delay: '000' };
+      const prevCell = updated[rowIndex]?.[chId] || EMPTY_TRACKER_CELL;
       const fxArr = Array.isArray(prevCell.fx) ? [...prevCell.fx] : ['....', '....', '....', '....'];
       while (fxArr.length < 4) fxArr.push('....');
       fxArr[fxIndex] = token;
@@ -627,7 +627,7 @@ export default function TrackerEditor({
     const cleanHex = rawInstHex === '..' ? '..' : rawInstHex.toUpperCase().padStart(2, '0');
     const updatePat = (prevPat: any[]) => {
       const updated = [...prevPat];
-      const prevCell = updated[rowIndex]?.[chId] || { note: '---', inst: '..', vol: '..', delay: '000' };
+      const prevCell = updated[rowIndex]?.[chId] || EMPTY_TRACKER_CELL;
       updated[rowIndex] = {
         ...updated[rowIndex],
         [chId]: {
@@ -1072,6 +1072,25 @@ export default function TrackerEditor({
             <span>Impulse Tracker</span>
           </button>
 
+          {/* FamiStudio NES 2A03 + Expansion Audio Engine */}
+          <button
+            id="engine-toggle-famistudio"
+            onClick={() => handleToggleEngine('famiStudio')}
+            className={`px-2.5 py-1 rounded text-[10px] font-bold flex items-center gap-1.5 transition cursor-pointer border ${
+              enginesConfig.famiStudio
+                ? 'bg-rose-950/75 border-rose-500/70 text-rose-300 shadow-[0_0_8px_rgba(244,63,94,0.28)]'
+                : 'bg-zinc-900 border-zinc-800 text-zinc-500 hover:text-zinc-300 opacity-60'
+            }`}
+            title={
+              enginesConfig.famiStudio
+                ? 'FamiStudio NES 2A03 + Expansion Audio (VRC6/VRC7/FDS/MMC5/N163/S5B/EPSM): ACTIVE. Click to mute.'
+                : 'FamiStudio Engine: MUTED. Click to enable.'
+            }
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${enginesConfig.famiStudio ? 'bg-rose-400 shadow-[0_0_6px_rgba(251,113,133,0.9)]' : 'bg-zinc-600'}`} />
+            <span>FamiStudio</span>
+          </button>
+
           <button
             id="tracker-wasm-manager-btn"
             type="button"
@@ -1379,7 +1398,7 @@ export default function TrackerEditor({
                 >
                   <button
                     type="button"
-                    onClick={() => SpessaSynth.setActiveSoundFont(sf.id)}
+                    onClick={() => void selectActiveSoundFont(sf.id)}
                     className="flex items-center gap-1 cursor-pointer hover:text-white font-bold"
                     title={`Activate "${sf.name}" (${sf.instrumentCount} presets)`}
                   >
@@ -1699,7 +1718,7 @@ export default function TrackerEditor({
 
               {/* Data Cells per row */}
               {visibleChannels.map(ch => {
-                const cell = currentPatternRows[rowIndex]?.[ch.id] || { note: '---', inst: '..', vol: '..' };
+                const cell = currentPatternRows[rowIndex]?.[ch.id] || EMPTY_TRACKER_CELL;
                 const isSelected = selectedCell?.row === rowIndex && selectedCell?.col === ch.id;
                 const fxArr: string[] = Array.isArray(cell.fx) ? cell.fx : [];
                 const colWidthClass =

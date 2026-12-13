@@ -7,6 +7,22 @@
  * - /sunvox/sunvox.wasm
  */
 
+import {
+  PianoTimelineData,
+  PianoFallNote,
+  PianoChannelSummary,
+  PitchBendPoint,
+  getNoteBendAtTime,
+} from '../utils/pianoRollExtractor';
+import { MAX_CHANNELS } from '../types';
+
+const SV_NOTE_NAMES = ['C-', 'C#', 'D-', 'D#', 'E-', 'F-', 'F#', 'G-', 'G#', 'A-', 'A#', 'B-'];
+function svMidiToAriaNote(midi: number): string {
+  if (!Number.isFinite(midi) || midi < 0 || midi > 127) return '---';
+  const m = Math.round(midi);
+  return `${SV_NOTE_NAMES[m % 12] || 'C-'}${Math.floor(m / 12) - 1}`;
+}
+
 export const SUNVOX_ENGINE_ID = 'sunvox-wasm-2.1.4';
 export const SUNVOX_JS_URL = '/sunvox/sunvox.js';
 export const SUNVOX_LOADER_URL = '/sunvox/sunvox_lib_loader.js';
@@ -101,6 +117,7 @@ export interface SunVoxRuntimeState {
   effectsActivity: SunVoxEffectActivity[];
   masterVolume: number; // 0..100
   engineEnabled: boolean;
+  timelineRevision: number;
   error: string | null;
 }
 
@@ -205,6 +222,7 @@ class SunVoxBridgeController {
   private onSongEndedCallback: (() => void) | null = null;
   private endedTriggered = false;
   private listeners = new Set<(state: SunVoxRuntimeState) => void>();
+  private recordingDestinations = new Set<AudioNode>();
   private scopeInt16Scratch = new Int16Array(4096);
   private fxScopeInt16Scratch = new Int16Array(128);
   private gestureUnlockBound = false;
@@ -212,6 +230,10 @@ class SunVoxBridgeController {
   private mutedModuleOutputs = new Map<number, number[]>();
   private mutedChannelIndices = new Set<number>();
   private lastChannelSyncSnapshot: Array<{ enabled?: boolean; mute?: boolean; solo?: boolean }> = [];
+  private offlineRenderActive = false;
+  private extractedTimeline: PianoTimelineData | null = null;
+  private extractedAriaPatterns: any[][] | null = null;
+  private lineTimestampsSec: Float64Array | null = null;
 
   private state: SunVoxRuntimeState = {
     hasSunVoxLoaded: false,
@@ -234,6 +256,7 @@ class SunVoxBridgeController {
     effectsActivity: [],
     masterVolume: 85,
     engineEnabled: true,
+    timelineRevision: 0,
     error: null,
   };
 
@@ -264,6 +287,29 @@ class SunVoxBridgeController {
 
   public isLoaded(): boolean {
     return this.state.hasSunVoxLoaded && Boolean(this.currentBuffer);
+  }
+
+  public getExtractedPianoTimeline(): PianoTimelineData | null {
+    return this.extractedTimeline;
+  }
+
+  public getExtractedAriaPatterns(): any[][] | null {
+    return this.extractedAriaPatterns;
+  }
+
+  public getElapsedSecondsForLine(line: number): number {
+    const ts = this.lineTimestampsSec;
+    const dur = Math.max(1, this.state.durationSeconds || 180);
+    if (!ts || ts.length === 0) {
+      const totalLines = Math.max(1, this.state.totalLines || 64);
+      return Math.max(0, Math.min(dur, (line / totalLines) * dur));
+    }
+    const clampedLine = Math.max(0, Math.min(ts.length - 1, line));
+    const lo = Math.floor(clampedLine);
+    const hi = Math.min(ts.length - 1, lo + 1);
+    const frac = clampedLine - lo;
+    const sec = ts[lo] + (ts[hi] - ts[lo]) * frac;
+    return Math.max(0, Math.min(dur, sec));
   }
 
   public setHostAudioContext(ctx: AudioContext | null | undefined) {
@@ -413,7 +459,7 @@ class SunVoxBridgeController {
       const outR = out.numberOfChannels >= 2 ? out.getChannelData(1) : outL;
       const frames = out.length;
 
-      if (!this.state.isPlaying || !this.audioInitialized || !this.slotOpened) {
+      if (this.offlineRenderActive || !this.state.isPlaying || !this.audioInitialized || !this.slotOpened) {
         outL.fill(0);
         if (outR !== outL) outR.fill(0);
         return;
@@ -457,8 +503,29 @@ class SunVoxBridgeController {
 
     node.connect(gain);
     gain.connect(ctx.destination);
+    this.recordingDestinations.forEach((dest) => {
+      try { gain.connect(dest); } catch {}
+    });
     this.scriptNode = node;
     this.masterGainNode = gain;
+  }
+
+  public connectRecordingDestination(dest: AudioNode) {
+    this.recordingDestinations.add(dest);
+    if (this.masterGainNode) {
+      try {
+        this.masterGainNode.connect(dest);
+      } catch {}
+    }
+  }
+
+  public disconnectRecordingDestination(dest: AudioNode) {
+    this.recordingDestinations.delete(dest);
+    if (this.masterGainNode) {
+      try {
+        this.masterGainNode.disconnect(dest);
+      } catch {}
+    }
   }
 
   public async ensureInitialized(): Promise<boolean> {
@@ -794,6 +861,17 @@ class SunVoxBridgeController {
         });
       });
 
+    this.extractTimelineAndPatterns(
+      songName,
+      bpm,
+      tpl,
+      totalLines,
+      totalFrames,
+      sr,
+      patternCount,
+      activeModules
+    );
+
     this.state = {
       ...this.state,
       songName,
@@ -806,7 +884,487 @@ class SunVoxBridgeController {
       patternCount,
       activeModules,
       effectsActivity,
+      timelineRevision: this.state.timelineRevision + 1,
     };
+  }
+
+  private extractTimelineAndPatterns(
+    songName: string,
+    bpm: number,
+    tpl: number,
+    totalLines: number,
+    totalFrames: number,
+    sr: number,
+    patternCount: number,
+    activeModules: SunVoxModuleInfo[]
+  ) {
+    const safeLines = Math.max(1, Math.min(131072, totalLines || 64));
+    const fallbackSecPerLine = (60 / Math.max(30, bpm || 125)) * Math.max(1, tpl || 6) / 24;
+    const lineSec = new Float64Array(safeLines + 1);
+
+    const sv_get_time_map = resolveGlobalSymbol('sv_get_time_map');
+    let usedTimeMap = false;
+    if (typeof sv_get_time_map === 'function' && !this.isLoadedSynthModule) {
+      try {
+        const frameBuf = new Uint32Array(safeLines);
+        const rc = sv_get_time_map(0, 0, safeLines, frameBuf, 1); // flags=1 -> SV_TIME_MAP_FRAMECNT
+        if (rc === 0) {
+          let monotonic = true;
+          let prev = 0;
+          for (let i = 0; i < safeLines; i++) {
+            const f = frameBuf[i] >>> 0;
+            if (f < prev) {
+              monotonic = false;
+              break;
+            }
+            lineSec[i] = f / sr;
+            prev = f;
+          }
+          if (monotonic && prev > 0) {
+            usedTimeMap = true;
+            const totalSongSec = totalFrames > 0 ? totalFrames / sr : prev / sr + fallbackSecPerLine;
+            lineSec[safeLines] = Math.max(lineSec[safeLines - 1] + fallbackSecPerLine, totalSongSec);
+          }
+        }
+      } catch {
+        usedTimeMap = false;
+      }
+    }
+
+    if (!usedTimeMap) {
+      for (let i = 0; i <= safeLines; i++) {
+        lineSec[i] = i * fallbackSecPerLine;
+      }
+    }
+    this.lineTimestampsSec = lineSec;
+
+    const getLineTime = (lineIdx: number): number => {
+      if (lineIdx <= 0) return lineSec[0] || 0;
+      if (lineIdx >= safeLines) {
+        return lineSec[safeLines] + (lineIdx - safeLines) * fallbackSecPerLine;
+      }
+      return lineSec[lineIdx];
+    };
+
+    const durSec = Math.max(1, totalFrames > 0 ? totalFrames / sr : getLineTime(safeLines));
+
+    // Handle single .sunsynth instrument preview cleanly
+    if (this.isLoadedSynthModule) {
+      const modInfo = activeModules.find((m) => m.id === this.loadedSynthModuleId) || activeModules[0];
+      const modName = modInfo?.name || songName || 'SunSynth';
+      const demoNote: PianoFallNote = {
+        id: 1,
+        channel: 0,
+        midiNote: 60,
+        velocity: 112,
+        startSec: 0,
+        endSec: 4.0,
+        bends: [{ timeSec: 0, bendSemitones: 0 }],
+      };
+      const patRows: any[] = Array.from({ length: 64 }, () => ({}));
+      patRows[0][1] = { note: 'C-4', inst: '01', vol: '7F', fx: [] };
+      this.extractedTimeline = {
+        notes: [demoNote],
+        durationSeconds: 4.0,
+        maxNoteDurationSec: 4.0,
+        activeChannels: [
+          {
+            channel: 0,
+            name: modName,
+            isDrum: false,
+            noteCount: 1,
+            hasSlides: false,
+          },
+        ],
+        hasSlidingNotes: false,
+        sourceKind: 'sunvox',
+        orderStartSec: [0],
+      };
+      this.extractedAriaPatterns = [patRows];
+      return;
+    }
+
+    const sv_get_pattern_x = resolveGlobalSymbol('sv_get_pattern_x');
+    const sv_get_pattern_y = resolveGlobalSymbol('sv_get_pattern_y');
+    const sv_get_pattern_tracks = resolveGlobalSymbol('sv_get_pattern_tracks');
+    const sv_get_pattern_lines = resolveGlobalSymbol('sv_get_pattern_lines');
+    const sv_get_pattern_data = resolveGlobalSymbol('sv_get_pattern_data');
+
+    if (typeof sv_get_pattern_data !== 'function' || patternCount <= 0) {
+      this.extractedTimeline = null;
+      this.extractedAriaPatterns = null;
+      return;
+    }
+
+    interface SvPatternMeta {
+      p: number;
+      x: number;
+      y: number;
+      tracks: number;
+      lines: number;
+      data: Uint8Array;
+    }
+
+    const svPatterns: SvPatternMeta[] = [];
+    for (let p = 0; p < Math.min(512, patternCount); p++) {
+      const tracks = typeof sv_get_pattern_tracks === 'function' ? sv_get_pattern_tracks(0, p) : 0;
+      const lines = typeof sv_get_pattern_lines === 'function' ? sv_get_pattern_lines(0, p) : 0;
+      if (tracks <= 0 || lines <= 0) continue;
+      const rawData = sv_get_pattern_data(0, p) as Uint8Array | null;
+      if (!rawData || rawData.length < tracks * lines * 8) continue;
+      const x = typeof sv_get_pattern_x === 'function' ? sv_get_pattern_x(0, p) : 0;
+      const y = typeof sv_get_pattern_y === 'function' ? sv_get_pattern_y(0, p) : 0;
+      // Copy bytes immediately so WASM heap views stay immutable across future calls
+      svPatterns.push({
+        p,
+        x: typeof x === 'number' ? x : 0,
+        y: typeof y === 'number' ? y : 0,
+        tracks,
+        lines,
+        data: rawData.slice(0, tracks * lines * 8),
+      });
+    }
+
+    if (svPatterns.length === 0) {
+      this.extractedTimeline = null;
+      this.extractedAriaPatterns = null;
+      return;
+    }
+
+    // Sort left-to-right on timeline, top-to-bottom vertically
+    svPatterns.sort((a, b) => (a.x !== b.x ? a.x - b.x : a.y !== b.y ? a.y - b.y : a.p - b.p));
+
+    // Pack overlapping pattern tracks into non-conflicting Aria48 channels 0..47 so EVERY simultaneous voice appears!
+    const channelBusyUntilLine = new Int32Array(MAX_CHANNELS).fill(-999999);
+    const patTrackToChan = new Map<string, number>();
+
+    // First group patterns by vertical y lane and check horizontal intervals
+    for (const pat of svPatterns) {
+      const startL = pat.x;
+      const endL = pat.x + pat.lines;
+      // Find lowest contiguous block or allocate track-by-track without overlapping existing active lanes
+      let blockBase = -1;
+      for (let cand = 0; cand <= MAX_CHANNELS - Math.min(MAX_CHANNELS, pat.tracks); cand++) {
+        let fits = true;
+        const span = Math.min(MAX_CHANNELS - cand, pat.tracks);
+        for (let t = 0; t < span; t++) {
+          if (channelBusyUntilLine[cand + t] > startL) {
+            fits = false;
+            break;
+          }
+        }
+        if (fits) {
+          blockBase = cand;
+          break;
+        }
+      }
+
+      if (blockBase >= 0) {
+        const span = Math.min(MAX_CHANNELS - blockBase, pat.tracks);
+        for (let t = 0; t < pat.tracks; t++) {
+          const ch = (blockBase + t) % MAX_CHANNELS;
+          patTrackToChan.set(`${pat.p}:${t}`, ch);
+          if (t < span) {
+            channelBusyUntilLine[ch] = Math.max(channelBusyUntilLine[ch], endL);
+          }
+        }
+      } else {
+        for (let t = 0; t < pat.tracks; t++) {
+          let bestCh = t % MAX_CHANNELS;
+          let earliestFree = channelBusyUntilLine[bestCh];
+          for (let c = 0; c < MAX_CHANNELS; c++) {
+            if (channelBusyUntilLine[c] < earliestFree) {
+              earliestFree = channelBusyUntilLine[c];
+              bestCh = c;
+            }
+          }
+          patTrackToChan.set(`${pat.p}:${t}`, bestCh);
+          channelBusyUntilLine[bestCh] = Math.max(channelBusyUntilLine[bestCh], endL);
+        }
+      }
+    }
+
+    const modNameById = new Map<number, string>();
+    for (const m of activeModules) {
+      modNameById.set(m.id, m.name);
+    }
+
+    const chNoteCounts = new Int32Array(MAX_CHANNELS);
+    const chHasSlides = new Uint8Array(MAX_CHANNELS);
+    const chLastModId = new Int32Array(MAX_CHANNELS).fill(-1);
+    const activeNotes = new Map<number, PianoFallNote>();
+    const notes: PianoFallNote[] = [];
+    let nextNoteId = 1;
+    let hasAnySlides = false;
+
+    const totalOrders = Math.max(1, Math.min(256, Math.ceil(safeLines / 64)));
+    const ariaPatterns: any[][] = Array.from({ length: totalOrders }, () =>
+      Array.from({ length: 64 }, () => ({}))
+    );
+
+    const appendSvBend = (bends: PitchBendPoint[], timeSec: number, bendSemi: number) => {
+      while (bends.length > 0 && bends[bends.length - 1].timeSec > timeSec) {
+        bends.pop();
+      }
+      if (bends.length === 0) {
+        bends.push({ timeSec, bendSemitones: bendSemi });
+        return;
+      }
+      const last = bends[bends.length - 1];
+      if (Math.abs(bendSemi - last.bendSemitones) < 0.015 && timeSec - last.timeSec < 0.02) {
+        last.timeSec = timeSec;
+        return;
+      }
+      bends.push({ timeSec, bendSemitones: bendSemi });
+    };
+
+    interface SvStepEvent {
+      ch: number;
+      note: number;
+      vel: number;
+      modId: number;
+      ee: number;
+      cc: number;
+      xxyy: number;
+    }
+
+    // Collect line-indexed events across all timeline patterns within [0, safeLines)
+    const eventsByLine = new Map<number, SvStepEvent[]>();
+    for (const pat of svPatterns) {
+      for (let l = 0; l < pat.lines; l++) {
+        const globalLine = pat.x + l;
+        if (globalLine < 0 || globalLine >= safeLines) continue;
+        let bucket = eventsByLine.get(globalLine);
+        for (let t = 0; t < pat.tracks; t++) {
+          const off = (l * pat.tracks + t) * 8;
+          const note = pat.data[off];
+          const vel = pat.data[off + 1];
+          const mm = pat.data[off + 2] | (pat.data[off + 3] << 8);
+          const ee = pat.data[off + 4];
+          const cc = pat.data[off + 5];
+          const xxyy = pat.data[off + 6] | (pat.data[off + 7] << 8);
+          if (note === 0 && vel === 0 && mm === 0 && ee === 0 && cc === 0 && xxyy === 0) continue;
+          const ch = patTrackToChan.get(`${pat.p}:${t}`) ?? (t % MAX_CHANNELS);
+          if (!bucket) {
+            bucket = [];
+            eventsByLine.set(globalLine, bucket);
+          }
+          bucket.push({
+            ch,
+            note,
+            vel,
+            modId: mm > 0 ? mm - 1 : -1,
+            ee,
+            cc,
+            xxyy,
+          });
+        }
+      }
+    }
+
+    const sortedLines = Array.from(eventsByLine.keys()).sort((a, b) => a - b);
+    for (const gLine of sortedLines) {
+      const evs = eventsByLine.get(gLine)!;
+      const tStart = getLineTime(gLine);
+      const tEnd = Math.max(tStart + 0.02, getLineTime(gLine + 1));
+      const rowDur = Math.max(0.02, tEnd - tStart);
+      const ordIdx = Math.floor(gLine / 64);
+      const rowIdx = gLine % 64;
+
+      for (const ev of evs) {
+        const { ch, note, vel, modId, ee, xxyy } = ev;
+        if (modId >= 0) {
+          chLastModId[ch] = modId;
+        }
+
+        // Write cell into Aria48 tracker grid (up to 48 channels!)
+        if (ordIdx < ariaPatterns.length) {
+          const existingCell = ariaPatterns[ordIdx][rowIdx][ch + 1] || {};
+          let ariaNote = existingCell.note;
+          if (note >= 1 && note <= 120) {
+            ariaNote = svMidiToAriaNote(Math.max(0, Math.min(127, note + 11)));
+          } else if (note === 128 || note === 129 || note === 130 || note === 131) {
+            ariaNote = '===';
+          }
+          const ariaInst =
+            modId >= 0
+              ? Math.min(255, modId).toString(16).toUpperCase().padStart(2, '0')
+              : existingCell.inst;
+          const ariaVol =
+            vel > 0
+              ? Math.min(64, Math.round(((vel - 1) / 128) * 64))
+                  .toString(16)
+                  .toUpperCase()
+                  .padStart(2, '0')
+              : existingCell.vol;
+          const fxList = Array.isArray(existingCell.fx) ? [...existingCell.fx] : [];
+          if (ee > 0) {
+            const eeHex = ee.toString(16).toUpperCase().padStart(2, '0');
+            const xyHex = (xxyy & 0xff).toString(16).toUpperCase().padStart(2, '0');
+            fxList.push(`${eeHex}${xyHex}`);
+          }
+          ariaPatterns[ordIdx][rowIdx][ch + 1] = {
+            note: ariaNote || '---',
+            inst: ariaInst || '..',
+            vol: ariaVol || '..',
+            fx: fxList.length > 0 ? fxList : undefined,
+          };
+        }
+
+        // Process note events & pitch trajectories for PianoView
+        if (note === 129 || note === 130 || note === 131) {
+          // NOTECMD_ALL_NOTES_OFF / CLEAN_SYNTHS / STOP
+          activeNotes.forEach((open) => {
+            open.endSec = Math.max(open.startSec + 0.035, tStart);
+          });
+          activeNotes.clear();
+          continue;
+        }
+
+        if (note === 128) {
+          // NOTECMD_NOTE_OFF
+          const prev = activeNotes.get(ch);
+          if (prev) {
+            prev.endSec = Math.max(prev.startSec + 0.035, tStart);
+            activeNotes.delete(ch);
+          }
+          continue;
+        }
+
+        if (note === 133) {
+          // NOTECMD_SET_PITCH (0x7800 = C0 = MIDI 12, 0x100 per semitone upward)
+          const targetMidi = Math.max(0, Math.min(127, 12 + (0x7800 - xxyy) / 256));
+          const open = activeNotes.get(ch);
+          if (open) {
+            appendSvBend(open.bends, tStart, targetMidi - open.midiNote);
+            open.endSec = Math.max(open.endSec, tEnd);
+            chHasSlides[ch] = 1;
+            hasAnySlides = true;
+          }
+          continue;
+        }
+
+        if (note >= 1 && note <= 120) {
+          const midi = Math.max(0, Math.min(127, note + 11));
+          const open = activeNotes.get(ch);
+          // Portamento to note (effect 0x03)
+          if (ee === 0x03 && open) {
+            const curBend = getNoteBendAtTime(open, tStart);
+            const targetBend = midi - open.midiNote;
+            const slideSpan = Math.max(rowDur * 0.5, rowDur * 1.5);
+            appendSvBend(open.bends, tStart, curBend);
+            appendSvBend(open.bends, tStart + slideSpan, targetBend);
+            open.endSec = Math.max(open.endSec, tStart + slideSpan + rowDur);
+            chHasSlides[ch] = 1;
+            hasAnySlides = true;
+          } else {
+            if (open) {
+              open.endSec = Math.max(open.startSec + 0.035, tStart);
+            }
+            const velMidi = vel > 0 ? Math.max(20, Math.min(127, vel - 1)) : 104;
+            const newNote: PianoFallNote = {
+              id: nextNoteId++,
+              channel: ch,
+              midiNote: midi,
+              velocity: velMidi,
+              startSec: tStart,
+              endSec: Math.min(durSec, Math.max(tEnd, tStart + 0.12)),
+              bends: [{ timeSec: tStart, bendSemitones: 0 }],
+            };
+            notes.push(newNote);
+            activeNotes.set(ch, newNote);
+            chNoteCounts[ch]++;
+          }
+        }
+
+        // Apply continuous slide effects (01/02/11/12/04) on currently sustaining note
+        const curOpen = activeNotes.get(ch);
+        if (curOpen) {
+          if (ee === 0x01 || ee === 0x11) {
+            const deltaSemi = Math.max(0.15, ((xxyy & 0xff) || 8) / (ee === 0x11 ? 32 : 16));
+            const curBend = getNoteBendAtTime(curOpen, tStart);
+            appendSvBend(curOpen.bends, tStart, curBend);
+            appendSvBend(curOpen.bends, tEnd, Math.min(24, curBend + deltaSemi));
+            curOpen.endSec = Math.max(curOpen.endSec, tEnd);
+            chHasSlides[ch] = 1;
+            hasAnySlides = true;
+          } else if (ee === 0x02 || ee === 0x12) {
+            const deltaSemi = Math.max(0.15, ((xxyy & 0xff) || 8) / (ee === 0x12 ? 32 : 16));
+            const curBend = getNoteBendAtTime(curOpen, tStart);
+            appendSvBend(curOpen.bends, tStart, curBend);
+            appendSvBend(curOpen.bends, tEnd, Math.max(-24, curBend - deltaSemi));
+            curOpen.endSec = Math.max(curOpen.endSec, tEnd);
+            chHasSlides[ch] = 1;
+            hasAnySlides = true;
+          } else if (ee === 0x04) {
+            const depth = Math.max(0.15, ((xxyy & 0x0f) || 3) * 0.08);
+            const curBend = getNoteBendAtTime(curOpen, tStart);
+            appendSvBend(curOpen.bends, tStart, curBend);
+            appendSvBend(curOpen.bends, tStart + rowDur * 0.5, curBend + depth);
+            appendSvBend(curOpen.bends, tEnd, curBend);
+            curOpen.endSec = Math.max(curOpen.endSec, tEnd);
+            chHasSlides[ch] = 1;
+            hasAnySlides = true;
+          }
+        }
+      }
+    }
+
+    // Extend active notes cleanly to next note on same channel or song end (capped nicely at 4s)
+    const notesByCh: PianoFallNote[][] = Array.from({ length: MAX_CHANNELS }, () => []);
+    for (const n of notes) {
+      notesByCh[n.channel].push(n);
+    }
+    for (let ch = 0; ch < MAX_CHANNELS; ch++) {
+      const list = notesByCh[ch];
+      for (let i = 0; i < list.length; i++) {
+        const cur = list[i];
+        const nextStart = i + 1 < list.length ? list[i + 1].startSec : durSec;
+        if (cur.endSec < Math.min(nextStart, cur.startSec + 0.25)) {
+          cur.endSec = Math.min(nextStart, Math.max(cur.endSec, cur.startSec + 0.18));
+        }
+        if (cur.endSec > nextStart) cur.endSec = nextStart;
+      }
+    }
+
+    notes.sort((a, b) => a.startSec - b.startSec);
+
+    let maxNoteDurationSec = 0.5;
+    for (const n of notes) {
+      const d = n.endSec - n.startSec;
+      if (d > maxNoteDurationSec) maxNoteDurationSec = d;
+    }
+
+    const activeChannels: PianoChannelSummary[] = [];
+    for (let ch = 0; ch < MAX_CHANNELS; ch++) {
+      if (chNoteCounts[ch] > 0) {
+        const modId = chLastModId[ch];
+        const modName = modId >= 0 ? modNameById.get(modId) : undefined;
+        activeChannels.push({
+          channel: ch,
+          name: modName || `Track ${ch + 1}`,
+          isDrum: Boolean(modName && /drum|kick|snare|hat|perc|cymbal|clap/i.test(modName)),
+          noteCount: chNoteCounts[ch],
+          hasSlides: Boolean(chHasSlides[ch]),
+        });
+      }
+    }
+
+    const orderStartSec: number[] = [];
+    for (let ord = 0; ord < totalOrders; ord++) {
+      orderStartSec.push(getLineTime(ord * 64));
+    }
+
+    this.extractedTimeline = {
+      notes,
+      durationSeconds: durSec,
+      maxNoteDurationSec,
+      activeChannels,
+      hasSlidingNotes: hasAnySlides,
+      sourceKind: 'sunvox',
+      orderStartSec,
+    };
+    this.extractedAriaPatterns = ariaPatterns;
   }
 
   public getChannelMappedModules(): SunVoxModuleInfo[] {
@@ -1059,6 +1617,9 @@ class SunVoxBridgeController {
     this.endedTriggered = false;
     this.mutedModuleOutputs.clear();
     this.mutedChannelIndices.clear();
+    this.extractedTimeline = null;
+    this.extractedAriaPatterns = null;
+    this.lineTimestampsSec = null;
     this.state = {
       ...this.state,
       hasSunVoxLoaded: false,
@@ -1071,6 +1632,7 @@ class SunVoxBridgeController {
       patternCount: 0,
       activeModules: [],
       effectsActivity: [],
+      timelineRevision: this.state.timelineRevision + 1,
       error: null,
     };
     this.notify();
@@ -1248,12 +1810,13 @@ class SunVoxBridgeController {
       }
     }
 
+    const elapsedSeconds = this.getElapsedSecondsForLine(line);
     const ratio = Math.max(0, Math.min(1, line / totalLines));
     return {
       playing: this.state.isPlaying,
       currentLine: line,
       totalLines,
-      elapsedSeconds: ratio * dur,
+      elapsedSeconds,
       durationSeconds: dur,
       ratio,
     };
@@ -1399,9 +1962,7 @@ class SunVoxBridgeController {
       const sv_end_of_song = resolveGlobalSymbol('sv_end_of_song');
       const rawLine = typeof sv_get_current_line === 'function' ? sv_get_current_line(0) : this.state.currentLine;
       const line = typeof rawLine === 'number' && rawLine >= 0 ? rawLine : this.state.currentLine;
-      const totalLines = Math.max(1, this.state.totalLines || 64);
-      const dur = Math.max(1, this.state.durationSeconds || 180);
-      const elapsedSeconds = Math.max(0, Math.min(dur, (line / totalLines) * dur));
+      const elapsedSeconds = this.getElapsedSecondsForLine(line);
       const updatedEffects = this.sampleLiveEffectsBrightness(this.state.effectsActivity);
 
       this.state = {
@@ -1441,6 +2002,290 @@ class SunVoxBridgeController {
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+  }
+
+  /**
+   * Renders a `.sunvox` or `.sunsynth` buffer completely offline via SunVox 2.1.4 WASM
+   * with per-generator-module oscilloscope capture and clean live state snapshot/restore.
+   */
+  public async renderOfflineAudio(options: {
+    buffer: ArrayBuffer;
+    fileName?: string;
+    sampleRate?: number;
+    targetDurationSeconds?: number;
+    tempoScale?: number;
+    knownDurationSeconds?: number;
+    channels?: Array<{
+      id?: number;
+      chip?: string;
+      soundFontPreset?: string;
+      enabled?: boolean;
+      mute?: boolean;
+      solo?: boolean;
+    }>;
+    scopeStride?: number;
+    onProgress?: (pct: number, stage: string) => void;
+    signal?: AbortSignal;
+  }): Promise<{
+    left: Float32Array;
+    right: Float32Array;
+    sampleRate: number;
+    durationSeconds: number;
+    channelSignals: Float32Array[];
+    channelSignalSampleRate: number;
+    channelLabels: string[];
+  }> {
+    const fileName = options.fileName || 'project.sunvox';
+    const targetSr = Math.max(22050, Math.min(96000, Math.round(options.sampleRate || 44100)));
+    const tempoScale = Math.max(0.25, Math.min(4.0, options.tempoScale || 1.0));
+    const scopeStride = options.scopeStride && options.scopeStride > 0 ? Math.floor(options.scopeStride) : 0;
+    const scopeRate = scopeStride > 0 ? targetSr / scopeStride : targetSr;
+
+    const okInit = await this.ensureInitialized();
+    if (!okInit) {
+      throw new Error('SunVox WASM engine failed to initialize for offline export');
+    }
+
+    const sv_audio_callback = resolveGlobalSymbol('sv_audio_callback');
+    const sv_get_ticks = resolveGlobalSymbol('sv_get_ticks');
+    const sv_get_module_scope2 = resolveGlobalSymbol('sv_get_module_scope2');
+    const sv_play_from_beginning = resolveGlobalSymbol('sv_play_from_beginning');
+    const sv_rewind = resolveGlobalSymbol('sv_rewind');
+    const sv_play = resolveGlobalSymbol('sv_play');
+    const sv_stop = resolveGlobalSymbol('sv_stop');
+    const sv_set_autostop = resolveGlobalSymbol('sv_set_autostop');
+    const sv_end_of_song = resolveGlobalSymbol('sv_end_of_song');
+    const sv_send_event = resolveGlobalSymbol('sv_send_event');
+    const sv_volume = resolveGlobalSymbol('sv_volume');
+
+    if (typeof sv_audio_callback !== 'function') {
+      throw new Error('SunVox sv_audio_callback unavailable');
+    }
+
+    const wasPlaying = this.state.isPlaying;
+    const prevBuf = this.currentBuffer;
+    const prevFileName = this.state.fileName;
+    const prevLine = this.pausedLine || this.state.currentLine || 0;
+    const prevChannels = [...this.lastChannelSyncSnapshot];
+    const prevMasterVol = this.state.masterVolume;
+    const prevEnabled = this.state.engineEnabled;
+
+    this.playGeneration++;
+    this.stopProgressPolling();
+    this.offlineRenderActive = true;
+    try { sv_stop?.(0); } catch {}
+
+    try {
+      this.loadedSignature = null;
+      const loaded = await this.loadBufferIntoSlot(options.buffer.slice(0), fileName);
+      if (!loaded) {
+        throw new Error(`SunVox could not load "${fileName}" for offline export`);
+      }
+
+      if (typeof sv_volume === 'function') {
+        const exportVol = Math.max(200, Math.min(256, Math.round((Math.max(80, prevMasterVol) / 100) * 256)));
+        try { sv_volume(0, exportVol); } catch {}
+      }
+
+      if (options.channels && options.channels.length > 0) {
+        this.syncChannelStates(options.channels);
+      }
+
+      const engineSr = Math.max(22050, Math.min(192000, this.activeSampleRate || 44100));
+      const baseDur =
+        this.state.durationSeconds > 1
+          ? this.state.durationSeconds
+          : options.knownDurationSeconds && options.knownDurationSeconds > 1
+            ? options.knownDurationSeconds
+            : 180;
+      const fullDur = Math.max(1, baseDur / tempoScale + 0.35);
+      const finalDur =
+        options.targetDurationSeconds && options.targetDurationSeconds > 0
+          ? Math.max(0.5, options.targetDurationSeconds)
+          : fullDur;
+
+      const totalOutSamples = Math.max(1, Math.floor(finalDur * targetSr));
+      const scopeSamples = scopeStride > 0 ? Math.max(1, Math.ceil(totalOutSamples / scopeStride)) : 0;
+
+      const outL = new Float32Array(totalOutSamples);
+      const outR = new Float32Array(totalOutSamples);
+      const channelSignals = Array.from({ length: 16 }, () => new Float32Array(scopeSamples));
+
+      const mappedMods = this.getChannelMappedModules();
+      const channelLabels = Array.from({ length: 16 }, (_, idx) => {
+        const mod = mappedMods[idx];
+        const ch = options.channels?.[idx];
+        return ch?.chip || mod?.name || `SV MOD ${String(idx + 1).padStart(2, '0')}`;
+      });
+
+      const chunkFrames = 1024;
+      const interleaved = new Float32Array(chunkFrames * 2);
+      const scopeScratch = new Int16Array(chunkFrames);
+      const modScopeBufs = Array.from({ length: 16 }, () => new Float32Array(chunkFrames));
+      const stepRatio = (engineSr / targetSr) * tempoScale;
+
+      const isLoopTarget = Boolean(options.targetDurationSeconds && options.targetDurationSeconds > 0);
+      sv_set_autostop?.(0, isLoopTarget ? 0 : 1);
+
+      if (this.isLoadedSynthModule && this.loadedSynthModuleId >= 0 && typeof sv_send_event === 'function') {
+        sv_play_from_beginning?.(0);
+        sv_send_event(0, 0, 60, 127, this.loadedSynthModuleId + 1, 0, 0);
+      } else {
+        sv_play_from_beginning?.(0);
+      }
+
+      const pumpNextSunVoxChunk = () => {
+        const ticks = typeof sv_get_ticks === 'function' ? sv_get_ticks() : 0;
+        sv_audio_callback(interleaved, chunkFrames, 0, ticks);
+        if (scopeStride > 0 && typeof sv_get_module_scope2 === 'function') {
+          for (let c = 0; c < 16; c++) {
+            if (this.mutedChannelIndices.has(c)) {
+              modScopeBufs[c].fill(0);
+              continue;
+            }
+            const mod = mappedMods[c];
+            if (mod?.isMuted) {
+              modScopeBufs[c].fill(0);
+              continue;
+            }
+            const targetModId = mod ? mod.id : c < 2 ? 0 : -1;
+            if (targetModId < 0) {
+              modScopeBufs[c].fill(0);
+              continue;
+            }
+            const modCh = targetModId === 0 ? c % 2 : 0;
+            const readCount = sv_get_module_scope2(0, targetModId, modCh, scopeScratch, chunkFrames);
+            const dst = modScopeBufs[c];
+            if (typeof readCount === 'number' && readCount > 0) {
+              const lim = Math.min(chunkFrames, readCount);
+              for (let k = 0; k < lim; k++) {
+                dst[k] = scopeScratch[k] / 32768.0;
+              }
+              if (lim < chunkFrames) dst.fill(0, lim);
+            } else {
+              dst.fill(0);
+            }
+          }
+        }
+      };
+
+      pumpNextSunVoxChunk();
+      let inCursor = 0;
+      let outIdx = 0;
+      let naturalStopSample = -1;
+      const minStopCheckSample = Math.floor(Math.min(finalDur * 0.4, 2) * targetSr);
+
+      while (outIdx < totalOutSamples) {
+        if (outIdx > 0 && outIdx % 22050 === 0) {
+          if (options.signal?.aborted) {
+            throw new DOMException('Export cancelled', 'AbortError');
+          }
+          options.onProgress?.(
+            Math.min(99, Math.round((outIdx / totalOutSamples) * 100)),
+            'Synthesizing SunVox 2.1.4 WASM offline'
+          );
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+
+        while (inCursor >= chunkFrames) {
+          inCursor -= chunkFrames;
+          pumpNextSunVoxChunk();
+        }
+
+        const i0 = Math.floor(inCursor);
+        const frac = inCursor - i0;
+        const i1 = Math.min(chunkFrames - 1, i0 + 1);
+
+        const l0 = interleaved[i0 * 2];
+        const l1 = interleaved[i1 * 2];
+        const r0 = interleaved[i0 * 2 + 1];
+        const r1 = interleaved[i1 * 2 + 1];
+        outL[outIdx] = l0 + frac * (l1 - l0);
+        outR[outIdx] = r0 + frac * (r1 - r0);
+
+        if (scopeStride > 0 && outIdx % scopeStride === 0) {
+          const si = (outIdx / scopeStride) | 0;
+          if (si < scopeSamples) {
+            for (let c = 0; c < 16; c++) {
+              if (this.mutedChannelIndices.has(c)) continue;
+              const mb = modScopeBufs[c];
+              channelSignals[c][si] = Math.max(-1, Math.min(1, mb[i0] + frac * (mb[i1] - mb[i0])));
+            }
+          }
+        }
+
+        outIdx++;
+        inCursor += stepRatio;
+
+        if (!isLoopTarget && !this.isLoadedSynthModule && outIdx > minStopCheckSample && outIdx % 1024 === 0) {
+          if (typeof sv_end_of_song === 'function' && sv_end_of_song(0) !== 0) {
+            if (naturalStopSample < 0) {
+              naturalStopSample = outIdx + Math.floor(0.35 * targetSr);
+            }
+            if (outIdx >= naturalStopSample) {
+              break;
+            }
+          }
+        }
+      }
+
+      const finalOutL = outIdx < totalOutSamples && outIdx > 0 ? outL.subarray(0, outIdx) : outL;
+      const finalOutR = outIdx < totalOutSamples && outIdx > 0 ? outR.subarray(0, outIdx) : outR;
+      const finalScopeSamples = scopeStride > 0 ? Math.max(1, Math.ceil(finalOutL.length / scopeStride)) : 0;
+      const finalChannelSignals =
+        scopeStride > 0 && finalScopeSamples < scopeSamples
+          ? channelSignals.map((arr) => arr.subarray(0, finalScopeSamples))
+          : channelSignals;
+
+      for (let i = 0; i < finalOutL.length; i++) {
+        const lv = finalOutL[i];
+        if (lv > 0.95 || lv < -0.95) finalOutL[i] = Math.tanh(lv);
+        const rv = finalOutR[i];
+        if (rv > 0.95 || rv < -0.95) finalOutR[i] = Math.tanh(rv);
+      }
+
+      options.onProgress?.(100, 'Offline SunVox audio ready');
+      return {
+        left: finalOutL,
+        right: finalOutR,
+        sampleRate: targetSr,
+        durationSeconds: finalOutL.length / targetSr,
+        channelSignals: finalChannelSignals,
+        channelSignalSampleRate: scopeRate,
+        channelLabels,
+      };
+    } finally {
+      try { sv_stop?.(0); } catch {}
+      this.loadedSignature = null;
+      this.offlineRenderActive = false;
+
+      if (prevBuf && prevFileName) {
+        this.currentBuffer = prevBuf;
+        try {
+          await this.loadBufferIntoSlot(prevBuf, prevFileName);
+          if (prevChannels.length > 0) {
+            this.syncChannelStates(prevChannels);
+          }
+          sv_rewind?.(0, prevLine);
+          this.pausedLine = prevLine;
+          if (wasPlaying) {
+            sv_play?.(0);
+            this.state = { ...this.state, isPlaying: true };
+            this.startProgressPolling();
+          } else {
+            this.state = { ...this.state, isPlaying: false, currentLine: prevLine };
+          }
+          this.notify();
+        } catch {}
+      }
+
+      this.state = {
+        ...this.state,
+        masterVolume: prevMasterVol,
+        engineEnabled: prevEnabled,
+      };
+      this.applyVolumeToEngine();
     }
   }
 }

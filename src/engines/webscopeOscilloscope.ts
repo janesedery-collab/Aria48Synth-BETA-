@@ -101,13 +101,7 @@ export const WEBSCOPE_PRESETS: Record<WebScopePreset, {
 class WebScopeEngine {
   public readonly engineId = WEBSCOPE_ENGINE_ID;
   private timeDomainBuffer = new Float32Array(4096);
-  private workletScratchBuffer = new Float32Array(4096);
-  private spessaScratchBuffer = new Float32Array(4096);
-  private directAudioScratchBuffer = new Float32Array(4096);
-  private sidScratchBuffer = new Float32Array(4096);
-  private sunvoxScratchBuffer = new Float32Array(4096);
-  private furnaceScratchBuffer = new Float32Array(4096);
-  private impulseScratchBuffer = new Float32Array(4096);
+  private scratchBuffer = new Float32Array(4096);
   private directAudioAnalysers: AnalyserNode[] = [];
   private directAudioPlaying = false;
 
@@ -125,7 +119,7 @@ class WebScopeEngine {
     this.directAudioAnalysers = [];
     for (let i = 0; i < 16; i++) {
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 4096;
+      analyser.fftSize = 2048;
       analyser.smoothingTimeConstant = 0.8;
       this.directAudioAnalysers.push(analyser);
     }
@@ -277,25 +271,25 @@ class WebScopeEngine {
         FurnaceBridge.isWasmReady();
 
       if (useSidTrace) {
-        const sidRes = TinyRsidBridge.getVoiceScopeSamples(channelIndex, this.sidScratchBuffer);
+        const sidRes = TinyRsidBridge.getVoiceScopeSamples(channelIndex, this.scratchBuffer);
         if (sidRes.hasData) {
-          this.timeDomainBuffer.set(this.sidScratchBuffer);
+          this.timeDomainBuffer.set(this.scratchBuffer);
           peakLevel = sidRes.peak;
           sumSquares = sidRes.sumSq;
           hasSignal = true;
         }
       } else if (useSunVoxTrace) {
-        const svRes = SunVoxBridge.getModuleScopeSamples(channelIndex, this.sunvoxScratchBuffer);
+        const svRes = SunVoxBridge.getModuleScopeSamples(channelIndex, this.scratchBuffer);
         if (svRes.hasData) {
-          this.timeDomainBuffer.set(this.sunvoxScratchBuffer);
+          this.timeDomainBuffer.set(this.scratchBuffer);
           peakLevel = svRes.peak;
           sumSquares = svRes.sumSq;
           hasSignal = true;
         }
       } else if (useImpulseTrace) {
-        const itRes = ImpulseTrackerBridge.getChannelScopeSamples(channelIndex, this.impulseScratchBuffer);
+        const itRes = ImpulseTrackerBridge.getChannelScopeSamples(channelIndex, this.scratchBuffer);
         if (itRes.hasData) {
-          this.timeDomainBuffer.set(this.impulseScratchBuffer);
+          this.timeDomainBuffer.set(this.scratchBuffer);
           peakLevel = itRes.peak;
           sumSquares = itRes.sumSq;
           hasSignal = true;
@@ -303,9 +297,9 @@ class WebScopeEngine {
       }
 
       if (!hasSignal && useFurnaceTrace) {
-        const furRes = FurnaceBridge.getChannelScopeSamples(channelIndex, this.furnaceScratchBuffer);
+        const furRes = FurnaceBridge.getChannelScopeSamples(channelIndex, this.scratchBuffer);
         if (furRes.hasData) {
-          this.timeDomainBuffer.set(this.furnaceScratchBuffer);
+          this.timeDomainBuffer.set(this.scratchBuffer);
           peakLevel = furRes.peak;
           sumSquares = furRes.sumSq;
           hasSignal = true;
@@ -313,29 +307,48 @@ class WebScopeEngine {
       }
 
       if (!hasSignal) {
-        const workletRes = readAnalyser(WorkletSynthBridge.getChannelAnalyser(channelIndex), this.workletScratchBuffer);
-        const spessaRes = readAnalyser(SpessaSynth.getChannelAnalyser(channelIndex), this.spessaScratchBuffer);
-        const directRes = readAnalyser(this.getDirectAudioAnalyser(channelIndex), this.directAudioScratchBuffer);
+        let bestPeak = -1;
+        let bestSumSq = 0;
+        let bestLen = 0;
+        let hasBest = false;
 
-        let best = workletRes;
-        if (spessaRes && (!best || spessaRes.peak > best.peak)) {
-          best = spessaRes;
-        }
-        if (directRes && (!best || this.directAudioPlaying || directRes.peak > best.peak)) {
-          best = directRes;
+        const workletRes = readAnalyser(WorkletSynthBridge.getChannelAnalyser(channelIndex), this.scratchBuffer);
+        if (workletRes) {
+          this.timeDomainBuffer.set(workletRes.buf.subarray(0, workletRes.len), 0);
+          bestPeak = workletRes.peak;
+          bestSumSq = workletRes.sumSq;
+          bestLen = workletRes.len;
+          hasBest = true;
         }
 
-        if (best) {
-          this.timeDomainBuffer.set(best.buf.subarray(0, best.len), 0);
-          validLen = best.len;
-          peakLevel = best.peak;
-          sumSquares = best.sumSq;
+        const spessaRes = readAnalyser(SpessaSynth.getChannelAnalyser(channelIndex), this.scratchBuffer);
+        if (spessaRes && (!hasBest || spessaRes.peak > bestPeak)) {
+          this.timeDomainBuffer.set(spessaRes.buf.subarray(0, spessaRes.len), 0);
+          bestPeak = spessaRes.peak;
+          bestSumSq = spessaRes.sumSq;
+          bestLen = spessaRes.len;
+          hasBest = true;
+        }
+
+        const directRes = readAnalyser(this.getDirectAudioAnalyser(channelIndex), this.scratchBuffer);
+        if (directRes && (!hasBest || this.directAudioPlaying || directRes.peak > bestPeak)) {
+          this.timeDomainBuffer.set(directRes.buf.subarray(0, directRes.len), 0);
+          bestPeak = directRes.peak;
+          bestSumSq = directRes.sumSq;
+          bestLen = directRes.len;
+          hasBest = true;
+        }
+
+        if (hasBest) {
+          validLen = bestLen;
+          peakLevel = bestPeak;
+          sumSquares = bestSumSq;
           hasSignal = peakLevel > 0.0005;
         }
 
         // Fallback to IT master engine analyser if per-channel trace isn't populated yet during live audition
         if (!hasSignal && useImpulseTrace && itState.activeNotes[channelIndex]) {
-          const itBusRes = readAnalyser(MasterAudioRouter.getEngineAnalyser('IMPULSE'), this.impulseScratchBuffer);
+          const itBusRes = readAnalyser(MasterAudioRouter.getEngineAnalyser('IMPULSE'), this.scratchBuffer);
           if (itBusRes && itBusRes.peak > 0.0005) {
             this.timeDomainBuffer.set(itBusRes.buf.subarray(0, itBusRes.len), 0);
             validLen = itBusRes.len;

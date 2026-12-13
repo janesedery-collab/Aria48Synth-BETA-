@@ -41,6 +41,8 @@ class ImpulseTrackerBridgeSingleton {
   private channelScopePeaks = new Float32Array(16);
   private patternLoopEnabled = false;
   private patternLoopUiIdx = 0;
+  private currentTempoScale = 1.0;
+  private lastWorkletStateWallMs = 0;
   private listeners = new Set<(st: ImpulseTrackerState) => void>();
 
   private state: ImpulseTrackerState = {
@@ -158,6 +160,7 @@ class ImpulseTrackerBridgeSingleton {
               this.channelScopePeaks[c] = pk;
             }
           }
+          this.lastWorkletStateWallMs = performance.now();
           this.state = {
             ...this.state,
             isPlaying: Boolean(msg.isPlaying),
@@ -267,6 +270,7 @@ class ImpulseTrackerBridgeSingleton {
       this.seekToRatio(opts.startOffsetSeconds / this.state.totalSeconds);
     }
     this.workletNode.port.postMessage({ type: 'play' });
+    this.lastWorkletStateWallMs = performance.now();
     this.state.isPlaying = true;
     this.emit();
     return true;
@@ -279,6 +283,7 @@ class ImpulseTrackerBridgeSingleton {
       await this.ctx.resume();
     }
     this.workletNode?.port.postMessage({ type: 'play' });
+    this.lastWorkletStateWallMs = performance.now();
     this.state.isPlaying = true;
     this.emit();
   }
@@ -286,6 +291,7 @@ class ImpulseTrackerBridgeSingleton {
   public pause(): void {
     this.workletNode?.port.postMessage({ type: 'pause' });
     this.state.isPlaying = false;
+    this.lastWorkletStateWallMs = performance.now();
     this.state.activeNotes = new Array(16).fill(null);
     this.clearScopeBuffers();
     this.emit();
@@ -294,6 +300,7 @@ class ImpulseTrackerBridgeSingleton {
   public stop(): void {
     this.workletNode?.port.postMessage({ type: 'stop' });
     this.state.isPlaying = false;
+    this.lastWorkletStateWallMs = 0;
     this.state.elapsedSeconds = 0;
     this.state.ratio = 0;
     this.state.orderIdx = 0;
@@ -323,6 +330,7 @@ class ImpulseTrackerBridgeSingleton {
     this.workletNode?.port.postMessage({ type: 'seek', ratio: clamped });
     this.state.ratio = clamped;
     this.state.elapsedSeconds = clamped * this.state.totalSeconds;
+    this.lastWorkletStateWallMs = performance.now();
     this.emit();
   }
 
@@ -408,6 +416,7 @@ class ImpulseTrackerBridgeSingleton {
   }
 
   public setTempoScale(scale: number): void {
+    this.currentTempoScale = Math.max(0.25, Math.min(3.0, Number(scale) || 1.0));
     this.workletNode?.port.postMessage({ type: 'setTempoScale', scale });
   }
 
@@ -483,11 +492,19 @@ class ImpulseTrackerBridgeSingleton {
     rowIdx: number;
     tempo: number;
   } {
+    let elapsed = this.state.elapsedSeconds;
+    const total = this.state.totalSeconds;
+    let ratio = this.state.ratio;
+    if (this.state.isPlaying && total > 0 && this.lastWorkletStateWallMs > 0) {
+      const dt = Math.max(0, Math.min(0.16, (performance.now() - this.lastWorkletStateWallMs) / 1000));
+      elapsed = Math.min(total, Math.max(0, elapsed + dt * this.currentTempoScale));
+      ratio = Math.max(0, Math.min(1, elapsed / total));
+    }
     return {
       isPlaying: this.state.isPlaying,
-      elapsedSeconds: this.state.elapsedSeconds,
-      totalSeconds: this.state.totalSeconds,
-      ratio: this.state.ratio,
+      elapsedSeconds: elapsed,
+      totalSeconds: total,
+      ratio,
       orderIdx: this.state.orderIdx,
       rowIdx: this.state.rowIdx,
       tempo: this.state.tempo,

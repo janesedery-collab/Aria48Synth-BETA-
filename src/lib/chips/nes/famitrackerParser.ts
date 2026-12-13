@@ -21,6 +21,7 @@ import {
   FamiTrackerSong,
   NesMachineStandard,
 } from './types';
+import { EMPTY_FTM_CELL } from '../../../types';
 import { buildFamiTrackerChannelDescriptors, decodeExpansionMask } from './dnEffects';
 
 const FTM_NOTE_NAMES = ['C-', 'C#', 'D-', 'D#', 'E-', 'F-', 'F#', 'G-', 'G#', 'A-', 'A#', 'B-'];
@@ -981,7 +982,7 @@ export function convertFamiTrackerToAriaPatterns(
     const patGrid: any[] = Array.from({ length: rowCap }, () => {
       const rowObj: any = {};
       for (let c = 1; c <= Math.max(8, chCount); c++) {
-        rowObj[c] = { note: '---', inst: '..', vol: '..', delay: '000', fx: ['....', '....', '....', '....'] };
+        rowObj[c] = EMPTY_FTM_CELL;
       }
       return rowObj;
     });
@@ -1013,7 +1014,7 @@ export function convertFamiTrackerToAriaPatterns(
       Array.from({ length: rowCap }, () => {
         const rowObj: any = {};
         for (let c = 1; c <= 8; c++) {
-          rowObj[c] = { note: '---', inst: '..', vol: '..', delay: '000', fx: ['....', '....', '....', '....'] };
+          rowObj[c] = EMPTY_FTM_CELL;
         }
         return rowObj;
       })

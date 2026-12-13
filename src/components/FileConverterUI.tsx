@@ -1,8 +1,10 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Upload, HelpCircle, FileAudio, RotateCw, CheckCircle2, Download, Disc3, Music, Play, Volume2, Star, Trash2, Check, ChevronDown, ChevronUp, Cpu, FileText, Database } from 'lucide-react';
+import { EMPTY_IT_CELL } from '../types';
 import { parseChiptuneFileAsync } from '../utils/chiptuneParsers';
 import {
   generateFastTrackerXmBuffer,
+  generateFurnaceFurBuffer,
   generateMidiFileBuffer,
   generateProTrackerModBuffer,
   generateScreamTrackerS3mBuffer
@@ -21,6 +23,7 @@ import {
   isSoundFontFileName,
   loadSoundFontIntoCoreAndLib,
   onDefaultSoundFontChange,
+  selectActiveSoundFont,
   setDefaultSoundFontId,
   SOUNDFONT_ACCEPT_ATTR,
   unlockAudioContextSync
@@ -303,7 +306,7 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
             allPats.forEach((rowList, patIdx) => {
               const pid = `P${String(patIdx + 1).padStart(2, '0')}`;
               const chGrid: any[][] = Array.from({ length: 48 }, () =>
-                Array.from({ length: 64 }, () => ({ note: '---', inst: '--', vol: '--', fx: [] }))
+                Array.from({ length: 64 }, () => EMPTY_IT_CELL)
               );
               for (let r = 0; r < Math.min(64, rowList.length); r++) {
                 const rowObj = rowList[r] || {};
@@ -317,6 +320,9 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
             });
             const itBuf = generateImpulseTrackerItBuffer(songTitle, songBpm, [], itPatMap, itOrder);
             nextBlobUrl = URL.createObjectURL(new Blob([new Uint8Array(itBuf)], { type: 'audio/x-it' }));
+          } else if (selectedFormat === '.FUR') {
+            const furBuf = generateFurnaceFurBuffer(allPats, songTitle, songBpm);
+            nextBlobUrl = URL.createObjectURL(new Blob([furBuf], { type: 'application/octet-stream' }));
           } else if (selectedFormat === '.JSON') {
             const jsonStr = JSON.stringify({
               title: songTitle,
@@ -761,7 +767,7 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
                  >
                    <button
                      type="button"
-                     onClick={() => SpessaSynth.setActiveSoundFont(sf.id)}
+                     onClick={() => void selectActiveSoundFont(sf.id)}
                      className="flex items-center gap-1.5 text-left cursor-pointer hover:text-white"
                      title={`Activate "${sf.name}" (${sf.instrumentCount} presets)`}
                    >
@@ -878,6 +884,7 @@ export default function FileConverterUI({ onImportSequence }: FileConverterUIPro
                   <option value=".XM">.XM (FastTracker II Extended Module)</option>
                   <option value=".S3M">.S3M (ScreamTracker 3 Module)</option>
                   <option value=".IT">.IT (Impulse Tracker Module)</option>
+                  <option value=".FUR">.FUR (Furnace Tracker Module)</option>
                   <option value=".JSON">.JSON (Aria48 Tracker Pattern Matrix)</option>
                 </select>
               </div>

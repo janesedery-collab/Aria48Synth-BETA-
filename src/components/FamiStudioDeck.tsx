@@ -1,0 +1,588 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Play,
+  Pause,
+  Square,
+  Upload,
+  Download,
+  Volume2,
+  VolumeX,
+  Cpu,
+  Music,
+  Sliders,
+  Disc,
+  Radio,
+  CheckCircle2,
+} from 'lucide-react';
+import {
+  FamiStudioBridge,
+  FamiStudioStateSnapshot,
+  FAMISTUDIO_ENGINE_ID,
+} from '../engines/FamiStudioBridge';
+import {
+  ALL_FAMISTUDIO_EXPANSIONS,
+  FamiStudioExpansion,
+  famiStudioSongToAriaPatterns,
+} from '../engines/famistudioParser';
+import { PatternCellData } from '../types';
+import {
+  getSoundEnginesConfig,
+  onSoundEnginesChange,
+  setSoundEnginesConfig,
+  unlockAudioContextSync,
+} from './AudioEngine';
+
+interface FamiStudioDeckProps {
+  onSyncPatterns?: (patterns: Record<string, PatternCellData[][]>, title: string, bpm: number) => void;
+}
+
+const AUDITION_KEYS = [
+  { note: 48, label: 'C3', sharp: false },
+  { note: 50, label: 'D3', sharp: false },
+  { note: 52, label: 'E3', sharp: false },
+  { note: 53, label: 'F3', sharp: false },
+  { note: 55, label: 'G3', sharp: false },
+  { note: 57, label: 'A3', sharp: false },
+  { note: 59, label: 'B3', sharp: false },
+  { note: 60, label: 'C4', sharp: false },
+  { note: 61, label: 'C#', sharp: true },
+  { note: 62, label: 'D4', sharp: false },
+  { note: 63, label: 'D#', sharp: true },
+  { note: 64, label: 'E4', sharp: false },
+  { note: 65, label: 'F4', sharp: false },
+  { note: 67, label: 'G4', sharp: false },
+  { note: 69, label: 'A4', sharp: false },
+  { note: 72, label: 'C5', sharp: false },
+];
+
+const DUTY_LABELS = ['12.5%', '25%', '50%', '75%'];
+
+export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) {
+  const [snap, setSnap] = useState<FamiStudioStateSnapshot>(() => FamiStudioBridge.getState());
+  const [engineEnabled, setEngineEnabled] = useState<boolean>(
+    () => getSoundEnginesConfig().famiStudio
+  );
+  const [selectedCh, setSelectedCh] = useState<number>(0);
+  const [selectedInst, setSelectedInst] = useState<number>(0);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const ctx = unlockAudioContextSync();
+    if (ctx) FamiStudioBridge.setHostAudioContext(ctx);
+    const unsub = FamiStudioBridge.subscribe((next) => setSnap(next));
+    const unsubEng = onSoundEnginesChange((eng) => setEngineEnabled(eng.famiStudio));
+    return () => {
+      unsub();
+      unsubEng();
+    };
+  }, []);
+
+  const project = FamiStudioBridge.getProject();
+  const activeSong = FamiStudioBridge.getActiveSong();
+  const activeInst = project.instruments[selectedInst] || project.instruments[0];
+
+  const handleToggleEngine = () => {
+    unlockAudioContextSync();
+    setSoundEnginesConfig({ famiStudio: !engineEnabled });
+  };
+
+  const handlePlayPause = () => {
+    const ctx = unlockAudioContextSync();
+    if (ctx) FamiStudioBridge.setHostAudioContext(ctx);
+    if (snap.isPlaying) {
+      FamiStudioBridge.pause();
+    } else {
+      FamiStudioBridge.play(ctx || undefined);
+    }
+  };
+
+  const handleStop = () => {
+    FamiStudioBridge.stop();
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const ctx = unlockAudioContextSync();
+      if (ctx) FamiStudioBridge.setHostAudioContext(ctx);
+      const buf = await file.arrayBuffer();
+      const loaded = await FamiStudioBridge.loadFromBuffer(buf, file.name);
+      const patterns = famiStudioSongToAriaPatterns(loaded, 0);
+      const firstSong = loaded.songs[0];
+      if (onSyncPatterns && firstSong) {
+        onSyncPatterns(patterns, loaded.name, firstSong.bpm);
+      }
+      setSelectedCh(0);
+      setSelectedInst(0);
+      setStatusMsg(`Loaded "${loaded.name}" (${loaded.sourceFormat.toUpperCase()} · ${loaded.songs.length} song(s), ${loaded.instruments.length} inst).`);
+      setTimeout(() => setStatusMsg(null), 4000);
+    } catch (err: any) {
+      setStatusMsg(`Import failed: ${err?.message || 'Unsupported file'}`);
+    }
+  };
+
+  const handleExportTxt = () => {
+    const text = FamiStudioBridge.exportProjectText();
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const slug = (project.name || 'famistudio-project').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    a.download = `${slug}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setStatusMsg(`Exported "${slug}.txt" in FamiStudio Text format.`);
+    setTimeout(() => setStatusMsg(null), 3500);
+  };
+
+  const handleSyncToTracker = () => {
+    const patterns = famiStudioSongToAriaPatterns(project, snap.songIndex);
+    onSyncPatterns?.(patterns, `${project.name} - ${activeSong?.name || 'Song'}`, snap.bpm);
+    setStatusMsg('Synced current FamiStudio song patterns to Tracker & Piano View.');
+    setTimeout(() => setStatusMsg(null), 3000);
+  };
+
+  const handleAudition = (midiNote: number) => {
+    const ctx = unlockAudioContextSync();
+    if (ctx) FamiStudioBridge.setHostAudioContext(ctx);
+    FamiStudioBridge.auditionNote(selectedCh, midiNote, 0.28, selectedInst);
+  };
+
+  return (
+    <div className="h-full w-full flex flex-col gap-4 overflow-y-auto font-mono text-zinc-200 pb-6">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".fms,.txt"
+        onChange={(e) => void handleImportFile(e)}
+        className="hidden"
+      />
+
+      {/* Header & Transport */}
+      <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-lg bg-rose-950/50 border border-rose-500/40 flex items-center justify-center shrink-0">
+            <Radio size={18} className="text-rose-400" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-sm font-bold text-white tracking-wide">
+                FamiStudio Engine Deck
+              </h2>
+              <span className="text-[10px] text-zinc-500">{FAMISTUDIO_ENGINE_ID}</span>
+            </div>
+            <p className="text-[11px] text-zinc-400 font-sans truncate">
+              {project.name} · NES 2A03{snap.expansions.length > 0 ? ` + ${snap.expansions.join(', ')}` : ''} · {snap.pal ? 'PAL 50Hz' : 'NTSC 60Hz'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={handleToggleEngine}
+            className={`px-3 py-1.5 rounded-lg border text-[11px] font-bold transition cursor-pointer ${
+              engineEnabled
+                ? 'bg-emerald-950/60 border-emerald-500/60 text-emerald-300'
+                : 'bg-zinc-900 border-zinc-700 text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            {engineEnabled ? 'Engine ON' : 'Engine OFF'}
+          </button>
+          <button
+            type="button"
+            onClick={handlePlayPause}
+            className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+          >
+            {snap.isPlaying ? <Pause size={13} /> : <Play size={13} />}
+            {snap.isPlaying ? 'Pause' : 'Play'}
+          </button>
+          <button
+            type="button"
+            onClick={handleStop}
+            className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+          >
+            <Square size={12} />
+            Stop
+          </button>
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-cyan-600/50 text-cyan-300 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+          >
+            <Upload size={13} />
+            Import .fms / .txt
+          </button>
+          <button
+            type="button"
+            onClick={handleExportTxt}
+            className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+          >
+            <Download size={13} />
+            Export .txt
+          </button>
+        </div>
+      </div>
+
+      {statusMsg && (
+        <div className="bg-emerald-950/40 border border-emerald-700/50 rounded-lg px-3 py-2 text-[11px] text-emerald-300 flex items-center gap-2">
+          <CheckCircle2 size={13} />
+          <span>{statusMsg}</span>
+        </div>
+      )}
+
+      {/* Playback Scrubber & Song Controls */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        <section className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-100">
+              Song & Timing
+            </h3>
+            <span className="text-[10px] text-zinc-400 tabular-nums">
+              PAT {String(snap.currentPattern).padStart(2, '0')} · ROW {String(snap.currentRow).padStart(2, '0')}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+            <label className="flex flex-col gap-1 sm:col-span-2">
+              <span className="text-[10px] uppercase tracking-wider text-zinc-400">Active Song</span>
+              <select
+                value={snap.songIndex}
+                onChange={(e) => FamiStudioBridge.setSongIndex(Number(e.target.value))}
+                className="bg-zinc-900 border border-zinc-700 rounded-lg px-2 py-1.5 text-zinc-100 text-xs focus:outline-none"
+              >
+                {project.songs.map((s, i) => (
+                  <option key={i} value={i}>
+                    {i + 1}. {s.name} ({s.bpm} BPM)
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <div className="flex flex-col gap-1">
+              <span className="text-[10px] uppercase tracking-wider text-zinc-400">Region</span>
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() => FamiStudioBridge.setPal(false)}
+                  className={`py-1.5 rounded-lg border text-[10px] font-bold cursor-pointer ${
+                    !snap.pal
+                      ? 'bg-cyan-950/60 border-cyan-500/60 text-cyan-300'
+                      : 'bg-zinc-900 border-zinc-800 text-zinc-400'
+                  }`}
+                >
+                  NTSC
+                </button>
+                <button
+                  type="button"
+                  onClick={() => FamiStudioBridge.setPal(true)}
+                  className={`py-1.5 rounded-lg border text-[10px] font-bold cursor-pointer ${
+                    snap.pal
+                      ? 'bg-amber-950/60 border-amber-500/60 text-amber-300'
+                      : 'bg-zinc-900 border-zinc-800 text-zinc-400'
+                  }`}
+                >
+                  PAL
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <label className="flex flex-col gap-1">
+            <div className="flex justify-between text-[10px] text-zinc-400">
+              <span>Tempo (BPM)</span>
+              <span className="tabular-nums text-zinc-100 font-bold">{snap.bpm} BPM</span>
+            </div>
+            <input
+              type="range"
+              min={40}
+              max={280}
+              value={snap.bpm}
+              onChange={(e) => FamiStudioBridge.setBpm(Number(e.target.value))}
+              className="accent-rose-400"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <div className="flex justify-between text-[10px] text-zinc-400">
+              <span>Position</span>
+              <span className="tabular-nums text-zinc-200">
+                {Math.round(snap.progressRatio * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1000}
+              value={Math.round(snap.progressRatio * 1000)}
+              onChange={(e) => FamiStudioBridge.seekRatio(Number(e.target.value) / 1000)}
+              className="accent-cyan-400"
+            />
+          </label>
+
+          <div className="flex items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={handleSyncToTracker}
+              className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-emerald-600/50 text-emerald-300 text-[11px] font-bold cursor-pointer"
+            >
+              Sync Song to Tracker & Piano View
+            </button>
+          </div>
+        </section>
+
+        {/* Expansion Chip Rack */}
+        <section className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
+            <div className="flex items-center gap-2">
+              <Cpu size={15} className="text-amber-400" />
+              <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-100">
+                NES Expansion Audio Rack
+              </h3>
+            </div>
+            <span className="text-[10px] text-zinc-500 font-sans">
+              {snap.channelCount} total channels
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div className="p-2 rounded-lg border border-emerald-600/50 bg-emerald-950/30 text-emerald-300 text-center">
+              <div className="text-[11px] font-bold">2A03</div>
+              <div className="text-[9px] text-emerald-400/80">Base NES</div>
+            </div>
+            {ALL_FAMISTUDIO_EXPANSIONS.map((exp: FamiStudioExpansion) => {
+              const active = snap.expansions.includes(exp);
+              return (
+                <button
+                  key={exp}
+                  type="button"
+                  onClick={() => FamiStudioBridge.toggleExpansion(exp)}
+                  className={`p-2 rounded-lg border text-center transition cursor-pointer ${
+                    active
+                      ? 'border-amber-500/60 bg-amber-950/40 text-amber-300'
+                      : 'border-zinc-800 bg-zinc-900/50 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700'
+                  }`}
+                >
+                  <div className="text-[11px] font-bold">{exp}</div>
+                  <div className="text-[9px] opacity-80">{active ? 'Enabled' : 'Off'}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* DPCM Sample Bank */}
+          <div className="pt-2 border-t border-zinc-800/70 flex flex-col gap-2">
+            <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-zinc-400">
+              <Disc size={12} className="text-rose-400" />
+              <span>DPCM Sample Bank ({project.dpcmSamples.length})</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {project.dpcmSamples.length === 0 ? (
+                <span className="text-[10px] text-zinc-500">No DPCM samples in project.</span>
+              ) : (
+                project.dpcmSamples.map((s, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => FamiStudioBridge.auditionDpcmSample(idx)}
+                    className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-rose-950/50 border border-zinc-700 hover:border-rose-500/50 text-[10px] text-zinc-200 cursor-pointer"
+                  >
+                    {s.name} ({s.data.byteLength} B)
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Channel Matrix */}
+      <section className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-100">
+            Channel Matrix ({activeSong?.channels.length || 0})
+          </h3>
+          <span className="text-[10px] text-zinc-500 font-sans">Click a channel to audition</span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2.5">
+          {(activeSong?.channels || []).map((ch, idx) => {
+            const activeMidi = snap.activeNotes[idx] ?? -1;
+            const isSel = selectedCh === idx;
+            return (
+              <div
+                key={`${ch.type}-${idx}`}
+                onClick={() => setSelectedCh(idx)}
+                className={`p-2.5 rounded-lg border flex flex-col gap-2 cursor-pointer transition ${
+                  isSel
+                    ? 'bg-zinc-900/90 border-rose-500/60'
+                    : 'bg-zinc-900/40 border-zinc-800 hover:border-zinc-700'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-bold text-zinc-100 truncate">{ch.label}</div>
+                    <div className="text-[9px] text-zinc-500 tabular-nums">
+                      {ch.expansion} {activeMidi >= 0 ? `· NOTE ${activeMidi}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        FamiStudioBridge.setChannelSolo(idx, !ch.solo);
+                      }}
+                      className={`px-1.5 py-0.5 rounded border text-[9px] font-bold cursor-pointer ${
+                        ch.solo
+                          ? 'bg-amber-950/60 border-amber-500/60 text-amber-300'
+                          : 'bg-zinc-950 border-zinc-700 text-zinc-500'
+                      }`}
+                    >
+                      S
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        FamiStudioBridge.setChannelMute(idx, !ch.mute);
+                      }}
+                      className={`p-1 rounded border cursor-pointer ${
+                        ch.mute
+                          ? 'bg-rose-950/60 border-rose-500/60 text-rose-300'
+                          : 'bg-zinc-950 border-zinc-700 text-zinc-400'
+                      }`}
+                    >
+                      {ch.mute ? <VolumeX size={11} /> : <Volume2 size={11} />}
+                    </button>
+                  </div>
+                </div>
+                <label className="flex flex-col gap-0.5 text-[9px] text-zinc-400" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex justify-between tabular-nums">
+                    <span>VOL</span>
+                    <span className="text-zinc-200">{ch.volume}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={ch.volume}
+                    onChange={(e) => FamiStudioBridge.setChannelVolume(idx, Number(e.target.value))}
+                    className="accent-rose-400"
+                  />
+                </label>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Instrument & Envelope Editor + Keyboard */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        <section className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
+            <div className="flex items-center gap-2">
+              <Sliders size={14} className="text-cyan-400" />
+              <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-100">
+                Instrument & Duty Editor
+              </h3>
+            </div>
+            <span className="text-[10px] text-zinc-500">{project.instruments.length} inst</span>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {project.instruments.map((inst, idx) => (
+              <button
+                key={idx}
+                type="button"
+                onClick={() => setSelectedInst(idx)}
+                className={`px-2.5 py-1 rounded-lg border text-[10px] font-bold cursor-pointer ${
+                  selectedInst === idx
+                    ? 'bg-cyan-950/60 border-cyan-500/60 text-cyan-200'
+                    : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {String(idx + 1).padStart(2, '0')} · {inst.name}
+              </button>
+            ))}
+          </div>
+
+          {activeInst && (
+            <div className="flex flex-col gap-2 pt-1 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] uppercase tracking-wider text-zinc-400">Pulse Duty Cycle</span>
+                <div className="flex gap-1">
+                  {DUTY_LABELS.map((lbl, d) => (
+                    <button
+                      key={lbl}
+                      type="button"
+                      onClick={() => FamiStudioBridge.updateInstrument(selectedInst, { dutyCycle: d })}
+                      className={`px-2 py-1 rounded border text-[10px] font-bold cursor-pointer ${
+                        activeInst.dutyCycle === d
+                          ? 'bg-amber-950/60 border-amber-500/60 text-amber-300'
+                          : 'bg-zinc-900 border-zinc-800 text-zinc-400'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {activeInst.envelopes.Volume && (
+                <div className="bg-zinc-900/70 border border-zinc-800 rounded-lg p-2.5 flex flex-col gap-1.5">
+                  <div className="flex justify-between text-[10px] text-zinc-400">
+                    <span>Volume Envelope</span>
+                    <span className="tabular-nums text-zinc-300">
+                      Loop: {activeInst.envelopes.Volume.loop >= 0 ? activeInst.envelopes.Volume.loop : 'None'}
+                    </span>
+                  </div>
+                  <div className="flex items-end gap-1 h-12">
+                    {activeInst.envelopes.Volume.values.map((v, i) => (
+                      <div
+                        key={i}
+                        className="flex-1 bg-rose-500/80 rounded-t-sm"
+                        style={{ height: `${Math.max(8, (v / 15) * 100)}%` }}
+                        title={`Step ${i}: ${v}`}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
+        <section className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 flex flex-col gap-3">
+          <div className="flex items-center gap-2 border-b border-zinc-800/80 pb-2">
+            <Music size={14} className="text-rose-400" />
+            <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-100">
+              Audition Keyboard · {activeSong?.channels[selectedCh]?.label || 'Pulse 1'}
+            </h3>
+          </div>
+          <div className="flex gap-1 overflow-x-auto pb-1">
+            {AUDITION_KEYS.map((k) => (
+              <button
+                key={k.note}
+                type="button"
+                onClick={() => handleAudition(k.note)}
+                className={`min-w-[36px] flex-1 h-16 rounded-lg border text-[10px] font-bold transition cursor-pointer ${
+                  k.sharp
+                    ? 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-300'
+                    : 'bg-zinc-200 hover:bg-white border-zinc-400 text-zinc-900'
+                }`}
+              >
+                {k.label}
+              </button>
+            ))}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

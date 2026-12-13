@@ -36,11 +36,11 @@ import {
   getAudioContext,
   getDefaultSoundFontId,
   onDefaultSoundFontChange,
+  selectActiveSoundFont,
   setDefaultSoundFontId,
   setMidiChannelMuted
 } from './AudioEngine';
 import { getAvailableSoundFontInstruments } from '../utils/soundFontEngine';
-import { getSavedSelectedSoundFont, saveSelectedSoundFont } from '../utils/recentSongsManager';
 import WebMidiDeckPanel, { SequenceMetadataStrip } from './WebMidiDeckPanel';
 
 interface SpessaMidiMixerPanelProps {
@@ -423,8 +423,7 @@ export default function SpessaMidiMixerPanel({
 
   const handleSoundFontSwitch = (sfId: string) => {
     setActiveSoundFontId(sfId);
-    SpessaSynth.setActiveSoundFont(sfId);
-    saveSelectedSoundFont(sfId || getSavedSelectedSoundFont());
+    void selectActiveSoundFont(sfId);
     onSelectSoundFont?.(sfId);
     setSystemLog(`Active SoundFont switched to "${sfId}"`);
   };

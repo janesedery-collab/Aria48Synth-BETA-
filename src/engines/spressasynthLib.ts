@@ -204,7 +204,7 @@ class SpessaSynthEngine {
         panner.pan.setValueAtTime(Math.max(-0.85, Math.min(0.85, panValue)), this.audioCtx.currentTime);
 
         const analyser = this.audioCtx.createAnalyser();
-        analyser.fftSize = 4096;
+        analyser.fftSize = 2048;
         analyser.smoothingTimeConstant = 0.55;
 
         gain.connect(panner);
@@ -655,7 +655,7 @@ class SpessaSynthEngine {
       loopEnd?: number;
       attenuationGain: number;
     } | null = activeSf?.isCustom
-      ? SpessaSynthCore.resolveSampleVoice(coreBank, chState.program, clampedNote)
+      ? SpessaSynthCore.resolveSampleVoice(coreBank, chState.program, clampedNote, ctx)
       : null;
 
     if (!resolvedSample && activeSf?.id !== 'spessa-chiptune-sf2') {

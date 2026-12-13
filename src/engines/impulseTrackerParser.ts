@@ -1,4 +1,4 @@
-import { Channel, DEFAULT_PATTERN_ROWS, MAX_CHANNELS, PatternCellData } from '../types';
+import { Channel, DEFAULT_PATTERN_ROWS, EMPTY_IT_CELL, MAX_CHANNELS, PatternCellData } from '../types';
 import { PianoFallNote, PianoChannelSummary, PianoTimelineData } from '../utils/pianoRollExtractor';
 
 const IT_SEMITONE_MAP: Record<string, number> = {
@@ -1078,12 +1078,7 @@ export function buildAriaPatternsFromIt(mod: ParsedItModule): {
     for (let baseRow = 0; baseRow < srcPat.rows && patSerial <= 64; baseRow += DEFAULT_PATTERN_ROWS) {
       const pName = `P${String(patSerial).padStart(2, '0')}`;
       const grid: PatternCellData[][] = Array.from({ length: MAX_CHANNELS }, () =>
-        Array.from({ length: DEFAULT_PATTERN_ROWS }, () => ({
-          note: '---',
-          inst: '--',
-          vol: '--',
-          fx: [],
-        }))
+        Array.from({ length: DEFAULT_PATTERN_ROWS }, () => EMPTY_IT_CELL as PatternCellData)
       );
 
       for (let r = 0; r < DEFAULT_PATTERN_ROWS; r++) {

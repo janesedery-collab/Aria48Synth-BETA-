@@ -10,7 +10,7 @@
  * - Full reactive state + binary parsers/exporters for `.fur`, `.fui`, `.dmp`, `.opm`, `.fuw`, `.wav`, `.dmc`, `.brr`.
  */
 
-import { WasmBundleStatus } from '../types';
+import { EMPTY_TRACKER_CELL, WasmBundleStatus } from '../types';
 import { AriaFurnaceNodeHandle, createAriaFurnaceNode } from './furnace-worklet';
 import { parseFurnaceEffectToken } from './FurnaceEffectTable';
 import { convertFamiTrackerToAriaPatterns, parseFamiTrackerBinary } from '../lib/chips/nes/famitrackerParser';
@@ -1014,6 +1014,7 @@ class FurnaceBridgeEngine {
       this.wasmEngine.deallocate(ptr);
     }
     if (ok) {
+      this.pendingSongRaw = null;
       this.wasmEngine.setTempoScale?.(this.pendingTempoScale);
       if (typeof this.wasmEngine.syncChannelMutes === 'function') {
         this.wasmEngine.syncChannelMutes(this.channelMuteFlags);
@@ -2144,13 +2145,19 @@ class FurnaceBridgeEngine {
             const rowObj: any = {};
             for (let ch0 = 0; ch0 < chCount; ch0++) {
               const c = cells?.[ch0];
-              rowObj[ch0 + 1] = {
-                note: c?.n || '---',
-                inst: c?.i || '..',
-                vol: c?.v || '..',
-                delay: '000',
-                ...(c?.fx && c.fx !== '...' ? { fx: [c.fx] } : {}),
-              };
+              const hasNote = Boolean(c?.n && c.n !== '---');
+              const hasInst = Boolean(c?.i && c.i !== '..');
+              const hasVol = Boolean(c?.v && c.v !== '..');
+              const hasFx = Boolean(c?.fx && c.fx !== '...');
+              rowObj[ch0 + 1] = !hasNote && !hasInst && !hasVol && !hasFx
+                ? EMPTY_TRACKER_CELL
+                : {
+                    note: c?.n || '---',
+                    inst: c?.i || '..',
+                    vol: c?.v || '..',
+                    delay: '000',
+                    ...(hasFx ? { fx: [c.fx] } : {}),
+                  };
             }
             return rowObj;
           })
@@ -2380,6 +2387,251 @@ class FurnaceBridgeEngine {
       channelsCount: Math.max(5, Math.min(48, mod.channelsCount || totalCh)),
       chipNames: nextSystems.map((s) => s.name),
     };
+  }
+
+  /**
+   * Renders a Furnace/FamiTracker/Furnace-supported module completely offline in an isolated
+   * AriaFurnaceEngine WASM instance without disturbing live playback.
+   */
+  public async renderOffline(options: {
+    buffer: ArrayBuffer;
+    fileName?: string;
+    sampleRate?: number;
+    targetDurationSeconds?: number;
+    tempoScale?: number;
+    knownDurationSeconds?: number;
+    channels?: Array<{
+      id: number;
+      chip?: string;
+      soundFontPreset?: string;
+      enabled?: boolean;
+      mute?: boolean;
+      solo?: boolean;
+    }>;
+    scopeStride?: number;
+    onProgress?: (pct: number, stage: string) => void;
+    signal?: AbortSignal;
+  }): Promise<{
+    left: Float32Array;
+    right: Float32Array;
+    sampleRate: number;
+    durationSeconds: number;
+    channelSignals: Float32Array[];
+    channelSignalSampleRate: number;
+    channelLabels: string[];
+  }> {
+    const wasmReady = await this.ensureWasmLoaded();
+    if (!wasmReady || !this.wasmModule?.AriaFurnaceEngine || !this.wasmModule?.HEAPU8 || !this.wasmModule?.HEAPF32) {
+      throw new Error('Furnace WASM engine is unavailable for offline rendering');
+    }
+
+    const sampleRate = Math.max(22050, Math.min(96000, Math.round(options.sampleRate || 44100)));
+    const tempoScale = Math.max(0.25, Math.min(4.0, options.tempoScale || 1.0));
+    const fileName = options.fileName || 'song.fur';
+    const blockFrames = 1024;
+    const bytes = new Uint8Array(options.buffer);
+
+    const engine = new this.wasmModule.AriaFurnaceEngine();
+    let dataPtr = 0;
+    let outLPtr = 0;
+    let outRPtr = 0;
+    let scopePtr = 0;
+
+    try {
+      engine.init(sampleRate, blockFrames);
+      dataPtr = engine.allocate(Math.max(1, bytes.length));
+      outLPtr = engine.allocate(blockFrames * 4);
+      outRPtr = engine.allocate(blockFrames * 4);
+      scopePtr = engine.allocate(blockFrames * 4);
+
+      this.wasmModule.HEAPU8.set(bytes, dataPtr);
+
+      let loaded = false;
+      if (typeof engine.loadSongWithHint === 'function') {
+        loaded = Boolean(engine.loadSongWithHint(dataPtr, bytes.length, fileName));
+        if (!loaded && fileName.toLowerCase().endsWith('.0cc')) {
+          loaded = Boolean(engine.loadSongWithHint(dataPtr, bytes.length, fileName.replace(/\.0cc$/i, '.ftm')));
+        }
+      } else if (typeof engine.loadSong === 'function') {
+        loaded = Boolean(engine.loadSong(dataPtr, bytes.length));
+      }
+
+      // Free uploaded file bytes in WASM heap immediately after DivEngine parses them
+      engine.deallocate(dataPtr);
+      dataPtr = 0;
+
+      if (!loaded) {
+        throw new Error(`Furnace engine could not decode "${fileName}" for offline export`);
+      }
+
+      let metaJson: any = null;
+      try {
+        metaJson = JSON.parse(engine.getSongMetadata?.() || '{}');
+      } catch {
+        metaJson = null;
+      }
+
+      const muteFlags = new Array<boolean>(48).fill(false);
+      if (Array.isArray(options.channels) && options.channels.length > 0) {
+        const anySolo = options.channels.some((c) => c.enabled !== false && Boolean(c.solo));
+        for (let i = 0; i < options.channels.length; i++) {
+          const c = options.channels[i];
+          const idx = Math.max(0, Math.min(47, (c.id || i + 1) - 1));
+          muteFlags[idx] = Boolean(c.enabled === false || c.mute || (anySolo && !c.solo));
+        }
+      }
+      engine.syncChannelMutes?.(muteFlags);
+      engine.setTempoScale?.(tempoScale);
+
+      const metaDur =
+        typeof metaJson?.totalSeconds === 'number' && metaJson.totalSeconds > 0.5
+          ? metaJson.totalSeconds
+          : 0;
+      const baseDur =
+        metaDur > 0
+          ? metaDur / tempoScale
+          : options.knownDurationSeconds && options.knownDurationSeconds > 0.5
+            ? options.knownDurationSeconds / tempoScale
+            : 60;
+      const fullSongDur = Math.max(0.5, baseDur + 0.35);
+      const finalDur =
+        options.targetDurationSeconds && options.targetDurationSeconds > 0
+          ? Math.max(0.5, options.targetDurationSeconds)
+          : fullSongDur;
+
+      const totalSamples = Math.max(1, Math.floor(finalDur * sampleRate));
+      const scopeStride = options.scopeStride && options.scopeStride > 0 ? Math.floor(options.scopeStride) : 0;
+      const scopeRate = scopeStride > 0 ? sampleRate / scopeStride : sampleRate;
+      const scopeSamples = scopeStride > 0 ? Math.max(1, Math.ceil(totalSamples / scopeStride)) : 0;
+
+      const outL = new Float32Array(totalSamples);
+      const outR = new Float32Array(totalSamples);
+      const channelSignals = Array.from({ length: 16 }, () => new Float32Array(scopeSamples));
+
+      const chCount = Math.max(1, Math.min(16, Number(metaJson?.channelsCount) || 16));
+      const sysLabels: string[] = [];
+      if (Array.isArray(metaJson?.systems)) {
+        for (const sys of metaJson.systems) {
+          const count = Math.max(1, Number(sys?.channels) || 1);
+          const shortName = String(sys?.name || 'FUR').split('(')[0].trim().slice(0, 10) || 'FUR';
+          for (let v = 0; v < count && sysLabels.length < 16; v++) {
+            sysLabels.push(`${shortName} ${v + 1}`);
+          }
+        }
+      }
+      const channelLabels = Array.from({ length: 16 }, (_, idx) => {
+        const ch = options.channels?.[idx];
+        return (
+          ch?.soundFontPreset?.replace(/^gm_/, '').toUpperCase() ||
+          ch?.chip ||
+          sysLabels[idx] ||
+          `FUR CH ${String(idx + 1).padStart(2, '0')}`
+        );
+      });
+
+      engine.play?.();
+
+      let offset = 0;
+      let yieldCounter = 0;
+      let naturalStopFrames = -1;
+      const minExpectedFrames = Math.floor(Math.min(finalDur * 0.45, 2) * sampleRate);
+
+      while (offset < totalSamples) {
+        if (options.signal?.aborted) {
+          throw new DOMException('Export cancelled', 'AbortError');
+        }
+
+        const count = Math.min(blockFrames, totalSamples - offset);
+        const rendered = Number(engine.render(outLPtr, outRPtr, count) || 0);
+        if (rendered <= 0) break;
+
+        const heapF32 = this.wasmModule.HEAPF32 as Float32Array;
+        const lOff = outLPtr >> 2;
+        const rOff = outRPtr >> 2;
+        for (let i = 0; i < rendered; i++) {
+          const idx = offset + i;
+          outL[idx] = heapF32[lOff + i];
+          outR[idx] = heapF32[rOff + i];
+        }
+
+        if (scopeStride > 0 && typeof engine.getChannelScope === 'function') {
+          for (let ch = 0; ch < chCount; ch++) {
+            if (muteFlags[ch]) continue;
+            const scRead = Number(engine.getChannelScope(ch, scopePtr, rendered) || 0);
+            if (scRead > 0) {
+              const sOff = scopePtr >> 2;
+              const dst = channelSignals[ch];
+              for (let i = 0; i < scRead; i++) {
+                const absIdx = offset + i;
+                if (absIdx % scopeStride === 0) {
+                  const si = (absIdx / scopeStride) | 0;
+                  if (si < scopeSamples) {
+                    dst[si] = Math.max(-1, Math.min(1, heapF32[sOff + i] || 0));
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        offset += rendered;
+        yieldCounter += rendered;
+
+        if (!(options.targetDurationSeconds && options.targetDurationSeconds > 0) && offset > minExpectedFrames) {
+          const prog = engine.getPlaybackProgress?.();
+          if (prog && prog.isPlaying === false) {
+            if (naturalStopFrames < 0) {
+              naturalStopFrames = offset + Math.floor(0.35 * sampleRate);
+            }
+            if (offset >= naturalStopFrames) {
+              break;
+            }
+          }
+        }
+
+        if (yieldCounter >= 22050) {
+          yieldCounter = 0;
+          options.onProgress?.(
+            Math.min(99, Math.round((offset / totalSamples) * 100)),
+            'Synthesizing Furnace WASM offline'
+          );
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+      }
+
+      const finalOutL = offset < totalSamples && offset > 0 ? outL.subarray(0, offset) : outL;
+      const finalOutR = offset < totalSamples && offset > 0 ? outR.subarray(0, offset) : outR;
+      const finalScopeSamples = scopeStride > 0 ? Math.max(1, Math.ceil(finalOutL.length / scopeStride)) : 0;
+      const finalChannelSignals =
+        scopeStride > 0 && finalScopeSamples < scopeSamples
+          ? channelSignals.map((arr) => arr.subarray(0, finalScopeSamples))
+          : channelSignals;
+
+      for (let i = 0; i < finalOutL.length; i++) {
+        const lv = finalOutL[i];
+        if (lv > 0.95 || lv < -0.95) finalOutL[i] = Math.tanh(lv);
+        const rv = finalOutR[i];
+        if (rv > 0.95 || rv < -0.95) finalOutR[i] = Math.tanh(rv);
+      }
+
+      options.onProgress?.(100, 'Offline Furnace audio ready');
+      return {
+        left: finalOutL,
+        right: finalOutR,
+        sampleRate,
+        durationSeconds: finalOutL.length / sampleRate,
+        channelSignals: finalChannelSignals,
+        channelSignalSampleRate: scopeRate,
+        channelLabels,
+      };
+    } finally {
+      try { engine.stop?.(); } catch {}
+      try { if (dataPtr) engine.deallocate?.(dataPtr); } catch {}
+      try { if (outLPtr) engine.deallocate?.(outLPtr); } catch {}
+      try { if (outRPtr) engine.deallocate?.(outRPtr); } catch {}
+      try { if (scopePtr) engine.deallocate?.(scopePtr); } catch {}
+      try { engine.delete?.(); } catch {}
+    }
   }
 }
 

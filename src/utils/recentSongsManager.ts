@@ -59,6 +59,21 @@ const DEFAULT_SAMPLE_HISTORY: RecentSong[] = [
 let recentSongsMemoryCache: RecentSong[] | null = null;
 let idbHydrationPromise: Promise<RecentSong[] | null> | null = null;
 
+function stripRecentSongPatterns(song: RecentSong): RecentSong {
+  return {
+    id: song.id,
+    title: song.title,
+    chipType: song.chipType,
+    duration: song.duration,
+    bpm: song.bpm,
+    channelsCount: song.channelsCount,
+    octaveRange: song.octaveRange,
+    playedAt: song.playedAt,
+    patterns: [],
+    channelSoundFonts: song.channelSoundFonts
+  };
+}
+
 function openRecentSongsDb(): Promise<IDBDatabase | null> {
   if (typeof window === 'undefined' || !('indexedDB' in window) || !window.indexedDB) {
     return Promise.resolve(null);
@@ -167,7 +182,7 @@ function hydrateRecentSongsFromIndexedDB(): Promise<RecentSong[] | null> {
     idbHydrationPromise = loadRecentSongsFromIndexedDB().then((idbSongs) => {
       if (idbSongs && idbSongs.length > 0) {
         const base = recentSongsMemoryCache || readLocalStorageRecentSongsRaw() || [];
-        recentSongsMemoryCache = mergeSongLists(idbSongs, base);
+        recentSongsMemoryCache = mergeSongLists(idbSongs, base).map(stripRecentSongPatterns);
       }
       return recentSongsMemoryCache;
     }).catch(() => recentSongsMemoryCache);
@@ -245,10 +260,10 @@ export function getRecentSongs(): RecentSong[] {
   try {
     const localSongs = readLocalStorageRecentSongsRaw();
     if (localSongs) {
-      recentSongsMemoryCache = localSongs;
-      return localSongs;
+      recentSongsMemoryCache = localSongs.map(stripRecentSongPatterns);
+      return recentSongsMemoryCache;
     }
-    recentSongsMemoryCache = [...DEFAULT_SAMPLE_HISTORY];
+    recentSongsMemoryCache = DEFAULT_SAMPLE_HISTORY.map(stripRecentSongPatterns);
     persistRecentSongsToLocalStorage(recentSongsMemoryCache);
     return recentSongsMemoryCache;
   } catch {
@@ -260,10 +275,26 @@ export async function getRecentSongsAsync(): Promise<RecentSong[]> {
   const syncList = getRecentSongs();
   const idbSongs = await loadRecentSongsFromIndexedDB();
   if (idbSongs && idbSongs.length > 0) {
-    recentSongsMemoryCache = mergeSongLists(idbSongs, syncList);
+    recentSongsMemoryCache = mergeSongLists(idbSongs, syncList).map(stripRecentSongPatterns);
     return recentSongsMemoryCache;
   }
   return syncList;
+}
+
+export async function loadRecentSongById(id: string): Promise<RecentSong | null> {
+  if (!id) return null;
+  const idbSongs = await loadRecentSongsFromIndexedDB();
+  if (idbSongs && idbSongs.length > 0) {
+    const exact = idbSongs.find(s => s.id === id);
+    if (exact) return exact;
+  }
+  const localSongs = readLocalStorageRecentSongsRaw();
+  if (localSongs) {
+    const exactLocal = localSongs.find(s => s.id === id);
+    if (exactLocal) return exactLocal;
+  }
+  const cached = getRecentSongs().find(s => s.id === id);
+  return cached || null;
 }
 
 export function addRecentSong(entry: {
@@ -294,13 +325,22 @@ export function addRecentSong(entry: {
 
   const current = getRecentSongs();
   const filtered = current.filter(s => s.title !== songTitle);
-  const updated = [newSong, ...filtered].slice(0, MAX_RECENT_SONGS);
-  recentSongsMemoryCache = updated;
+  const updatedMetadataOnly = [stripRecentSongPatterns(newSong), ...filtered].slice(0, MAX_RECENT_SONGS);
+  recentSongsMemoryCache = updatedMetadataOnly;
 
-  persistRecentSongsToLocalStorage(updated);
-  void saveRecentSongsToIndexedDB(updated);
+  const updatedForLocal = [newSong, ...filtered].slice(0, MAX_RECENT_SONGS);
+  persistRecentSongsToLocalStorage(updatedForLocal);
 
-  return newSong;
+  void loadRecentSongsFromIndexedDB()
+    .then((existingIdb) => {
+      const merged = mergeSongLists([newSong], existingIdb || current);
+      return saveRecentSongsToIndexedDB(merged);
+    })
+    .catch(() => {
+      void saveRecentSongsToIndexedDB(updatedForLocal);
+    });
+
+  return stripRecentSongPatterns(newSong);
 }
 
 export function clearRecentSongs(): void {
@@ -318,15 +358,26 @@ export function clearRecentSongs(): void {
 
 const COOKIE_SELECTED_PRESET_KEY = "aria48_selected_preset";
 
+function isSoundBankIdNotPreset(id: string | null | undefined): boolean {
+  if (!id) return false;
+  return (
+    id === 'spessa-default-gm' ||
+    id === 'spessa-chiptune-sf2' ||
+    id === 'aria-default-bank' ||
+    id.startsWith('spessa-sf-') ||
+    id.startsWith('spessa-core-') ||
+    id.startsWith('spessa-sfe-')
+  );
+}
+
 /**
  * Persist user selected SoundFont instrument preset across sessions (cookies + localStorage)
  */
 export function saveSelectedSoundFont(presetId: string): void {
   try {
-    if (presetId) {
-      setCookie(COOKIE_SELECTED_PRESET_KEY, presetId, 365);
-    }
-    if (typeof window !== 'undefined' && window.localStorage && presetId) {
+    if (!presetId || isSoundBankIdNotPreset(presetId)) return;
+    setCookie(COOKIE_SELECTED_PRESET_KEY, presetId, 365);
+    if (typeof window !== 'undefined' && window.localStorage) {
       localStorage.setItem(STORAGE_KEY_SELECTED_SOUNDFONT, presetId);
     }
   } catch {
@@ -337,10 +388,10 @@ export function saveSelectedSoundFont(presetId: string): void {
 export function getSavedSelectedSoundFont(): string {
   try {
     const cookieVal = getCookie(COOKIE_SELECTED_PRESET_KEY);
-    if (cookieVal) return cookieVal;
+    if (cookieVal && !isSoundBankIdNotPreset(cookieVal)) return cookieVal;
     if (typeof window !== 'undefined' && window.localStorage) {
       const saved = localStorage.getItem(STORAGE_KEY_SELECTED_SOUNDFONT);
-      if (saved) return saved;
+      if (saved && !isSoundBankIdNotPreset(saved)) return saved;
     }
   } catch {
     // ignore

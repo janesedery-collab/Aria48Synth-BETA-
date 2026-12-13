@@ -9,17 +9,18 @@ import { SPRESSASYNTH_CORE_ENGINE_ID } from '../engines/spressasynthCore';
 import { WorkletSynthBridge, WorkletChannelMixerState } from '../engines/workletSynthBridge';
 import { WebScope, WEBSCOPE_ENGINE_ID, WEBSCOPE_PRESETS, WebScopePreset } from '../engines/webscopeOscilloscope';
 import MidiControllerModal from './MidiControllerModal';
-import { saveSelectedSoundFont } from '../utils/recentSongsManager';
 import { getAvailableSoundFontInstruments } from '../utils/soundFontEngine';
 import {
   SunVoxBridge,
   TinyRsidBridge,
   SOUNDFONT_ACCEPT_ATTR,
+  auditionActiveSoundFont,
   deleteSavedSoundFont,
   getDefaultSoundFontId,
   getLiveEngineChannelNotes,
   loadSoundFontIntoCoreAndLib,
   onDefaultSoundFontChange,
+  selectActiveSoundFont,
   setDefaultSoundFontId,
   setMidiChannelMuted,
   setSunVoxMasterVolume,
@@ -570,7 +571,6 @@ export default function MixerEQ({
         if (evt.target?.result instanceof ArrayBuffer) {
           try {
             const { soundFont: newSf } = await loadSoundFontIntoCoreAndLib(evt.target.result, file.name);
-            saveSelectedSoundFont(newSf.id);
             setSoundFonts(SpessaSynth.getLoadedSoundFonts());
             setActiveSoundFont(newSf);
 
@@ -606,12 +606,10 @@ export default function MixerEQ({
   };
 
   const handleAuditionSoundFont = () => {
-    // Play test chord on Channel 1 (Piano) and Channel 10 (Drums)
-    SpessaSynth.noteOn(0, 60, 95, 0.45); // C4
-    setTimeout(() => SpessaSynth.noteOn(0, 64, 90, 0.45), 90); // E4
-    setTimeout(() => SpessaSynth.noteOn(0, 67, 95, 0.5), 180); // G4
-    setTimeout(() => SpessaSynth.noteOn(9, 36, 110, 0.3), 0); // Bass drum
-    setTimeout(() => SpessaSynth.noteOn(9, 38, 100, 0.25), 180); // Snare drum
+    // Audition active bank via WorkletSynthesizer (custom SF) or SpessaSynthCore
+    void auditionActiveSoundFont(60, 95, 450);
+    setTimeout(() => void auditionActiveSoundFont(64, 90, 450), 90);
+    setTimeout(() => void auditionActiveSoundFont(67, 95, 500), 180);
   };
 
   return (
@@ -663,9 +661,10 @@ export default function MixerEQ({
             <select
               value={activeSoundFont?.id}
               onChange={(e) => {
-                SpessaSynth.setActiveSoundFont(e.target.value);
-                setActiveSoundFont(SpessaSynth.getActiveSoundFont());
-                saveSelectedSoundFont(e.target.value);
+                const nextId = e.target.value;
+                void selectActiveSoundFont(nextId).then(() => {
+                  setActiveSoundFont(SpessaSynth.getActiveSoundFont());
+                });
               }}
               className="bg-transparent text-emerald-300 text-[9.5px] font-mono focus:outline-none cursor-pointer max-w-[140px] truncate"
             >
@@ -784,8 +783,9 @@ export default function MixerEQ({
                   <button
                     type="button"
                     onClick={() => {
-                      SpessaSynth.setActiveSoundFont(sf.id);
-                      setActiveSoundFont(SpessaSynth.getActiveSoundFont());
+                      void selectActiveSoundFont(sf.id).then(() => {
+                        setActiveSoundFont(SpessaSynth.getActiveSoundFont());
+                      });
                     }}
                     className="flex items-center gap-1.5 text-left cursor-pointer hover:text-white"
                     title={`Activate "${sf.name}" (${sf.instrumentCount} presets)`}

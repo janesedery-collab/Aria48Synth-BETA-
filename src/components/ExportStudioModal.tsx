@@ -28,6 +28,7 @@ interface ExportStudioModalProps {
   channels: Channel[];
   bpm: number;
   trackTitle?: string | null;
+  trackDuration?: string | null;
   activePreset?: WebScopePreset;
   onSwitchChiptuneMode?: (mode: string) => void;
   currentMode?: string;
@@ -41,6 +42,7 @@ export const CHIPTUNE_MODES = [
   { id: 'xm', label: 'FastTracker II (.XM)', channels: 8, chip: 'FastTracker PCM', ext: '.xm' },
   { id: 's3m', label: 'ScreamTracker 3 (.S3M)', channels: 16, chip: 'S3M Digital / AdLib', ext: '.s3m' },
   { id: 'it', label: 'Impulse Tracker (.IT)', channels: 16, chip: 'Impulse Tracker (IT Mixer)', ext: '.it' },
+  { id: 'fur', label: 'Furnace Tracker (.FUR)', channels: 16, chip: 'Furnace (WASM Chip Core)', ext: '.fur' },
   { id: 'mid', label: 'General MIDI (.MID)', channels: 16, chip: 'General MIDI (SoundFont)', ext: '.mid' },
   { id: 'json', label: 'Aria48 Matrix (.JSON)', channels: 8, chip: 'Universal Synthesizer', ext: '.json' }
 ];
@@ -69,6 +71,7 @@ export default function ExportStudioModal({
   channels,
   bpm,
   trackTitle,
+  trackDuration,
   activePreset = 'protracker',
   onSwitchChiptuneMode,
   currentMode = 'mod',
@@ -133,7 +136,7 @@ export default function ExportStudioModal({
     } catch {
       return 0;
     }
-  }, [isOpen, songPatterns, bpm, trackTitle, channels, sequenceMeta]);
+  }, [isOpen, songPatterns, bpm, trackTitle, trackDuration, channels, sequenceMeta]);
 
   if (!isOpen) return null;
 
@@ -448,7 +451,7 @@ export default function ExportStudioModal({
                 <span>Export Chiptune (.{selectedChiptuneMode.toUpperCase()})</span>
               </button>
             </div>
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+            <div className="grid grid-cols-3 sm:grid-cols-7 gap-1.5">
               {CHIPTUNE_MODES.map(m => (
                 <button
                   key={m.id}
@@ -471,6 +474,8 @@ export default function ExportStudioModal({
                       ? 'ScreamTrk'
                       : m.id === 'it'
                       ? 'ImpulseTrk'
+                      : m.id === 'fur'
+                      ? 'Furnace'
                       : m.id === 'mid'
                       ? 'Std MIDI'
                       : 'Matrix'}

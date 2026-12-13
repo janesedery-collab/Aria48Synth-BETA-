@@ -319,11 +319,46 @@ export function formatTimeMsPrecise(totalSeconds: number): string {
   return `${mins}:${wholeSecs.toString().padStart(2, '0')}${msStr}`;
 }
 
+const sidBufferHeaderCache = new WeakMap<ArrayBuffer, Map<string, SidHeaderMetadata>>();
+const sidSigHeaderCache = new Map<string, SidHeaderMetadata>();
+const MAX_SID_HEADER_CACHE_ENTRIES = 32;
+
+function computeFastSidSignature(u8: Uint8Array, fileName: string): string {
+  let h1 = 0x811c9dc5 >>> 0;
+  let h2 = 0x9e3779b9 >>> 0;
+  const len = u8.length;
+  for (let i = 0; i < len; i++) {
+    const b = u8[i];
+    h1 ^= b;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (b + (i & 255)), 0x85ebca6b) >>> 0;
+  }
+  return `${len}:${h1.toString(36)}:${h2.toString(36)}:${fileName}`;
+}
+
 /**
  * Full PSID / RSID v1-v4 Binary Header Parser + MD5 calculation
  */
 export function parseSidHeader(arrayBuffer: ArrayBuffer, fileName = 'tune.sid'): SidHeaderMetadata {
+  const byName = sidBufferHeaderCache.get(arrayBuffer);
+  const exactCached = byName?.get(fileName);
+  if (exactCached) {
+    return exactCached;
+  }
+
   const u8 = new Uint8Array(arrayBuffer);
+  const sigKey = computeFastSidSignature(u8, fileName);
+  const sigCached = sidSigHeaderCache.get(sigKey);
+  if (sigCached) {
+    let map = byName;
+    if (!map) {
+      map = new Map<string, SidHeaderMetadata>();
+      sidBufferHeaderCache.set(arrayBuffer, map);
+    }
+    map.set(fileName, sigCached);
+    return sigCached;
+  }
+
   const md5 = computeMd5Hex(u8);
 
   const magicStr = u8.length >= 4
@@ -333,7 +368,7 @@ export function parseSidHeader(arrayBuffer: ArrayBuffer, fileName = 'tune.sid'):
   const isRsid = magicStr === 'RSID';
 
   if ((!isPsid && !isRsid) || u8.length < 0x76) {
-    return {
+    const invalidMeta: SidHeaderMetadata = {
       isValid: false,
       magic: fileName.toLowerCase().endsWith('.mus') ? 'MUS' : 'UNKNOWN',
       version: 0,
@@ -365,6 +400,18 @@ export function parseSidHeader(arrayBuffer: ArrayBuffer, fileName = 'tune.sid'):
       fileSize: u8.length,
       fileName
     };
+    let map = byName;
+    if (!map) {
+      map = new Map<string, SidHeaderMetadata>();
+      sidBufferHeaderCache.set(arrayBuffer, map);
+    }
+    map.set(fileName, invalidMeta);
+    if (sidSigHeaderCache.size >= MAX_SID_HEADER_CACHE_ENTRIES) {
+      const oldestKey = sidSigHeaderCache.keys().next().value;
+      if (oldestKey !== undefined) sidSigHeaderCache.delete(oldestKey);
+    }
+    sidSigHeaderCache.set(sigKey, invalidMeta);
+    return invalidMeta;
   }
 
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -434,7 +481,7 @@ export function parseSidHeader(arrayBuffer: ArrayBuffer, fileName = 'tune.sid'):
     isNtscDefault
   );
 
-  return {
+  const meta: SidHeaderMetadata = {
     isValid: true,
     magic: isRsid ? 'RSID' : 'PSID',
     version,
@@ -466,6 +513,18 @@ export function parseSidHeader(arrayBuffer: ArrayBuffer, fileName = 'tune.sid'):
     fileSize: u8.length,
     fileName
   };
+  let map = byName;
+  if (!map) {
+    map = new Map<string, SidHeaderMetadata>();
+    sidBufferHeaderCache.set(arrayBuffer, map);
+  }
+  map.set(fileName, meta);
+  if (sidSigHeaderCache.size >= MAX_SID_HEADER_CACHE_ENTRIES) {
+    const oldestKey = sidSigHeaderCache.keys().next().value;
+    if (oldestKey !== undefined) sidSigHeaderCache.delete(oldestKey);
+  }
+  sidSigHeaderCache.set(sigKey, meta);
+  return meta;
 }
 
 function rawLoadAddrSafe(v: number): number {

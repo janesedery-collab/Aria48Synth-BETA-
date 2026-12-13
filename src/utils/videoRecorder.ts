@@ -25,6 +25,11 @@ import { WebScope, WebScopePreset, WEBSCOPE_PRESETS } from '../engines/webscopeO
 import { SpessaSynth } from '../engines/spressasynthLib';
 import { WorkletSynthBridge } from '../engines/workletSynthBridge';
 import { ImpulseTrackerBridge } from '../engines/ImpulseTrackerBridge';
+import { MasterAudioRouter } from '../engines/MasterAudioRouter';
+import { FurnaceBridge } from '../engines/FurnaceBridge';
+import { TinyRsidBridge } from '../engines/tinyRsidBridge';
+import { SunVoxBridge } from '../engines/sunvoxBridge';
+import { EMPTY_TRACKER_CELL } from '../types';
 import {
   OfflineSongSnapshot,
   RenderedAudioData,
@@ -70,6 +75,18 @@ export interface LiveTrackerRecorderState {
   isPlaying: boolean;
   loadedAudioBuffer?: AudioBuffer | null;
   loadedMidiBuffer?: ArrayBuffer | null;
+  loadedFurBuffer?: ArrayBuffer | null;
+  loadedFurFileName?: string | null;
+  loadedFtmDiverted?: boolean;
+  loadedItBuffer?: ArrayBuffer | null;
+  loadedItFileName?: string | null;
+  loadedSidBuffer?: ArrayBuffer | null;
+  loadedSidFileName?: string | null;
+  sidSubtune?: number;
+  sidChipOverride?: 'auto' | '6581' | '8580';
+  sidClockOverride?: 'auto' | 'pal' | 'ntsc';
+  loadedSunVoxBuffer?: ArrayBuffer | null;
+  loadedSunVoxFileName?: string | null;
   oscPreset?: WebScopePreset;
   oscAmplifier?: number;
 }
@@ -189,6 +206,12 @@ class VideoRecorderService {
     this.liveState = state;
   }
 
+  public setLivePlayhead(currentPatternIndex: number, activeRow: number, isPlaying: boolean) {
+    this.liveState.currentPatternIndex = currentPatternIndex;
+    this.liveState.activeRow = activeRow;
+    this.liveState.isPlaying = isPlaying;
+  }
+
   public getCurrentSongSnapshot(): OfflineSongSnapshot {
     const ls = this.liveState;
     return {
@@ -199,8 +222,20 @@ class VideoRecorderService {
       trackTitle: ls.trackTitle,
       knownDurationSeconds: ls.knownDurationSeconds ?? null,
       loadedAudioBuffer: ls.loadedAudioBuffer || null,
-      loadedMidiBuffer: ls.loadedMidiBuffer ? ls.loadedMidiBuffer.slice(0) : null,
-      soundBankBuffer: WorkletSynthBridge.getActiveSoundBankBuffer()
+      loadedMidiBuffer: ls.loadedMidiBuffer || null,
+      soundBankBuffer: WorkletSynthBridge.getActiveSoundBankBuffer(),
+      loadedFurBuffer: ls.loadedFurBuffer || null,
+      loadedFurFileName: ls.loadedFurFileName ?? null,
+      loadedFtmDiverted: ls.loadedFtmDiverted ?? false,
+      loadedItBuffer: ls.loadedItBuffer || null,
+      loadedItFileName: ls.loadedItFileName ?? null,
+      loadedSidBuffer: ls.loadedSidBuffer || null,
+      loadedSidFileName: ls.loadedSidFileName ?? null,
+      sidSubtune: ls.sidSubtune,
+      sidChipOverride: ls.sidChipOverride,
+      sidClockOverride: ls.sidClockOverride,
+      loadedSunVoxBuffer: ls.loadedSunVoxBuffer || null,
+      loadedSunVoxFileName: ls.loadedSunVoxFileName ?? null
     };
   }
 
@@ -292,7 +327,7 @@ class VideoRecorderService {
     const amplifier = Number.isFinite(rawAmp) ? Math.max(-14, Math.min(14, rawAmp)) : 1.0;
     const qSpec = VIDEO_QUALITY_PRESETS[quality] || VIDEO_QUALITY_PRESETS['1080p'];
 
-    const snapshot = options.liveState
+    const snapshot: OfflineSongSnapshot = options.liveState
       ? {
           songPatterns: options.liveState.songPatterns ? [...options.liveState.songPatterns] : [],
           channels: (options.liveState.channels || []).map(c => ({ ...c })),
@@ -301,8 +336,20 @@ class VideoRecorderService {
           trackTitle: options.liveState.trackTitle,
           knownDurationSeconds: options.liveState.knownDurationSeconds ?? null,
           loadedAudioBuffer: options.liveState.loadedAudioBuffer || null,
-          loadedMidiBuffer: options.liveState.loadedMidiBuffer ? options.liveState.loadedMidiBuffer.slice(0) : null,
-          soundBankBuffer: WorkletSynthBridge.getActiveSoundBankBuffer()
+          loadedMidiBuffer: options.liveState.loadedMidiBuffer || null,
+          soundBankBuffer: WorkletSynthBridge.getActiveSoundBankBuffer(),
+          loadedFurBuffer: options.liveState.loadedFurBuffer || null,
+          loadedFurFileName: options.liveState.loadedFurFileName ?? null,
+          loadedFtmDiverted: options.liveState.loadedFtmDiverted ?? false,
+          loadedItBuffer: options.liveState.loadedItBuffer || null,
+          loadedItFileName: options.liveState.loadedItFileName ?? null,
+          loadedSidBuffer: options.liveState.loadedSidBuffer || null,
+          loadedSidFileName: options.liveState.loadedSidFileName ?? null,
+          sidSubtune: options.liveState.sidSubtune,
+          sidChipOverride: options.liveState.sidChipOverride,
+          sidClockOverride: options.liveState.sidClockOverride,
+          loadedSunVoxBuffer: options.liveState.loadedSunVoxBuffer || null,
+          loadedSunVoxFileName: options.liveState.loadedSunVoxFileName ?? null
         }
       : this.getCurrentSongSnapshot();
 
@@ -330,6 +377,7 @@ class VideoRecorderService {
     this.onCompleteCallback = options.onComplete;
     this.notifyStatus();
 
+    let bgCanvas: HTMLCanvasElement | null = null;
     try {
       // 1. Offline Audio + 16-Channel Signal Snapshot Rendering (100% separate from live playback)
       const renderedAudio = await renderSongSnapshotOffline(
@@ -488,6 +536,7 @@ class VideoRecorderService {
 
       // 6. Setup Detached Offline Render Canvas (vector-scaled to requested resolution up to 8K)
       const canvas = document.createElement('canvas');
+      bgCanvas = canvas;
       canvas.width = videoNeg.width;
       canvas.height = videoNeg.height;
       const ctx = canvas.getContext('2d', { alpha: false });
@@ -617,6 +666,16 @@ class VideoRecorderService {
       }
       return false;
     } finally {
+      if (bgCanvas) {
+        bgCanvas.width = 0;
+        bgCanvas.height = 0;
+        bgCanvas = null;
+      }
+      this.reusableSubCanvases.forEach((c) => {
+        c.width = 0;
+        c.height = 0;
+      });
+      this.reusableSubCanvases = [];
       this.bgAbortController = null;
       this.isBackgroundJobInternal = false;
       this.isProcessingInternal = false;
@@ -791,6 +850,9 @@ class VideoRecorderService {
           this.audioDestNode = dest;
 
           WorkletSynthBridge.connectRecordingDestination(dest);
+          MasterAudioRouter.connectRecordingDestination(dest);
+          TinyRsidBridge.connectRecordingDestination(dest);
+          SunVoxBridge.connectRecordingDestination(dest);
           const spessaMaster = SpessaSynth.getMasterGain();
           if (spessaMaster) { try { spessaMaster.connect(dest); } catch {} }
           const directMaster = getDirectAudioMasterGain();
@@ -858,6 +920,9 @@ class VideoRecorderService {
           isMidiPlaying() ||
           SpessaSynth.isMidiPlaying() ||
           ImpulseTrackerBridge.getState().isPlaying ||
+          FurnaceBridge.getState().isPlaying ||
+          TinyRsidBridge.getState().isPlaying ||
+          SunVoxBridge.getState().isPlaying ||
           WebScope.isDirectAudioPlaying() ||
           getDirectAudioProgress().playing;
         if (currentlyPlaying) {
@@ -949,6 +1014,9 @@ class VideoRecorderService {
   private processAndFinishDownload(mode: VideoRecordMode) {
     if (this.audioDestNode) {
       WorkletSynthBridge.disconnectRecordingDestination(this.audioDestNode);
+      MasterAudioRouter.disconnectRecordingDestination(this.audioDestNode);
+      TinyRsidBridge.disconnectRecordingDestination(this.audioDestNode);
+      SunVoxBridge.disconnectRecordingDestination(this.audioDestNode);
       try { SpessaSynth.getMasterGain()?.disconnect(this.audioDestNode); } catch {}
       try { getDirectAudioMasterGain()?.disconnect(this.audioDestNode); } catch {}
       try { getTinySynthMasterGain()?.disconnect(this.audioDestNode); } catch {}
@@ -957,6 +1025,16 @@ class VideoRecorderService {
     }
 
     if (this.recordedChunks.length === 0) {
+      if (this.recordingCanvas) {
+        this.recordingCanvas.width = 0;
+        this.recordingCanvas.height = 0;
+        this.recordingCanvas = null;
+      }
+      this.reusableSubCanvases.forEach((c) => {
+        c.width = 0;
+        c.height = 0;
+      });
+      this.reusableSubCanvases = [];
       this.isProcessingInternal = false;
       this.currentMode = null;
       this.notifyStatus();
@@ -975,6 +1053,16 @@ class VideoRecorderService {
       console.error('Video export processing error:', err);
     } finally {
       this.recordedChunks = [];
+      if (this.recordingCanvas) {
+        this.recordingCanvas.width = 0;
+        this.recordingCanvas.height = 0;
+        this.recordingCanvas = null;
+      }
+      this.reusableSubCanvases.forEach((c) => {
+        c.width = 0;
+        c.height = 0;
+      });
+      this.reusableSubCanvases = [];
       this.currentMode = null;
       this.isProcessingInternal = false;
       this.notifyStatus();
@@ -1088,13 +1176,13 @@ class VideoRecorderService {
 
   private resolveRowCell(songPatterns: any[][], patIdx: number, rowIdx: number, chId: number): { note: string; inst: string; vol: string } {
     if (!songPatterns || songPatterns.length === 0) {
-      return { note: '---', inst: '..', vol: '..' };
+      return EMPTY_TRACKER_CELL;
     }
     const safePat = songPatterns[Math.max(0, Math.min(songPatterns.length - 1, patIdx))];
     const rowObj = safePat?.[rowIdx];
     const cell = rowObj?.[chId];
     if (!cell) {
-      return { note: '---', inst: '..', vol: '..' };
+      return EMPTY_TRACKER_CELL;
     }
     return {
       note: typeof cell.note === 'string' ? cell.note : '---',
@@ -1118,6 +1206,9 @@ class VideoRecorderService {
     const chMeta = snapshot.channels?.[idx];
     if (chMeta?.soundFontPreset) {
       return chMeta.soundFontPreset.replace(/^gm_/, '').replace(/_/g, ' ').toUpperCase();
+    }
+    if (chMeta?.chip) {
+      return chMeta.chip;
     }
     return SCOPE_ROLES[idx];
   }
@@ -1330,6 +1421,9 @@ class VideoRecorderService {
       isMidiPlaying() ||
       SpessaSynth.isMidiPlaying() ||
       ImpulseTrackerBridge.getState().isPlaying ||
+      FurnaceBridge.getState().isPlaying ||
+      TinyRsidBridge.getState().isPlaying ||
+      SunVoxBridge.getState().isPlaying ||
       WebScope.isDirectAudioPlaying() ||
       getDirectAudioProgress().playing;
 

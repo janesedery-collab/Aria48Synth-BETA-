@@ -7,6 +7,7 @@ import { TinyRsidBridge, TINYRSID_ENGINE_ID } from '../engines/tinyRsidBridge';
 import { SunVoxBridge, SUNVOX_ENGINE_ID } from '../engines/sunvoxBridge';
 import { FurnaceBridge, FURNACE_ENGINE_ID } from '../engines/FurnaceBridge';
 import { ImpulseTrackerBridge } from '../engines/ImpulseTrackerBridge';
+import { FamiStudioBridge, FAMISTUDIO_ENGINE_ID } from '../engines/FamiStudioBridge';
 import { MasterAudioRouter } from '../engines/MasterAudioRouter';
 import { TinySynthBridge } from '../engines/TinySynthBridge';
 import { SpessaSynthAdapter } from '../engines/SpessaSynthBridge';
@@ -32,13 +33,20 @@ export { SunVoxBridge, SUNVOX_ENGINE_ID };
 export { FurnaceBridge, FURNACE_ENGINE_ID };
 export { ImpulseTrackerBridge };
 export const IMPULSE_TRACKER_ENGINE_ID = 'impulse-tracker';
+export { FamiStudioBridge, FAMISTUDIO_ENGINE_ID };
 export { MasterAudioRouter, TinySynthBridge, SpessaSynthAdapter };
-export {
+import {
   SpessaSynthCore,
   SPRESSASYNTH_CORE_ENGINE_ID,
   SOUNDFONT_ACCEPT_ATTR,
   isSoundFontFileName
 } from '../engines/spressasynthCore';
+export {
+  SpessaSynthCore,
+  SPRESSASYNTH_CORE_ENGINE_ID,
+  SOUNDFONT_ACCEPT_ATTR,
+  isSoundFontFileName
+};
 export { WebScope, WEBSCOPE_ENGINE_ID, WEBSCOPE_PRESETS };
 export type { SoundEnginesConfig };
 
@@ -53,6 +61,7 @@ export interface SoundFontLoadingState {
 const SOUNDFONT_SWAP_DURATION_MS = 3000;
 let isRestoringSoundFonts = false;
 let soundFontRestorePromise: Promise<void> | null = null;
+let userSoundFontActionGen = 0;
 const defaultSoundFontListeners: Array<(id: string) => void> = [];
 
 let sfLoadingState: SoundFontLoadingState = {
@@ -162,19 +171,80 @@ export function getDefaultSoundFontId(): string {
 
 export function setDefaultSoundFontId(id: string): void {
   if (!id) return;
+  userSoundFontActionGen++;
   const prevActive = SpessaSynth.getActiveSoundFont()?.id || lastTriggeredSfSwapId;
   saveDefaultSoundFontCookie(id);
   saveActiveSoundFontCookie(id);
   if (SpessaSynth.getLoadedSoundFonts().some(s => s.id === id)) {
     SpessaSynth.setActiveSoundFont(id);
-  } else {
-    void WorkletSynthBridge.setActiveSoundBank(id);
   }
+  void WorkletSynthBridge.setActiveSoundBank(id);
   if (!isRestoringSoundFonts && id !== prevActive) {
     const sfName = SpessaSynth.getLoadedSoundFonts().find(s => s.id === id)?.name || id;
     triggerSoundFontSwapLoading(sfName, id);
   }
   notifyDefaultSoundFontListeners(id);
+}
+
+/**
+ * Selects and hydrates a SoundFont bank cleanly across SpessaSynthCore and WorkletSynthBridge.
+ */
+export async function selectActiveSoundFont(id: string): Promise<void> {
+  if (!id) return;
+  userSoundFontActionGen++;
+  saveActiveSoundFontCookie(id);
+
+  if (SpessaSynthCore.needsHydration(id)) {
+    try {
+      const saved = getSavedSoundFontsFromCookies();
+      const entry = saved.find((e) => e.id === id);
+      if (entry) {
+        const buf = await loadSavedSoundFontBinary(entry);
+        if (buf && buf.byteLength > 0) {
+          const ctx = getAudioContext() || SpessaSynth.init();
+          await SpessaSynthCore.hydrateFromBinary(id, buf.slice(0), entry.fileName, ctx || undefined);
+        }
+      }
+    } catch (err) {
+      console.warn('SoundFont Core hydration note:', err);
+    }
+  }
+
+  if (SpessaSynth.getLoadedSoundFonts().some((s) => s.id === id)) {
+    SpessaSynth.setActiveSoundFont(id);
+  }
+  try {
+    await WorkletSynthBridge.setActiveSoundBank(id);
+  } catch (err) {
+    console.warn('Worklet SoundFont switch note:', err);
+  }
+  syncTinySynthAudioGate();
+}
+
+/**
+ * Auditions the currently active SoundFont bank via WorkletSynthesizer (when custom bank active)
+ * or SpessaSynthCore otherwise.
+ */
+export async function auditionActiveSoundFont(midiNote = 60, velocity = 105, durationMs = 420): Promise<void> {
+  const ctx = unlockAudioContextSync();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    try { await ctx.resume(); } catch {}
+  }
+  await WorkletSynthBridge.init(ctx);
+  await WorkletSynthBridge.waitForBankSwitch();
+
+  if (shouldUseWorkletPrimary() && activeEnginesConfig.spessaSynth) {
+    WorkletSynthBridge.noteOn(0, midiNote, velocity);
+    setTimeout(() => {
+      WorkletSynthBridge.noteOff(0, midiNote);
+    }, Math.max(80, durationMs));
+    return;
+  }
+
+  if (activeEnginesConfig.spessaSynthCore) {
+    SpessaSynth.noteOn(0, midiNote, velocity, Math.max(0.08, durationMs / 1000), ctx.currentTime + 0.005);
+  }
 }
 
 export function onDefaultSoundFontChange(listener: (id: string) => void): () => void {
@@ -233,14 +303,22 @@ export async function loadSoundFontIntoCoreAndLib(
   if (ctx.state === 'suspended') {
     try { await ctx.resume(); } catch (e) {}
   }
-  const bufferCopy = arrayBuffer.slice(0);
-  // Suppress intermediate Worklet switch until loadSoundBank stores bufferCopy cleanly
+  // Create un-neutered independent copies for Core, Worklet, and IndexedDB persistence
+  const coreBuf = arrayBuffer.slice(0);
+  const workletBuf = arrayBuffer.slice(0);
+  const idbBuf = arrayBuffer.slice(0);
+
+  if (!options?.skipCookieSave) {
+    userSoundFontActionGen++;
+  }
+
+  // Suppress intermediate Worklet switch until loadSoundBank stores workletBuf cleanly
   const prevRestoring = isRestoringSoundFonts;
   isRestoringSoundFonts = true;
   let soundFont: ReturnType<typeof SpessaSynth.loadSoundFontAsync> extends Promise<infer R> ? R extends { soundFont: infer S } ? S : any : any;
   let coreResult: any;
   try {
-    const res = await SpessaSynth.loadSoundFontAsync(arrayBuffer, fileName, ctx);
+    const res = await SpessaSynth.loadSoundFontAsync(coreBuf, fileName, ctx);
     soundFont = res.soundFont;
     coreResult = res.coreResult;
   } finally {
@@ -248,7 +326,7 @@ export async function loadSoundFontIntoCoreAndLib(
   }
 
   try {
-    await WorkletSynthBridge.loadSoundBank(bufferCopy, soundFont.id, true);
+    await WorkletSynthBridge.loadSoundBank(workletBuf, soundFont.id, true);
   } catch (e) {}
 
   if (!prevRestoring && soundFont?.id) {
@@ -260,12 +338,13 @@ export async function loadSoundFontIntoCoreAndLib(
 
   if (!options?.skipCookieSave) {
     try {
-      await saveSoundFontToCookiesAndCache(fileName, arrayBuffer, soundFont.id, {
+      await saveSoundFontToCookiesAndCache(fileName, idbBuf, soundFont.id, {
         name: soundFont.name,
         format: soundFont.format
       });
     } catch (e) {}
   }
+  syncTinySynthAudioGate();
   return {
     soundFont,
     bankInfo: coreResult.bankInfo,
@@ -281,6 +360,7 @@ export async function loadSoundFontIntoCoreAndLib(
 export function restoreSavedSoundFontsFromCookies(): Promise<void> {
   if (soundFontRestorePromise) return soundFontRestorePromise;
   soundFontRestorePromise = (async () => {
+    const genAtStart = userSoundFontActionGen;
     const savedEntries = getSavedSoundFontsFromCookies();
     const defaultSfId = getDefaultSoundFontCookie();
     const savedActiveId = getActiveSoundFontCookie();
@@ -295,14 +375,20 @@ export function restoreSavedSoundFontsFromCookies(): Promise<void> {
           try {
             const buf = await loadSavedSoundFontBinary(entry);
             if (buf && buf.byteLength > 0) {
+              const coreCopy = buf.slice(0);
               const workletCopy = buf.slice(0);
-              const { soundFont } = await SpessaSynth.loadSoundFontAsync(buf, entry.fileName, ctx, entry.id);
+              const { soundFont } = await SpessaSynth.loadSoundFontAsync(coreCopy, entry.fileName, ctx, entry.id);
               await WorkletSynthBridge.loadSoundBank(workletCopy, soundFont.id, false);
             }
           } catch (err) {
             console.warn(`Could not restore SoundFont "${entry.fileName}" from cookies:`, err);
           }
         }
+      }
+
+      // Never overwrite a user selection made while startup restore was in flight
+      if (userSoundFontActionGen !== genAtStart) {
+        return;
       }
 
       const loaded = SpessaSynth.getLoadedSoundFonts();
@@ -317,6 +403,7 @@ export function restoreSavedSoundFontsFromCookies(): Promise<void> {
       } else {
         lastTriggeredSfSwapId = SpessaSynth.getActiveSoundFont()?.id || 'spessa-default-gm';
       }
+      syncTinySynthAudioGate();
     } finally {
       isRestoringSoundFonts = false;
     }
@@ -325,15 +412,31 @@ export function restoreSavedSoundFontsFromCookies(): Promise<void> {
 }
 
 if (typeof window !== 'undefined') {
+  WorkletSynthBridge.setExternalBinaryResolver(async (bankId: string) => {
+    const entry = getSavedSoundFontsFromCookies().find((e) => e.id === bankId);
+    if (!entry) return null;
+    try {
+      const buf = await loadSavedSoundFontBinary(entry);
+      return buf ? buf.slice(0) : null;
+    } catch {
+      return null;
+    }
+  });
   SpessaSynth.onSoundFontChange((fonts, activeId) => {
     if (!isRestoringSoundFonts && activeId) {
       saveActiveSoundFontCookie(activeId);
       SpessaSynth.allSoundOff();
       void WorkletSynthBridge.setActiveSoundBank(activeId);
+      syncTinySynthAudioGate();
       if (activeId !== lastTriggeredSfSwapId) {
         const sfName = fonts.find(f => f.id === activeId)?.name || activeId;
         triggerSoundFontSwapLoading(sfName, activeId);
       }
+    }
+  });
+  TinySynthBridge.subscribe(() => {
+    if (!isSyncingTinySynthGate) {
+      syncTinySynthAudioGate();
     }
   });
   onInterpolationModeChange((mode) => {
@@ -351,6 +454,7 @@ export const DEFAULT_SOUND_ENGINES: SoundEnginesConfig = {
   sunvox: true,
   furnace: true,
   impulseTracker: true,
+  famiStudio: true,
 };
 
 let activeEnginesConfig: SoundEnginesConfig = (() => {
@@ -367,6 +471,7 @@ let activeEnginesConfig: SoundEnginesConfig = (() => {
         sunvox: typeof parsed.sunvox === 'boolean' ? parsed.sunvox : DEFAULT_SOUND_ENGINES.sunvox,
         furnace: typeof parsed.furnace === 'boolean' ? parsed.furnace : DEFAULT_SOUND_ENGINES.furnace,
         impulseTracker: typeof parsed.impulseTracker === 'boolean' ? parsed.impulseTracker : DEFAULT_SOUND_ENGINES.impulseTracker,
+        famiStudio: typeof parsed.famiStudio === 'boolean' ? parsed.famiStudio : DEFAULT_SOUND_ENGINES.famiStudio,
       };
     }
   } catch (e) {}
@@ -386,6 +491,19 @@ export function getSoundEnginesConfig(): SoundEnginesConfig {
   return { ...activeEnginesConfig };
 }
 
+function shouldAllowTinySynthAudible(forceAudition = false): boolean {
+  if (!activeEnginesConfig.tinySynth) return false;
+  if (forceAudition || tinySynthAuditionGateActive) return true;
+  if (!isMidiPlayingInternal) return false;
+  const routing = TinySynthBridge.getRoutingMode();
+  const isMidiFile = isStandardMidiFileName(activeSequenceFileNameCache);
+  const customSfActive = Boolean(SpessaSynth.getActiveSoundFont()?.isCustom);
+  if (routing === 'always') return true;
+  if (routing === 'midi-only') return isMidiFile;
+  // 'auto': mute TinySynth whenever a custom SoundFont is active so it doesn't mask custom samples
+  return isMidiFile && !customSfActive;
+}
+
 export function setSoundEnginesConfig(config: Partial<SoundEnginesConfig>) {
   activeEnginesConfig = {
     spessaSynth: config.spessaSynth ?? activeEnginesConfig.spessaSynth,
@@ -396,15 +514,18 @@ export function setSoundEnginesConfig(config: Partial<SoundEnginesConfig>) {
     sunvox: config.sunvox ?? activeEnginesConfig.sunvox,
     furnace: config.furnace ?? activeEnginesConfig.furnace,
     impulseTracker: config.impulseTracker ?? activeEnginesConfig.impulseTracker,
+    famiStudio: config.famiStudio ?? activeEnginesConfig.famiStudio,
   };
   
+  const allowTinyAudible = shouldAllowTinySynthAudible(false);
   const isMidiFilePlaying =
     isMidiPlayingInternal && isStandardMidiFileName(activeSequenceFileNameCache);
-  const allowTinyAudible =
-    activeEnginesConfig.tinySynth && (isMidiFilePlaying || tinySynthAuditionGateActive);
 
   if (tinySynthMasterGain && audioCtx) {
-    tinySynthMasterGain.gain.setValueAtTime(allowTinyAudible ? 0.55 : 0, audioCtx.currentTime);
+    tinySynthMasterGain.gain.setValueAtTime(
+      allowTinyAudible ? TinySynthBridge.getEffectiveGain() : 0,
+      audioCtx.currentTime
+    );
   }
   if (syntheticMasterGain && audioCtx) {
     syntheticMasterGain.gain.setValueAtTime(activeEnginesConfig.syntheticOsc ? 0.35 : 0, audioCtx.currentTime);
@@ -418,14 +539,22 @@ export function setSoundEnginesConfig(config: Partial<SoundEnginesConfig>) {
   SunVoxBridge.setEngineEnabled(activeEnginesConfig.sunvox);
   FurnaceBridge.setEngineEnabled(activeEnginesConfig.furnace);
   ImpulseTrackerBridge.setEngineEnabled(activeEnginesConfig.impulseTracker);
-  TinySynthBridge.setEnabled(activeEnginesConfig.tinySynth);
-  TinySynthBridge.setPlaybackMuted(!allowTinyAudible);
-  MasterAudioRouter.setEngineEnabled('FURNACE', activeEnginesConfig.furnace);
-  MasterAudioRouter.setEngineEnabled('TINYSYNTH', allowTinyAudible);
-  MasterAudioRouter.setEngineEnabled('SF2/SFE', activeEnginesConfig.spessaSynth || activeEnginesConfig.spessaSynthCore);
-  MasterAudioRouter.setEngineEnabled('TINYRSID', activeEnginesConfig.tinyRSid);
-  MasterAudioRouter.setEngineEnabled('SUNVOX', activeEnginesConfig.sunvox);
-  MasterAudioRouter.setEngineEnabled('IMPULSE', activeEnginesConfig.impulseTracker);
+  FamiStudioBridge.setEngineEnabled(activeEnginesConfig.famiStudio);
+  const prevSyncing = isSyncingTinySynthGate;
+  isSyncingTinySynthGate = true;
+  try {
+    TinySynthBridge.setEnabled(activeEnginesConfig.tinySynth);
+    TinySynthBridge.setPlaybackMuted(!allowTinyAudible);
+    MasterAudioRouter.setEngineEnabled('FURNACE', activeEnginesConfig.furnace);
+    MasterAudioRouter.setEngineEnabled('TINYSYNTH', allowTinyAudible);
+    MasterAudioRouter.setEngineEnabled('SF2/SFE', activeEnginesConfig.spessaSynth || activeEnginesConfig.spessaSynthCore);
+    MasterAudioRouter.setEngineEnabled('TINYRSID', activeEnginesConfig.tinyRSid);
+    MasterAudioRouter.setEngineEnabled('SUNVOX', activeEnginesConfig.sunvox);
+    MasterAudioRouter.setEngineEnabled('IMPULSE', activeEnginesConfig.impulseTracker);
+    MasterAudioRouter.setEngineEnabled('FAMISTUDIO', activeEnginesConfig.famiStudio);
+  } finally {
+    isSyncingTinySynthGate = prevSyncing;
+  }
 
   if (!activeEnginesConfig.syntheticOsc) {
     activeSyntheticVoices.forEach(v => { try { v.stop(); } catch(e) {} });
@@ -437,7 +566,7 @@ export function setSoundEnginesConfig(config: Partial<SoundEnginesConfig>) {
   if (!activeEnginesConfig.spessaSynthCore) {
     SpessaSynth.allNotesOff();
   }
-  if ((!activeEnginesConfig.tinySynth || !isMidiFilePlaying) && tinySynthInstance) {
+  if ((!activeEnginesConfig.tinySynth || !allowTinyAudible) && tinySynthInstance) {
     tinySynthParallelMode = false;
     try {
       tinySynthInstance.stopMIDI?.();
@@ -448,6 +577,7 @@ export function setSoundEnginesConfig(config: Partial<SoundEnginesConfig>) {
     } catch(e) {}
   } else if (
     activeEnginesConfig.tinySynth &&
+    allowTinyAudible &&
     isMidiFilePlaying &&
     useWorkletSequencerActive &&
     !tinySynthParallelMode &&
@@ -545,25 +675,35 @@ function isStandardMidiFileName(fileName?: string): boolean {
   return lower.endsWith('.mid') || lower.endsWith('.midi');
 }
 
-function syncTinySynthAudioGate(forceAudition = false) {
-  const allowForMidiSong = isMidiPlayingInternal && isStandardMidiFileName(activeSequenceFileNameCache);
-  const allowAudible = activeEnginesConfig.tinySynth && (allowForMidiSong || forceAudition || tinySynthAuditionGateActive);
-  if (tinySynthMasterGain && audioCtx) {
-    tinySynthMasterGain.gain.setValueAtTime(allowAudible ? 0.55 : 0, audioCtx.currentTime);
-  }
-  TinySynthBridge.setEnabled(activeEnginesConfig.tinySynth);
-  TinySynthBridge.setPlaybackMuted(!allowAudible);
-  MasterAudioRouter.setEngineEnabled('TINYSYNTH', allowAudible);
+let isSyncingTinySynthGate = false;
 
-  if (!allowAudible && tinySynthInstance) {
-    tinySynthParallelMode = false;
-    try {
-      tinySynthInstance.stopMIDI?.();
-      for (let ch = 0; ch < 16; ch++) {
-        tinySynthInstance.setSustain?.(ch, 0);
-        tinySynthInstance.allSoundOff?.(ch);
-      }
-    } catch {}
+function syncTinySynthAudioGate(forceAudition = false) {
+  if (isSyncingTinySynthGate) return;
+  isSyncingTinySynthGate = true;
+  try {
+    const allowAudible = shouldAllowTinySynthAudible(forceAudition);
+    if (tinySynthMasterGain && audioCtx) {
+      tinySynthMasterGain.gain.setValueAtTime(
+        allowAudible ? TinySynthBridge.getEffectiveGain() : 0,
+        audioCtx.currentTime
+      );
+    }
+    TinySynthBridge.setEnabled(activeEnginesConfig.tinySynth);
+    TinySynthBridge.setPlaybackMuted(!allowAudible);
+    MasterAudioRouter.setEngineEnabled('TINYSYNTH', allowAudible);
+
+    if (!allowAudible && tinySynthInstance) {
+      tinySynthParallelMode = false;
+      try {
+        tinySynthInstance.stopMIDI?.();
+        for (let ch = 0; ch < 16; ch++) {
+          tinySynthInstance.setSustain?.(ch, 0);
+          tinySynthInstance.allSoundOff?.(ch);
+        }
+      } catch {}
+    }
+  } finally {
+    isSyncingTinySynthGate = false;
   }
 }
 
@@ -603,6 +743,19 @@ export function getLiveEngineChannelNotes(maxChannels = 16): Array<string | null
         const fromMidi = midiNoteToName(fn.midiNote);
         out[ch] = fromHz !== '---' ? fromHz : fromMidi !== '---' ? fromMidi : null;
       }
+    }
+  }
+
+  // 1c. FamiStudio NES 2A03 + Expansion Audio active channel voices
+  const fsState = FamiStudioBridge.getState();
+  if (activeEnginesConfig.famiStudio && fsState.isPlaying) {
+    const fsNotes = FamiStudioBridge.getChannelNoteStates();
+    for (let ch = 0; ch < count && ch < fsNotes.length; ch++) {
+      if (out[ch]) continue;
+      const fn = fsNotes[ch];
+      if (!fn || !fn.active || fn.midiNote < 0) continue;
+      const lbl = midiNoteToName(fn.midiNote);
+      if (lbl !== '---') out[ch] = lbl;
     }
   }
 
@@ -756,6 +909,7 @@ export function syncChannelMuteSolo(channels: Channel[]) {
   SunVoxBridge.syncChannelStates(channels);
   FurnaceBridge.syncChannelStates(channels);
   ImpulseTrackerBridge.syncChannelStates(channels);
+  FamiStudioBridge.syncChannelStates(channels);
 }
 
 /**
@@ -788,10 +942,8 @@ export function hookTinySynthEvents(synth: any) {
       recordLiveChannelNoteOff(ch);
     }
 
-    // 1. Process TinySynth voice synthesis ONLY when enabled AND playing a .mid/.midi file (or explicit audition)
-    const tinyMidiActive =
-      activeEnginesConfig.tinySynth &&
-      ((isMidiPlayingInternal && isStandardMidiFileName(activeSequenceFileNameCache)) || tinySynthAuditionGateActive);
+    // 1. Process TinySynth voice synthesis when routing mode & engine config allow it
+    const tinyMidiActive = shouldAllowTinySynthAudible(false);
     if (tinyMidiActive) {
       let allowTinySynth = true;
       if (isNoteOn) {
@@ -950,7 +1102,8 @@ export function initTinySynth(ctx: AudioContext) {
       w.AudioContext = SharedAC;
       w.webkitAudioContext = SharedAC;
       try {
-        tinySynthInstance = new WebAudioTinySynth({ quality: 1, useReverb: 0, internalcontext: 0 });
+        // Always wire convolver node at creation time so reverb can be toggled live
+        tinySynthInstance = new WebAudioTinySynth({ quality: 1, useReverb: 1, internalcontext: 0 });
       } finally {
         w.AudioContext = OrigAC;
         w.webkitAudioContext = OrigWAC;
@@ -958,9 +1111,6 @@ export function initTinySynth(ctx: AudioContext) {
     }
     if (tinySynthInstance) {
       tinySynthInstance.setAudioContext(ctx, tinySynthMasterGain);
-      tinySynthInstance.setVoices?.(96);
-      tinySynthInstance.setMasterVol(0.55);
-      shapeTinySynthNoiseBuffer(tinySynthInstance, ctx.sampleRate);
       hookTinySynthEvents(tinySynthInstance);
       TinySynthBridge.bindExisting(
         tinySynthInstance,
@@ -996,7 +1146,6 @@ export function initSyntheticEngine(ctx: AudioContext) {
       directAudioMasterGain.gain.setValueAtTime(0.85, ctx.currentTime);
       directAudioMasterGain.connect(MasterAudioRouter.getEngineInput('SF2/SFE') || ctx.destination);
     }
-    WebScope.initDirectAudioMatrix(ctx);
   } catch (e) {}
 }
 
@@ -1013,12 +1162,14 @@ export function getAudioContext(): AudioContext | null {
       MasterAudioRouter.setEngineEnabled('TINYRSID', activeEnginesConfig.tinyRSid);
       MasterAudioRouter.setEngineEnabled('SUNVOX', activeEnginesConfig.sunvox);
       MasterAudioRouter.setEngineEnabled('IMPULSE', activeEnginesConfig.impulseTracker);
+      MasterAudioRouter.setEngineEnabled('FAMISTUDIO', activeEnginesConfig.famiStudio);
       SpessaSynth.init(audioCtx);
       void WorkletSynthBridge.init(audioCtx);
       initTinySynth(audioCtx);
       initSyntheticEngine(audioCtx);
       SunVoxBridge.setHostAudioContext(audioCtx);
       FurnaceBridge.setHostAudioContext(audioCtx);
+      FamiStudioBridge.setHostAudioContext(audioCtx);
       WebScope.setHostSampleRate(audioCtx.sampleRate);
     }
   }
@@ -1359,48 +1510,50 @@ export function playMidiBuffer(
 
     const lowerName = resolvedFileName.toLowerCase();
     const isStandardMidi = isStandardMidiFileName(resolvedFileName);
-    const meta = WorkletSynthBridge.getSequenceMetadata();
-    activeMidiBaseSongBpmCache = Math.max(30, meta?.bpm || baseSongBpm || 120);
-    const isTrackerModule =
-      lowerName.endsWith('.mod') ||
-      lowerName.endsWith('.xm') ||
-      lowerName.endsWith('.s3m') ||
-      Boolean(meta?.hasEmbeddedSoundBank);
-
-    const shouldUseWorkletSequencer =
-      isTrackerModule ||
-      (activeEnginesConfig.spessaSynth && WorkletSynthBridge.hasCustomSoundBankActive());
-
-    syncTinySynthAudioGate();
-
-    if (!shouldUseWorkletSequencer) {
-      useWorkletSequencerActive = false;
-      if (isStandardMidi) {
-        playMidiViaTinySynthFallback(arrayBuffer, onEnded, targetBpm, baseSongBpm, initialSeekRatio);
-        syncTinySynthAudioGate();
-        return;
-      }
-    }
-
-    useWorkletSequencerActive = true;
-
-    const baseBpm = Math.max(30, meta?.bpm || baseSongBpm || 125);
-    const clampedTarget = Math.max(30, Math.min(320, Number(targetBpm) || baseBpm));
-    const rate = Math.max(0.25, Math.min(4.0, clampedTarget / baseBpm));
-
-    SpessaSynth.sendGMReset(true);
-    WorkletSynthBridge.stopAll(true);
-
-    // Strictly mute and bypass TinySynth whenever playback is not a .mid/.midi file
-    if (activeEnginesConfig.tinySynth && isStandardMidi) {
-      startTinySynthParallelPlayback(arrayBuffer, resolvedFileName, targetBpm, baseBpm, initialSeekRatio);
-    } else {
-      tinySynthParallelMode = false;
-      syncTinySynthAudioGate();
-    }
-
-    void WorkletSynthBridge.init(ctx).then(async () => {
+    const startPlayback = async () => {
+      await WorkletSynthBridge.init(ctx);
+      await WorkletSynthBridge.waitForBankSwitch();
       if (midiPlaybackGeneration !== genAtStart || !isMidiPlayingInternal) return;
+
+      const freshMeta = WorkletSynthBridge.getSequenceMetadata();
+      activeMidiBaseSongBpmCache = Math.max(30, freshMeta?.bpm || baseSongBpm || 120);
+      const isTrackerModule =
+        lowerName.endsWith('.mod') ||
+        lowerName.endsWith('.xm') ||
+        lowerName.endsWith('.s3m') ||
+        Boolean(freshMeta?.hasEmbeddedSoundBank);
+
+      const shouldUseWorkletSequencer =
+        isTrackerModule ||
+        (activeEnginesConfig.spessaSynth && WorkletSynthBridge.hasCustomSoundBankActive());
+
+      syncTinySynthAudioGate();
+
+      if (!shouldUseWorkletSequencer) {
+        useWorkletSequencerActive = false;
+        if (isStandardMidi) {
+          playMidiViaTinySynthFallback(arrayBuffer, onEnded, targetBpm, baseSongBpm, initialSeekRatio);
+          syncTinySynthAudioGate();
+          return;
+        }
+      }
+
+      useWorkletSequencerActive = true;
+
+      const baseBpm = Math.max(30, freshMeta?.bpm || baseSongBpm || 125);
+      const clampedTarget = Math.max(30, Math.min(320, Number(targetBpm) || baseBpm));
+      const rate = Math.max(0.25, Math.min(4.0, clampedTarget / baseBpm));
+
+      SpessaSynth.sendGMReset(true);
+      WorkletSynthBridge.stopAll(true);
+
+      // Respect TinySynth routing mode & custom SoundFont priority
+      if (shouldAllowTinySynthAudible(false) && isStandardMidi) {
+        startTinySynthParallelPlayback(arrayBuffer, resolvedFileName, targetBpm, baseBpm, initialSeekRatio);
+      } else {
+        tinySynthParallelMode = false;
+        syncTinySynthAudioGate();
+      }
 
       const started = await WorkletSynthBridge.playSequencerFromBuffer(
         arrayBuffer,
@@ -1431,7 +1584,8 @@ export function playMidiBuffer(
           onEnded?.();
         }
       }
-    });
+    };
+    void startPlayback();
   } catch (err) {
     console.log("MIDI playback error:", err);
   }
@@ -1841,12 +1995,16 @@ export function playNote(
       }
     }
 
-    // 2. WebAudio TinySynth Engine (active only when explicitly selected OR when auditioning a .mid/.midi project)
+    // 2. WebAudio TinySynth Engine (respects routing mode & never masks custom SoundFonts in 'auto' mode)
+    const tinyRouting = TinySynthBridge.getRoutingMode();
+    const hasCustomSf = Boolean(SpessaSynth.getActiveSoundFont()?.isCustom);
     const allowTinyNoteAudition =
       activeEnginesConfig.tinySynth &&
       tinySynthInstance &&
       (targetEngine === 'TINYSYNTH' ||
+        tinyRouting === 'always' ||
         (targetEngine === 'SF2/SFE' &&
+          !hasCustomSf &&
           (isStandardMidiFileName(activeSequenceFileNameCache) ||
             (!shouldUseWorkletPrimary() && !activeEnginesConfig.spessaSynthCore))));
     if (allowTinyNoteAudition) {
@@ -1936,6 +2094,7 @@ export function stopAllChannelsSound() {
   SunVoxBridge.pause();
   FurnaceBridge.pause();
   ImpulseTrackerBridge.pause();
+  FamiStudioBridge.pause();
   for (let ch = 0; ch < 48; ch++) {
     FurnaceBridge.noteOff(ch);
     ImpulseTrackerBridge.noteOff(ch);
@@ -2099,6 +2258,50 @@ export function seekItPlayback(ratio: number) {
 
 export function getItPlaybackProgress() {
   return ImpulseTrackerBridge.getPlaybackProgress();
+}
+
+/**
+ * FamiStudio NES 2A03 + Expansion Audio Playback Controls
+ */
+export async function playFamiStudioBuffer(arrayBuffer: ArrayBuffer, fileName: string): Promise<boolean> {
+  try {
+    SunVoxBridge.stop();
+    TinyRsidBridge.stop();
+    FurnaceBridge.pause();
+    ImpulseTrackerBridge.pause();
+    stopDirectAudio();
+    stopMidiPlayback();
+    cancelAllScheduledNotesAndSilence();
+    const ctx = unlockAudioContextSync();
+    if (ctx) {
+      FamiStudioBridge.setHostAudioContext(ctx);
+      if (ctx.state === 'suspended') {
+        try { await ctx.resume(); } catch {}
+      }
+    }
+    await FamiStudioBridge.loadFromBuffer(arrayBuffer, fileName);
+    FamiStudioBridge.play(ctx || undefined);
+    return true;
+  } catch (err) {
+    console.warn('FamiStudio playback error:', err);
+    return false;
+  }
+}
+
+export function pauseFamiStudioPlayback() {
+  FamiStudioBridge.pause();
+}
+
+export function stopFamiStudioPlayback() {
+  FamiStudioBridge.stop();
+}
+
+export function seekFamiStudioPlayback(ratio: number) {
+  FamiStudioBridge.seekRatio(ratio);
+}
+
+export function getFamiStudioPlaybackProgress() {
+  return FamiStudioBridge.getState();
 }
 
 /**

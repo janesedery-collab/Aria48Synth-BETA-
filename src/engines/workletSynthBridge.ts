@@ -287,6 +287,7 @@ class WorkletSynthController {
   private isReplacingSoundBank = false;
   private bankSwitchGen = 0;
   private bankSwitchQueue: Promise<void> = Promise.resolve();
+  private externalBinaryResolver: ((id: string) => Promise<ArrayBuffer | null>) | null = null;
 
   private masterGain: GainNode | null = null;
   private limiter: DynamicsCompressorNode | null = null;
@@ -391,6 +392,14 @@ class WorkletSynthController {
 
   public isActiveBankSupportedByWorklet(): boolean {
     return this.activeBankSupportedByWorklet;
+  }
+
+  public setExternalBinaryResolver(resolver: ((id: string) => Promise<ArrayBuffer | null>) | null) {
+    this.externalBinaryResolver = resolver;
+  }
+
+  public waitForBankSwitch(): Promise<void> {
+    return this.bankSwitchQueue;
   }
 
   public getPresetList(): MIDIPatchFull[] {
@@ -558,7 +567,6 @@ class WorkletSynthController {
         // Load single active bank slot with built-in SF2 bank so no SoundFonts ever mix presets
         try {
           const defaultBankBuffer = BasicSoundBank.getSampleSoundBankFile().slice(0);
-          this.soundBankBuffers.set('aria-default-bank', defaultBankBuffer.slice(0));
           await synth.soundBankManager.addSoundBank(defaultBankBuffer, PRIMARY_WORKLET_BANK_ID, 0);
           this.defaultBankLoaded = true;
           this.activeBankSupportedByWorklet = true;
@@ -618,7 +626,7 @@ class WorkletSynthController {
       if (this.channelAnalysers.length === 0) {
         for (let ch = 0; ch < 16; ch++) {
           const analyser = ctx.createAnalyser();
-          analyser.fftSize = 4096;
+          analyser.fftSize = 2048;
           analyser.smoothingTimeConstant = 0.55;
           synth.connectChannel(analyser, ch);
           analyser.connect(this.silentVizSink);
@@ -861,6 +869,15 @@ class WorkletSynthController {
       const bankCopy = arrayBuffer.slice(0);
       this.customBanksLoaded.add(id);
       this.soundBankBuffers.set(id, bankCopy);
+      // Cap retained raw custom SoundBank buffers to 2 (active + most recent) to save RAM
+      if (this.soundBankBuffers.size > 2) {
+        for (const existingKey of Array.from(this.soundBankBuffers.keys())) {
+          if (this.soundBankBuffers.size <= 2) break;
+          if (existingKey !== id && existingKey !== this.activeBankId) {
+            this.soundBankBuffers.delete(existingKey);
+          }
+        }
+      }
       if (makePrimary) {
         await this.setActiveSoundBank(id);
       }
@@ -883,7 +900,26 @@ class WorkletSynthController {
       const synth = await this.init();
       if (!synth || reqGen !== this.bankSwitchGen) return;
 
-      const bankBuffer = this.soundBankBuffers.get(mappedId);
+      let bankBuffer =
+        mappedId === 'aria-default-bank'
+          ? BasicSoundBank.getSampleSoundBankFile()
+          : this.soundBankBuffers.get(mappedId);
+
+      // Re-hydrate evicted custom SoundBank binaries on demand from IndexedDB/cookies
+      if ((!bankBuffer || bankBuffer.byteLength === 0) && mappedId !== 'aria-default-bank' && this.externalBinaryResolver) {
+        try {
+          const hydrated = await this.externalBinaryResolver(mappedId);
+          if (hydrated && hydrated.byteLength > 0 && isWorkletSupportedSoundBank(hydrated, mappedId)) {
+            bankBuffer = hydrated.slice(0);
+            this.customBanksLoaded.add(mappedId);
+            this.soundBankBuffers.set(mappedId, bankBuffer);
+          }
+        } catch (hydrateErr) {
+          console.warn(`WorkletSynthesizer could not re-hydrate SoundBank "${mappedId}":`, hydrateErr);
+        }
+      }
+      if (reqGen !== this.bankSwitchGen) return;
+
       if (!bankBuffer || bankBuffer.byteLength === 0) {
         // Non-Worklet custom bank (e.g., SFZ/PAT) or chiptune synth mode
         this.activeBankId = mappedId;

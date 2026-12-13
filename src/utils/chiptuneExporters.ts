@@ -4,11 +4,13 @@
  * - ProTracker MOD (.mod) — M.K. / 8CHN / 16CH / 32CH with octave-safe Amiga periods & 8-bit signed PCM
  * - FastTracker II XM (.xm) — Linear frequency table, delta-encoded 16-bit PCM samples, packed pattern data
  * - ScreamTracker 3 S3M (.s3m) — Parapointer layout, unsigned 8-bit SCRS PCM samples, packed rows
+ * - Furnace Tracker FUR (.fur) — Zlib-compressed v58 module with INFO, INST, and PATR chunks
  * - Standard MIDI (.mid) — Format 0 SMF with proper Note On / Note Off tracking & Program Changes
  * - Tracker JSON (.json) — Structured Aria48 pattern & channel matrix
  */
 
-import { Channel } from '../types';
+import { zlibSync } from 'fflate';
+import { Channel, EMPTY_IT_CELL } from '../types';
 import { getGmProgramForPreset, getRegisteredInstruments } from './soundFontEngine';
 import { generateImpulseTrackerItBuffer } from '../engines/impulseTrackerParser';
 
@@ -859,10 +861,277 @@ export function generateMidiFileBuffer(
 }
 
 /**
+ * Generate Furnace Tracker (.fur) zlib-compressed binary module (v58 classic format).
+ * Supports 4ch (SN76489 PSG), 6ch (YM2612 OPN2 FM), and 8..48ch (YM2151 OPM FM arrays).
+ */
+export function generateFurnaceFurBuffer(
+  songPatterns: any[][],
+  title = "Aria48 Furnace Track",
+  bpm = 125,
+  channels: Channel[] = []
+): ArrayBuffer {
+  const patterns = normalizePatterns(songPatterns);
+  const highestCh = detectHighestUsedChannel(patterns, channels);
+  const numOrders = Math.min(128, Math.max(1, patterns.length));
+  const patLen = 64;
+
+  // Choose pure Furnace chip arrays matching active channel count (4..48)
+  let sysIds: number[];
+  let sysChannels: number[];
+  let isFmChip = true;
+  if (highestCh <= 4) {
+    sysIds = [0x03]; // TI SN76489 (4ch PSG)
+    sysChannels = [4];
+    isFmChip = false;
+  } else if (highestCh <= 6) {
+    sysIds = [0x83]; // Sega YM2612 OPN2 (6ch FM)
+    sysChannels = [6];
+  } else if (highestCh <= 8) {
+    sysIds = [0x82]; // Yamaha YM2151 OPM (8ch FM)
+    sysChannels = [8];
+  } else {
+    const chipCount = Math.min(6, Math.max(2, Math.ceil(highestCh / 8)));
+    sysIds = new Array(chipCount).fill(0x82); // Up to 48 pure 4-op FM channels (6 x YM2151)
+    sysChannels = new Array(chipCount).fill(8);
+  }
+
+  const totalFurCh = sysChannels.reduce((acc, c) => acc + c, 0);
+  const encoder = new TextEncoder();
+  const cleanTitle = (title || 'Aria48_Furnace').slice(0, 120);
+  const titleBytes = encoder.encode(cleanTitle);
+  const authorBytes = encoder.encode('Aria48 Tracker');
+
+  // Build v58 INST chunk (FM patch for OPN2/OPM or STD patch for SN76489)
+  const instNameBytes = encoder.encode(isFmChip ? 'Aria48 FM Lead' : 'Aria48 PSG Square');
+  const instBody: number[] = [];
+  const pushU16 = (arr: number[], v: number) => {
+    arr.push(v & 0xff, (v >> 8) & 0xff);
+  };
+
+  pushU16(instBody, 58);            // formatVersion = 58
+  instBody.push(isFmChip ? 1 : 0);  // DIV_INS_FM (1) or DIV_INS_STD (0)
+  instBody.push(0);                 // spare
+  for (const b of instNameBytes) instBody.push(b);
+  instBody.push(0);                 // null terminator
+
+  // FM header: alg(1), fb(1), fms(1), ams(1), ops(1), opllPreset(1), reserved(2)
+  instBody.push(5, 4, 0, 0);        // alg=5 (modulator Op0 -> active carriers), fb=4, fms=0, ams=0
+  instBody.push(4, 0, 0, 0);        // ops=4 + reserved
+  const fmOps = [
+    { am: 0, ar: 31, dr: 10, mult: 2, rr: 7, sl: 2, tl: 24, dt2: 0, rs: 1, dt: 3, d2r: 0, ssgEnv: 0 },
+    { am: 0, ar: 31, dr: 6, mult: 1, rr: 7, sl: 2, tl: 0, dt2: 0, rs: 1, dt: 0, d2r: 1, ssgEnv: 0 },
+    { am: 0, ar: 31, dr: 12, mult: 4, rr: 7, sl: 3, tl: 14, dt2: 0, rs: 1, dt: 5, d2r: 0, ssgEnv: 0 },
+    { am: 0, ar: 31, dr: 7, mult: 1, rr: 7, sl: 2, tl: 6, dt2: 0, rs: 1, dt: 7, d2r: 2, ssgEnv: 0 },
+  ];
+  for (const op of fmOps) {
+    instBody.push(
+      op.am, op.ar, op.dr, op.mult,
+      op.rr, op.sl, op.tl, op.dt2,
+      op.rs, op.dt, op.d2r, op.ssgEnv,
+      0, 0, 0, 0, 0, 0, 0, 0, // dam, dvb, egt, ksl, sus, vib, ws, ksr
+      1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 // enable=1 + 11 bytes reserved -> 32 bytes/op
+    );
+  }
+  // GB, C64, Amiga & classic macro tables tail (safely padded so even 1-pattern modules never EOF)
+  for (let z = 0; z < 1024; z++) instBody.push(0);
+
+  const instChunk = new Uint8Array(8 + instBody.length);
+  writeAscii(instChunk, 0, 'INST', 4);
+  new DataView(instChunk.buffer).setUint32(4, instBody.length, true);
+  instChunk.set(instBody, 8);
+
+  // Build PATR chunks (patId == order index for each channel)
+  const patrChunks: Uint8Array[] = [];
+  const patrRowBytes = patLen * 12; // 6 int16 fields * 2 bytes
+  const patrPayloadSize = 8 + patrRowBytes + 1; // +1 null pattern name
+
+  for (let ord = 0; ord < numOrders; ord++) {
+    const pat = patterns[ord] || [];
+    for (let ch = 0; ch < totalFurCh; ch++) {
+      const chunk = new Uint8Array(8 + patrPayloadSize);
+      const dv = new DataView(chunk.buffer);
+      writeAscii(chunk, 0, 'PATR', 4);
+      dv.setUint32(4, patrPayloadSize, true);
+      dv.setUint16(8, ch, true);
+      dv.setUint16(10, ord, true);
+      dv.setUint32(12, 0, true); // subsong 0
+
+      let rowOff = 16;
+      for (let r = 0; r < patLen; r++) {
+        const rowData = pat[r];
+        const cell = rowData ? rowData[ch + 1] : undefined;
+        let note = 0;
+        let oct = 0;
+        let ins = -1;
+        let vol = -1;
+
+        if (cell) {
+          const midi = parseCellNoteToMidi(cell.note);
+          if (midi === -1) {
+            note = 100; // Note Off
+            oct = 0;
+          } else if (midi !== null && midi >= 0) {
+            const clamped = Math.max(12, Math.min(107, midi));
+            const semi = clamped % 12;
+            const o = Math.floor(clamped / 12) - 1;
+            // Classic Furnace PATR stores C as (note=12, oct=o-1) to distinguish from empty (0, 0)
+            note = semi === 0 ? 12 : semi;
+            oct = semi === 0 ? o - 1 : o;
+            ins = 0;
+          }
+          const vol64 = parseCellVol64(cell.vol);
+          if (vol64 !== null) {
+            vol = isFmChip
+              ? Math.max(0, Math.min(127, Math.round((vol64 / 64) * 127)))
+              : Math.max(0, Math.min(15, Math.round((vol64 / 64) * 15)));
+          }
+        }
+
+        dv.setInt16(rowOff + 0, note, true);
+        dv.setInt16(rowOff + 2, oct, true);
+        dv.setInt16(rowOff + 4, ins, true);
+        dv.setInt16(rowOff + 6, vol, true);
+        dv.setInt16(rowOff + 8, -1, true);  // fx0 id empty
+        dv.setInt16(rowOff + 10, -1, true); // fx0 val empty
+        rowOff += 12;
+      }
+      chunk[rowOff] = 0; // empty pattern name null terminator
+      patrChunks.push(chunk);
+    }
+  }
+
+  // Assemble INFO chunk tail (from +256 onward)
+  const insCount = 1;
+  const patternCount = patrChunks.length;
+  const ptrCount = insCount + patternCount;
+
+  const chNameSection: number[] = [];
+  const chShortSection: number[] = [];
+  for (let ch = 0; ch < totalFurCh; ch++) {
+    const label = channels[ch]?.chip ? `${channels[ch].chip.slice(0, 10)} ${ch + 1}` : `CH ${ch + 1}`;
+    for (const b of encoder.encode(label)) chNameSection.push(b);
+    chNameSection.push(0);
+    for (const b of encoder.encode(`C${ch + 1}`)) chShortSection.push(b);
+    chShortSection.push(0);
+  }
+
+  const tailAfterPtrsLen =
+    totalFurCh * numOrders + // orders table
+    totalFurCh +             // fxCols
+    totalFurCh +             // chShow
+    totalFurCh +             // chCollapse
+    chNameSection.length +
+    chShortSection.length +
+    1 +                      // comment \0
+    4 +                      // masterVol f32
+    32;                      // v58 extended compatibility tail padding
+
+  const infoStringsLen =
+    titleBytes.length + 1 +
+    authorBytes.length + 1 +
+    4 +                      // tuning f32
+    20;                      // compatFlags (20 bytes)
+
+  const infoTotalSize = 256 + infoStringsLen + ptrCount * 4 + tailAfterPtrsLen;
+  const infoPayloadSize = infoTotalSize - 8;
+
+  const infoOffset = 32;
+  const instOffset = infoOffset + infoTotalSize;
+  let patrCursor = instOffset + instChunk.length;
+  const patrOffsets: number[] = [];
+  for (const pc of patrChunks) {
+    patrOffsets.push(patrCursor);
+    patrCursor += pc.length;
+  }
+
+  const rawOut = new Uint8Array(patrCursor);
+  const rawDv = new DataView(rawOut.buffer);
+
+  // 32-byte Furnace Module Header
+  writeAscii(rawOut, 0, '-Furnace module-', 16);
+  rawDv.setUint16(16, 58, true);         // Classic v58
+  rawDv.setUint16(18, 0, true);
+  rawDv.setUint32(20, infoOffset, true); // INFO pointer = 32
+
+  // INFO Chunk Header & Classic Timing / Systems
+  writeAscii(rawOut, infoOffset, 'INFO', 4);
+  rawDv.setUint32(infoOffset + 4, infoPayloadSize, true);
+  const speed1 = 6;
+  const clampedBpm = Math.max(40, Math.min(300, Math.round(bpm || 125)));
+  const hz = Math.max(16, Math.min(120, (clampedBpm * speed1) / 15));
+
+  rawOut[infoOffset + 8] = 0;                           // timeBase = 0
+  rawOut[infoOffset + 9] = speed1;                      // speed1 = 6
+  rawOut[infoOffset + 10] = speed1;                     // speed2 = 6
+  rawOut[infoOffset + 11] = 1;                          // arpTime = 1
+  rawDv.setFloat32(infoOffset + 12, hz, true);          // ticks/sec
+  rawDv.setUint16(infoOffset + 16, patLen, true);
+  rawDv.setUint16(infoOffset + 18, numOrders, true);
+  rawOut[infoOffset + 20] = 4;                          // hilightA
+  rawOut[infoOffset + 21] = 16;                         // hilightB
+  rawDv.setUint16(infoOffset + 22, insCount, true);
+  rawDv.setUint16(infoOffset + 24, 0, true);            // waveCount
+  rawDv.setUint16(infoOffset + 26, 0, true);            // sampleCount
+  rawDv.setUint32(infoOffset + 28, patternCount, true);
+
+  for (let s = 0; s < sysIds.length && s < 32; s++) {
+    rawOut[infoOffset + 32 + s] = sysIds[s];
+    rawOut[infoOffset + 64 + s] = 64; // system volume 64
+    rawOut[infoOffset + 96 + s] = 0;  // center pan
+  }
+
+  // INFO strings, tuning, compatFlags
+  let p = infoOffset + 256;
+  rawOut.set(titleBytes, p);
+  p += titleBytes.length;
+  rawOut[p++] = 0;
+  rawOut.set(authorBytes, p);
+  p += authorBytes.length;
+  rawOut[p++] = 0;
+  rawDv.setFloat32(p, 440.0, true);
+  p += 4;
+  p += 20; // compatFlags (20 zeroed bytes)
+
+  // Pointer table: Inst 0, then Pattern chunks
+  rawDv.setUint32(p, instOffset, true);
+  p += 4;
+  for (let i = 0; i < patrOffsets.length; i++) {
+    rawDv.setUint32(p, patrOffsets[i], true);
+    p += 4;
+  }
+
+  // Orders table [ch * numOrders + ord]
+  for (let ch = 0; ch < totalFurCh; ch++) {
+    for (let ord = 0; ord < numOrders; ord++) {
+      rawOut[p++] = ord;
+    }
+  }
+  for (let ch = 0; ch < totalFurCh; ch++) rawOut[p++] = 1; // fxCols
+  for (let ch = 0; ch < totalFurCh; ch++) rawOut[p++] = 1; // chShow
+  for (let ch = 0; ch < totalFurCh; ch++) rawOut[p++] = 0; // chCollapse
+  rawOut.set(chNameSection, p);
+  p += chNameSection.length;
+  rawOut.set(chShortSection, p);
+  p += chShortSection.length;
+  rawOut[p++] = 0; // comment \0
+  rawDv.setFloat32(p, 1.0, true); // masterVol = 1.0
+
+  // Write INST & PATR chunks
+  rawOut.set(instChunk, instOffset);
+  for (let i = 0; i < patrChunks.length; i++) {
+    rawOut.set(patrChunks[i], patrOffsets[i]);
+  }
+
+  // Zlib compress the assembled Furnace binary
+  const compressed = zlibSync(rawOut, { level: 6 });
+  return compressed.buffer.slice(compressed.byteOffset, compressed.byteOffset + compressed.byteLength) as ArrayBuffer;
+}
+
+/**
  * Universal Chiptune & Tracker Exporter Trigger
  */
 export function exportChiptuneFile(
-  format: 'mod' | 'xm' | 's3m' | 'it' | 'mid' | 'json',
+  format: 'mod' | 'xm' | 's3m' | 'it' | 'fur' | 'mid' | 'json',
   songPatterns: any[][],
   title = "Aria48_Track",
   bpm = 125,
@@ -882,6 +1151,9 @@ export function exportChiptuneFile(
   } else if (format === 's3m') {
     const s3mBuf = generateScreamTrackerS3mBuffer(patterns, title, bpm, channels);
     blob = new Blob([s3mBuf], { type: 'audio/x-s3m' });
+  } else if (format === 'fur') {
+    const furBuf = generateFurnaceFurBuffer(patterns, title, bpm, channels);
+    blob = new Blob([furBuf], { type: 'application/octet-stream' });
   } else if (format === 'it') {
     // Convert row-object normalized patterns into [ch][row] format for Impulse Tracker writer
     const itPatMap: Record<string, any[][]> = {};
@@ -889,7 +1161,7 @@ export function exportChiptuneFile(
     patterns.forEach((rowList, patIdx) => {
       const pid = `P${String(patIdx + 1).padStart(2, '0')}`;
       const chGrid: any[][] = Array.from({ length: 48 }, () =>
-        Array.from({ length: 64 }, () => ({ note: '---', inst: '--', vol: '--', fx: [] }))
+        Array.from({ length: 64 }, () => EMPTY_IT_CELL)
       );
       for (let r = 0; r < Math.min(64, rowList.length); r++) {
         const rowObj = rowList[r] || {};

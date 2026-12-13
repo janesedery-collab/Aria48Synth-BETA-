@@ -15,8 +15,14 @@ import {
 } from 'spessasynth_core';
 import { Mp3Encoder } from '@breezystack/lamejs';
 import { WorkletSynthBridge } from '../engines/workletSynthBridge';
+import { renderImpulseTrackerOffline } from '../engines/impulseTrackerOffline';
+import { parseImpulseTrackerModule } from '../engines/impulseTrackerParser';
+import { FurnaceBridge } from '../engines/FurnaceBridge';
+import { TinyRsidBridge } from '../engines/tinyRsidBridge';
+import { SunVoxBridge } from '../engines/sunvoxBridge';
 import { parseNoteNameToMidi } from '../components/AudioEngine';
 import { getGmProgramForPreset } from './soundFontEngine';
+import { lookupHvscForSid, parseSidHeader } from './hvscManager';
 
 export type AudioExportFormat = 'wav' | 'mp3' | 'mp2';
 
@@ -40,6 +46,18 @@ export interface OfflineSongSnapshot {
   loadedAudioBuffer?: AudioBuffer | null;
   loadedMidiBuffer?: ArrayBuffer | null;
   soundBankBuffer?: ArrayBuffer | null;
+  loadedFurBuffer?: ArrayBuffer | null;
+  loadedFurFileName?: string | null;
+  loadedFtmDiverted?: boolean;
+  loadedItBuffer?: ArrayBuffer | null;
+  loadedItFileName?: string | null;
+  loadedSidBuffer?: ArrayBuffer | null;
+  loadedSidFileName?: string | null;
+  sidSubtune?: number;
+  sidChipOverride?: 'auto' | '6581' | '8580';
+  sidClockOverride?: 'auto' | 'pal' | 'ntsc';
+  loadedSunVoxBuffer?: ArrayBuffer | null;
+  loadedSunVoxFileName?: string | null;
 }
 
 export interface RenderedAudioData {
@@ -79,14 +97,13 @@ function countSnapshotPatternRows(songPatterns?: any[][]): number {
 
 function getScopeStrideForDuration(durationSeconds: number, includeChannelSignals: boolean): number {
   if (!includeChannelSignals) return 0;
-  if (durationSeconds <= 120) return 1;
-  if (durationSeconds <= 300) return 4;
-  if (durationSeconds <= 600) return 6;
+  if (durationSeconds <= 180) return 4;
+  if (durationSeconds <= 420) return 6;
   return 8;
 }
 
 /**
- * Estimate duration of an audio buffer, MIDI, or tracker sequence in seconds (uncapped)
+ * Estimate duration of an audio buffer, MIDI, SID, IT, Furnace, SunVox, or tracker sequence in seconds
  */
 export function estimateSnapshotDurationSeconds(snapshot: OfflineSongSnapshot): number {
   const rate = Math.max(0.25, Math.min(4.0, (snapshot.bpm || 125) / (snapshot.baseSongBpm || 125)));
@@ -103,6 +120,49 @@ export function estimateSnapshotDurationSeconds(snapshot: OfflineSongSnapshot): 
     } catch {
       // fall through
     }
+  }
+  if (snapshot.loadedItBuffer) {
+    if (snapshot.knownDurationSeconds && snapshot.knownDurationSeconds > 0.5) {
+      return Math.max(1, snapshot.knownDurationSeconds / rate);
+    }
+    try {
+      const parsedIt = parseImpulseTrackerModule(snapshot.loadedItBuffer);
+      if (parsedIt.durationSeconds > 0.5) {
+        return Math.max(1, parsedIt.durationSeconds / rate);
+      }
+    } catch {}
+  }
+  if (snapshot.loadedSidBuffer) {
+    try {
+      const meta = parseSidHeader(snapshot.loadedSidBuffer, snapshot.loadedSidFileName || 'tune.sid');
+      const hvsc = lookupHvscForSid(meta, snapshot.sidSubtune || meta.startSong || 1);
+      if (hvsc.activeSubtuneDurationSec && hvsc.activeSubtuneDurationSec > 0.5) {
+        return Math.max(1, hvsc.activeSubtuneDurationSec / rate);
+      }
+    } catch {}
+    if (snapshot.knownDurationSeconds && snapshot.knownDurationSeconds > 0.5) {
+      return Math.max(1, snapshot.knownDurationSeconds / rate);
+    }
+    return Math.max(1, 135 / rate);
+  }
+  if (snapshot.loadedFurBuffer) {
+    if (snapshot.knownDurationSeconds && snapshot.knownDurationSeconds > 0.5) {
+      return Math.max(1, snapshot.knownDurationSeconds / rate);
+    }
+    const prog = FurnaceBridge.getPlaybackProgress();
+    if (prog.totalSeconds > 0.5) {
+      return Math.max(1, prog.totalSeconds / rate);
+    }
+  }
+  if (snapshot.loadedSunVoxBuffer) {
+    if (snapshot.knownDurationSeconds && snapshot.knownDurationSeconds > 0.5) {
+      return Math.max(1, snapshot.knownDurationSeconds / rate);
+    }
+    const svState = SunVoxBridge.getState();
+    if (svState.durationSeconds > 1) {
+      return Math.max(1, svState.durationSeconds / rate);
+    }
+    return Math.max(1, 180 / rate);
   }
   if (snapshot.knownDurationSeconds && snapshot.knownDurationSeconds > 0) {
     return Math.max(1, snapshot.knownDurationSeconds);
@@ -206,6 +266,79 @@ export async function renderSongSnapshotOffline(
       channelSignalSampleRate: scopeRate,
       channelLabels
     };
+  }
+
+  // --- CASE 1B: IMPULSE TRACKER (.IT) NATIVE OFFLINE MIXER ---
+  if (snapshot.loadedItBuffer) {
+    const estDur = targetDurationSeconds > 0 ? targetDurationSeconds : estimateSnapshotDurationSeconds(snapshot);
+    const scopeStride = getScopeStrideForDuration(estDur, includeChannelSignals);
+    return renderImpulseTrackerOffline({
+      buffer: snapshot.loadedItBuffer,
+      sampleRate,
+      targetDurationSeconds,
+      tempoScale: rate,
+      channels: snapshot.channels,
+      scopeStride,
+      onProgress,
+      signal,
+    });
+  }
+
+  // --- CASE 1C: FURNACE / FAMITRACKER (.FUR / .FTM / .0CC / .DNM / .EFT / .DMF / .S3M / DIVERTED .MOD/.XM/.IT) ---
+  if (snapshot.loadedFurBuffer) {
+    const estDur = targetDurationSeconds > 0 ? targetDurationSeconds : estimateSnapshotDurationSeconds(snapshot);
+    const scopeStride = getScopeStrideForDuration(estDur, includeChannelSignals);
+    return FurnaceBridge.renderOffline({
+      buffer: snapshot.loadedFurBuffer,
+      fileName: snapshot.loadedFurFileName || (snapshot.loadedFtmDiverted ? 'module.ftm' : 'song.fur'),
+      sampleRate,
+      targetDurationSeconds,
+      tempoScale: rate,
+      knownDurationSeconds: snapshot.knownDurationSeconds ?? undefined,
+      channels: snapshot.channels,
+      scopeStride,
+      onProgress,
+      signal,
+    });
+  }
+
+  // --- CASE 1D: COMMODORE 64 SID (.SID / .MUS) WEBSID WASM OFFLINE RENDERER ---
+  if (snapshot.loadedSidBuffer) {
+    const estDur = targetDurationSeconds > 0 ? targetDurationSeconds : estimateSnapshotDurationSeconds(snapshot);
+    const scopeStride = getScopeStrideForDuration(estDur, includeChannelSignals);
+    return TinyRsidBridge.renderOfflineAudio({
+      buffer: snapshot.loadedSidBuffer,
+      fileName: snapshot.loadedSidFileName || 'tune.sid',
+      subtune1Based: snapshot.sidSubtune,
+      chipOverride: snapshot.sidChipOverride || 'auto',
+      clockOverride: snapshot.sidClockOverride || 'auto',
+      tempoScale: rate,
+      sampleRate,
+      targetDurationSeconds,
+      knownDurationSeconds: snapshot.knownDurationSeconds ?? undefined,
+      channels: snapshot.channels as any,
+      scopeStride,
+      onProgress,
+      signal,
+    });
+  }
+
+  // --- CASE 1E: SUNVOX (.SUNVOX / .SUNSYNTH) WASM OFFLINE RENDERER ---
+  if (snapshot.loadedSunVoxBuffer) {
+    const estDur = targetDurationSeconds > 0 ? targetDurationSeconds : estimateSnapshotDurationSeconds(snapshot);
+    const scopeStride = getScopeStrideForDuration(estDur, includeChannelSignals);
+    return SunVoxBridge.renderOfflineAudio({
+      buffer: snapshot.loadedSunVoxBuffer,
+      fileName: snapshot.loadedSunVoxFileName || 'project.sunvox',
+      sampleRate,
+      targetDurationSeconds,
+      tempoScale: rate,
+      knownDurationSeconds: snapshot.knownDurationSeconds ?? undefined,
+      channels: snapshot.channels,
+      scopeStride,
+      onProgress,
+      signal,
+    });
   }
 
   // --- PREPARE ISOLATED OFFLINE SPESSASYNTH PROCESSOR (FOR MIDI & TRACKER) ---

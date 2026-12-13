@@ -8,7 +8,7 @@ import MidiControllerModal from './MidiControllerModal';
 import RecentSongsModal from './RecentSongsModal';
 import ShareApkModal from './ShareApkModal';
 import CloudSongsModal from './CloudSongsModal';
-import { addRecentSong, RecentSong, saveSelectedSoundFont } from '../utils/recentSongsManager';
+import { addRecentSong, loadRecentSongById, RecentSong } from '../utils/recentSongsManager';
 import { getAvailableSoundFontInstruments } from '../utils/soundFontEngine';
 import { isSoundFontFileName, loadSoundFontIntoCoreAndLib, SOUNDFONT_ACCEPT_ATTR, unlockAudioContextSync } from './AudioEngine';
 import { onAuthUserChanged, User } from '../utils/cloudSongsService';
@@ -167,7 +167,6 @@ export default function Header({
           try {
             // Feed directly into spressasynth_core-master.zip and link into spressasynth_lib-master.zip
             const { soundFont: spessaSf } = await loadSoundFontIntoCoreAndLib(buffer, file.name);
-            saveSelectedSoundFont(spessaSf.id);
 
             // Map decoded SoundFont instruments onto song channels
             if (setChannels && channels) {
@@ -212,18 +211,19 @@ export default function Header({
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  const handleSelectRecentSong = (song: RecentSong) => {
+  const handleSelectRecentSong = async (song: RecentSong) => {
+    const hydratedSong = (await loadRecentSongById(song.id)) || song;
     onImportSequence?.(
-      song.patterns,
-      song.bpm,
-      song.duration,
-      song.title,
-      song.chipType,
-      song.octaveRange,
-      song.channelsCount,
-      song.allPatterns,
+      hydratedSong.patterns,
+      hydratedSong.bpm,
+      hydratedSong.duration,
+      hydratedSong.title,
+      hydratedSong.chipType,
+      hydratedSong.octaveRange,
+      hydratedSong.channelsCount,
+      hydratedSong.allPatterns,
       undefined,
-      song.channelSoundFonts
+      hydratedSong.channelSoundFonts
     );
     setIsPlaying(true);
   };
@@ -423,7 +423,7 @@ export default function Header({
                id="player-tracker-file-file-btn"
                type="file" 
                className="hidden"
-               accept={`.zip,.rar,.fur,.dmf,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.0cc,.dnm,.eft,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.mus,.str,.sunvox,.sunsynth,.nsf,.nsfe,.gbs,.vgm,.vgz,.spc,.wav,.mp3,.ogg,.flac,.json,${SOUNDFONT_ACCEPT_ATTR}`}
+               accept={`.zip,.rar,.fur,.dmf,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.fms,.txt,.0cc,.dnm,.eft,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.mus,.str,.sunvox,.sunsynth,.nsf,.nsfe,.gbs,.vgm,.vgz,.spc,.wav,.mp3,.ogg,.flac,.json,${SOUNDFONT_ACCEPT_ATTR}`}
                onChange={(e) => {
                  unlockAudioContextSync();
                  const inputEl = e.target;
@@ -442,8 +442,7 @@ export default function Header({
                          const targetName = intake.fileName;
                          const buffer = intake.buffer;
                          if (isSoundFontFileName(targetName)) {
-                           const res = await loadSoundFontIntoCoreAndLib(buffer, targetName);
-                           saveSelectedSoundFont(res.soundFont.id);
+                           await loadSoundFontIntoCoreAndLib(buffer, targetName);
                            inputEl.value = '';
                            return;
                          }
@@ -759,6 +758,7 @@ export default function Header({
         channels={channels}
         bpm={bpm}
         trackTitle={trackTitle}
+        trackDuration={trackDuration}
         onSwitchChiptuneMode={onSwitchChiptuneMode}
         currentMode={currentChiptuneMode || 'mod'}
         isPlaying={isPlaying}

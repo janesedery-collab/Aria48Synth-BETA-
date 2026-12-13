@@ -1,4 +1,5 @@
 import { INITIAL_PATTERNS } from '../initialPatterns';
+import { EMPTY_TRACKER_CELL } from '../types';
 import { getAudioContext, loadSoundFontIntoCoreAndLib } from '../components/AudioEngine';
 import { isSoundFontFileName } from '../engines/spressasynthCore';
 import { LoadedSequenceMetadata, WorkletSynthBridge } from '../engines/workletSynthBridge';
@@ -21,6 +22,12 @@ import {
   parseImpulseTrackerModule,
 } from '../engines/impulseTrackerParser';
 import type { ModuleEngineChoice } from '../components/EngineChoiceModal';
+import {
+  isFamiStudioFileName,
+  isFamiStudioTextContent,
+  famiStudioSongToAriaPatterns,
+} from '../engines/famistudioParser';
+import { FamiStudioBridge } from '../engines/FamiStudioBridge';
 
 // Exact ProTracker Period Table (Octaves 2 through 6)
 const AMIGA_PERIOD_TABLE: { p: number; n: string }[] = [
@@ -82,6 +89,7 @@ export interface ChiptuneImportResult {
   rawSunVoxBuffer?: ArrayBuffer;
   rawFurnaceBuffer?: ArrayBuffer;
   rawItBuffer?: ArrayBuffer;
+  rawFamiStudioBuffer?: ArrayBuffer;
   itSongMessage?: string;
   sidMetadata?: SidHeaderMetadata;
   channelSoundFonts?: { [channelId: number]: string };
@@ -99,7 +107,7 @@ export function createEmptyPattern(channels = 48): any[] {
   return Array.from({ length: 64 }, () => {
     const rowData: any = {};
     for (let c = 1; c <= channels; c++) {
-      rowData[c] = { note: "---", inst: "..", vol: "..", delay: "000" };
+      rowData[c] = EMPTY_TRACKER_CELL;
     }
     return rowData;
   });
@@ -320,6 +328,39 @@ export async function parseChiptuneFileAsync(
   const result = parseChiptuneFile(fileName, arrayBuffer, preferredEngine);
   const dotIdx = fileName.lastIndexOf('.');
   const extension = dotIdx >= 0 ? fileName.substring(dotIdx).toLowerCase() : '';
+
+  // Route FamiStudio (.fms or FamiStudio Text .txt) directly to FamiStudioBridge
+  if (
+    isFamiStudioFileName(fileName) ||
+    (extension === '.txt' &&
+      isFamiStudioTextContent(
+        new TextDecoder('utf-8', { fatal: false }).decode(
+          new Uint8Array(arrayBuffer).subarray(0, Math.min(arrayBuffer.byteLength, 4096))
+        )
+      ))
+  ) {
+    try {
+      const fsProject = await FamiStudioBridge.loadFromBuffer(arrayBuffer.slice(0), fileName);
+      const firstSong = fsProject.songs[0];
+      const patMap = famiStudioSongToAriaPatterns(fsProject, 0);
+      const patArrays = Object.values(patMap);
+      result.title = fsProject.name || result.title;
+      result.bpm = firstSong?.bpm || 140;
+      result.channelsCount = firstSong?.channels.length || 5;
+      result.chipType = 'RP2A03 (NES APU)';
+      result.rawFamiStudioBuffer = arrayBuffer.slice(0);
+      if (patArrays.length > 0) {
+        result.allPatterns = patArrays;
+        result.patterns = patArrays[0];
+      }
+      result.log.push(
+        `[FAMISTUDIO] Loaded "${fsProject.name}" (${fsProject.sourceFormat.toUpperCase()} · ${fsProject.songs.length} song(s), ${fsProject.expansions.join(', ') || '2A03'})`
+      );
+      return result;
+    } catch (err: any) {
+      result.log.push(`[FAMISTUDIO] Parse warning: ${err?.message || 'Fallback used'}`);
+    }
+  }
 
   const isFurNativeRoute =
     extension === '.fur' ||
@@ -822,7 +863,7 @@ function parseSID(arrayBuffer: ArrayBuffer, logs: string[], fileName = 'tune.sid
     { base: "F-2", arp: ["F-4", "A-4", "C-5", "F-5"] }
   ];
 
-  const patternCount = Math.max(4, Math.min(32, Math.round(durationSec / 12)));
+  const patternCount = Math.max(1, Math.min(256, Math.ceil((durationSec * (speedBpm / 60) * 4) / 64)));
   const allPats: any[][] = [];
   for (let p = 0; p < patternCount; p++) {
     const pat = createEmptyPattern(Math.max(9, channelsCount));

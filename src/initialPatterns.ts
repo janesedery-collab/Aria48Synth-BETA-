@@ -1,9 +1,11 @@
+import { EMPTY_TRACKER_CELL, PatternCellData } from './types';
+
 // Pre-program a classic chiptune melody!
 const mel = ["C-4", "E-4", "G-4", "B-4", "C-5", "B-4", "G-4", "E-4"];
 
 // Generate initial empty notes or preset chiptunes
 export const INITIAL_PATTERNS = Array.from({ length: 64 }, (_, rowIndex) => {
-  const rowData: { [key: number]: { note: string; inst: string; vol: string; delay: string } } = {};
+  const rowData: { [key: number]: PatternCellData } = {};
   
   // Fill first 8 channels with some musical loops
   for (let ch = 1; ch <= 8; ch++) {
@@ -23,17 +25,19 @@ export const INITIAL_PATTERNS = Array.from({ length: 64 }, (_, rowIndex) => {
       note = "G-5";
     }
     
-    rowData[ch] = {
-      note: note,
-      inst: note !== "---" ? "01" : "..",
-      vol: note !== "---" ? "80" : "..",
-      delay: "000"
-    };
+    rowData[ch] = note === "---"
+      ? (EMPTY_TRACKER_CELL as PatternCellData)
+      : {
+          note,
+          inst: "01",
+          vol: "80",
+          delay: "000"
+        };
   }
 
   // Clear slots for remaining 40 channels
   for (let ch = 9; ch <= 48; ch++) {
-    rowData[ch] = { note: "---", inst: "..", vol: "..", delay: "000" };
+    rowData[ch] = EMPTY_TRACKER_CELL as PatternCellData;
   }
   return rowData;
 });

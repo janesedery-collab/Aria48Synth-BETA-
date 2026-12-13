@@ -5,6 +5,8 @@
  * `PATN` (with `0x20`/`0x40` extended effect masks), `PATR`, `SMP2`, `WAVE`, and `INS2`.
  */
 
+import { EMPTY_TRACKER_CELL } from '../types';
+
 export interface FurChipSystemDef {
   fileSysId: number;
   code: string;
@@ -444,19 +446,28 @@ export function parseFurModuleMetadataAndPatterns(
               const ordersOff = tableStart + ptrCount * 4;
               if (ordersOff + neededOrderBytes > infoEnd) break;
               let firstValid = ptrCount === 0;
+              let seenValid = false;
               for (let pi = 0; pi < Math.min(ptrCount, 32); pi++) {
                 const cand = view.getUint32(tableStart + pi * 4, true);
-                if (cand === 0) continue;
+                if (cand === 0) {
+                  if (!seenValid) {
+                    firstValid = false;
+                    break;
+                  }
+                  continue;
+                }
                 if (cand >= 32 && cand + 4 <= raw.length) {
                   const tag = readTag4(raw, cand);
                   if (isKnownFurnaceChunkTag(tag)) {
+                    seenValid = true;
                     firstValid = true;
-                    break;
+                    continue;
                   }
                 }
                 firstValid = false;
                 break;
               }
+              if (ptrCount > 0 && !seenValid) firstValid = false;
               if (firstValid) {
                 ordersTable = [];
                 for (let ch = 0; ch < totalChannels; ch++) {
@@ -726,7 +737,7 @@ export function parseFurModuleMetadataAndPatterns(
         const srcRows = patternsMap.get(`${ch0}:${patId}`) || patternsMap.get(`${ch0}:0`);
         const cell = srcRows?.[r];
         if (!cell) {
-          rowObj[c] = { note: '---', inst: '..', vol: '..', delay: '000' };
+          rowObj[c] = EMPTY_TRACKER_CELL;
           continue;
         }
         let noteStr = '---';
