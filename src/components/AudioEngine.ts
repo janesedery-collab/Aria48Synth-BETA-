@@ -439,6 +439,10 @@ if (typeof window !== 'undefined') {
       syncTinySynthAudioGate();
     }
   });
+  TinySynthBridge.setAuditionGateHandler((active: boolean) => {
+    tinySynthAuditionGateActive = active;
+    syncTinySynthAudioGate(active);
+  });
   onInterpolationModeChange((mode) => {
     WorkletSynthBridge.setInterpolationMode(mode);
     ImpulseTrackerBridge.setInterpolationMode(mode);
@@ -921,6 +925,7 @@ export function syncChannelMuteSolo(channels: Channel[]) {
 export function hookTinySynthEvents(synth: any) {
   if (!synth || isTinySynthHooked) return;
   const originalSend = synth.send.bind(synth);
+  TinySynthBridge.setRawSend(originalSend);
 
   const dispatchImmediate = (msg: number[]) => {
     const status = msg && msg.length > 0 ? msg[0] : 0;

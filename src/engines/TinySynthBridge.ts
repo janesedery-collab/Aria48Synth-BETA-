@@ -109,7 +109,18 @@ class TinySynthBridgeEngine {
   private config: TinySynthConfig = loadPersistedConfig();
   private channelConfigs: TinySynthChannelConfig[] = createDefaultChannelConfigs();
   private rawNoiseDataBackup: Float32Array | null = null;
+  private rawSend: ((msg: number[]) => void) | null = null;
+  private onAuditionGateChange: ((active: boolean) => void) | null = null;
+  private auditionReleaseTimer: ReturnType<typeof setTimeout> | null = null;
   private listeners = new Set<() => void>();
+
+  public setRawSend(fn: (msg: number[]) => void) {
+    this.rawSend = fn;
+  }
+
+  public setAuditionGateHandler(fn: (active: boolean) => void) {
+    this.onAuditionGateChange = fn;
+  }
 
   private notifyListeners() {
     this.listeners.forEach((cb) => {
@@ -407,16 +418,29 @@ class TinySynthBridgeEngine {
   }
 
   /**
-   * Direct audition helper that temporarily unlocks TinySynth output gain so users
-   * can test patches/drums right inside the TinySynth Configuration panel.
+   * Direct audition helper that unlocks TinySynth output gain AND MasterAudioRouter's
+   * TINYSYNTH bus, sending directly to the unhooked WebAudioTinySynth dispatcher so
+   * patches/drums always produce sound right inside the TinySynth Configuration panel.
    */
   public auditionNote(channel16: number, midiNote: number, velocity = 110, durationMs = 360, programOverride?: number) {
     if (!this.instance || !this.ctx) return;
-    const ch = Math.max(0, Math.min(15, channel16));
-    const wasMuted = this.playbackMuted;
-    if (this.outputGain) {
-      this.outputGain.gain.setValueAtTime(Math.max(0.2, this.getEffectiveGain()), this.ctx.currentTime);
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
     }
+    const ch = Math.max(0, Math.min(15, channel16));
+    const sendFn = this.rawSend || ((msg: number[]) => this.instance?.send?.(msg));
+
+    if (this.auditionReleaseTimer) {
+      clearTimeout(this.auditionReleaseTimer);
+      this.auditionReleaseTimer = null;
+    }
+
+    // Unlock both AudioEngine's audition gate (MasterAudioRouter bus) and local outputGain
+    this.onAuditionGateChange?.(true);
+    if (this.outputGain) {
+      this.outputGain.gain.setValueAtTime(Math.max(0.25, this.getEffectiveGain()), this.ctx.currentTime);
+    }
+
     try {
       const chCfg = this.channelConfigs[ch];
       if (this.instance.rhythm) {
@@ -428,19 +452,24 @@ class TinySynthBridgeEngine {
       }
       this.instance.setChVol?.(ch, chCfg?.volume ?? 100);
       this.instance.setPan?.(ch, chCfg?.pan ?? 64);
-      this.instance.send([0x90 | ch, midiNote & 0x7f, velocity & 0x7f]);
+      sendFn([0x90 | ch, midiNote & 0x7f, velocity & 0x7f]);
     } catch {}
+
+    const safeDurMs = Math.max(80, durationMs);
     setTimeout(() => {
       try {
-        this.instance?.send([0x80 | ch, midiNote & 0x7f, 0]);
+        sendFn([0x80 | ch, midiNote & 0x7f, 0]);
       } catch {}
-      if (wasMuted && this.playbackMuted) {
-        // Keep output gain warm briefly for release tail, then restore muted state
-        setTimeout(() => {
-          if (this.playbackMuted) this.updateGain();
-        }, 400);
+    }, safeDurMs);
+
+    // Keep bus warm briefly for release tail, then restore muted gate if still idle
+    this.auditionReleaseTimer = setTimeout(() => {
+      this.auditionReleaseTimer = null;
+      this.onAuditionGateChange?.(false);
+      if (this.playbackMuted) {
+        this.updateGain();
       }
-    }, Math.max(80, durationMs));
+    }, safeDurMs + 420);
   }
 
   public getProgramNames(): string[] {
