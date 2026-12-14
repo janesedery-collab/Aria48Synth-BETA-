@@ -25,6 +25,7 @@ import type { ModuleEngineChoice } from '../components/EngineChoiceModal';
 import {
   isFamiStudioFileName,
   isFamiStudioTextContent,
+  isFamiTrackerTextContent,
   famiStudioSongToAriaPatterns,
 } from '../engines/famistudioParser';
 import { FamiStudioBridge } from '../engines/FamiStudioBridge';
@@ -212,6 +213,19 @@ export function parseChiptuneFile(
     result = parseSID(arrayBuffer, logs, fileName);
   } else if (extension === '.nsf' || extension === '.nsfe') {
     result = parseNSF(arrayBuffer, logs);
+  } else if (isFamiStudioFileName(fileName) || extension === '.txt') {
+    const emptyPat = createEmptyPattern(5);
+    result = {
+      patterns: emptyPat,
+      allPatterns: [emptyPat],
+      bpm: 140,
+      chipType: 'RP2A03 (NES APU)',
+      title: fileName.replace(/\.[^/.]+$/, '') || 'FamiStudio Project',
+      duration: '1:00',
+      channelsCount: 5,
+      rawFamiStudioBuffer: arrayBuffer.slice(0),
+      log: [...logs, `[FAMISTUDIO] Staging ${extension.toUpperCase()} for FamiStudio engine loader.`],
+    };
   } else if (isFamiTrackerFileName(fileName)) {
     result = parseFTM(arrayBuffer, logs, fileName);
   } else if (extension === '.gbs') {
@@ -329,16 +343,21 @@ export async function parseChiptuneFileAsync(
   const dotIdx = fileName.lastIndexOf('.');
   const extension = dotIdx >= 0 ? fileName.substring(dotIdx).toLowerCase() : '';
 
-  // Route FamiStudio (.fms or FamiStudio Text .txt) directly to FamiStudioBridge
-  if (
-    isFamiStudioFileName(fileName) ||
-    (extension === '.txt' &&
-      isFamiStudioTextContent(
-        new TextDecoder('utf-8', { fatal: false }).decode(
+  const headerSample =
+    extension === '.txt'
+      ? new TextDecoder('utf-8', { fatal: false }).decode(
           new Uint8Array(arrayBuffer).subarray(0, Math.min(arrayBuffer.byteLength, 4096))
         )
-      ))
-  ) {
+      : '';
+
+  const isFamiStudioRoute =
+    preferredEngine === 'famistudio' ||
+    isFamiStudioFileName(fileName) ||
+    (extension === '.txt' &&
+      (isFamiStudioTextContent(headerSample) || isFamiTrackerTextContent(headerSample)));
+
+  // Route FamiStudio formats (.fms, .fti, .txt, and user-chosen .ftm/.mid/.nsf/.nsfe) to FamiStudioBridge
+  if (isFamiStudioRoute) {
     try {
       const fsProject = await FamiStudioBridge.loadFromBuffer(arrayBuffer.slice(0), fileName);
       const firstSong = fsProject.songs[0];
@@ -360,6 +379,15 @@ export async function parseChiptuneFileAsync(
     } catch (err: any) {
       result.log.push(`[FAMISTUDIO] Parse warning: ${err?.message || 'Fallback used'}`);
     }
+  }
+
+  // Route MIDI chosen for FamiTracker engine to NES RP2A03 / Furnace core
+  if ((extension === '.mid' || extension === '.midi') && preferredEngine === 'famitracker') {
+    result.chipType = 'RP2A03 (NES APU)';
+    result.log.push(
+      `[FAMITRACKER] Routed MIDI "${result.title}" to FamiTracker / RP2A03 NES APU channel mapping.`
+    );
+    return result;
   }
 
   const isFurNativeRoute =

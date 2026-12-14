@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 
-export type ModuleEngineChoice = 'spessasynth' | 'furnace' | 'impulseTracker';
+export type ModuleEngineChoice = 'spessasynth' | 'furnace' | 'impulseTracker' | 'famistudio' | 'famitracker';
 
-export type EnginePromptCategory = 'mod_xm' | 'it';
+export type EnginePromptCategory = 'mod_xm' | 'it' | 'midi' | 'ftm' | 'nsf';
 
 interface PendingPromptRequest {
   fileName: string;
@@ -35,6 +35,9 @@ export function needsEngineSelectionPrompt(fileName: string): EnginePromptCatego
   const ext = getExtensionLower(fileName);
   if (ext === '.mod' || ext === '.xm') return 'mod_xm';
   if (ext === '.it') return 'it';
+  if (ext === '.mid' || ext === '.midi') return 'midi';
+  if (ext === '.ftm') return 'ftm';
+  if (ext === '.nsf' || ext === '.nsfe') return 'nsf';
   return null;
 }
 
@@ -42,11 +45,13 @@ export function requestModuleEngineChoice(fileName: string): Promise<ModuleEngin
   const category = needsEngineSelectionPrompt(fileName);
   if (!category) {
     const ext = getExtensionLower(fileName);
+    if (ext === '.fms' || ext === '.fti') {
+      return Promise.resolve('famistudio');
+    }
     if (
       ext === '.s3m' ||
       ext === '.fur' ||
       ext === '.dmf' ||
-      ext === '.ftm' ||
       ext === '.0cc' ||
       ext === '.dnm' ||
       ext === '.eft'
@@ -105,38 +110,85 @@ export const EngineChoiceModalHost: React.FC = () => {
 
   if (!request) return null;
 
-  const isIt = request.category === 'it';
   const extLabel = getExtensionLower(request.fileName).replace('.', '').toUpperCase();
 
-  const options: Array<{
+  let options: Array<{
     id: ModuleEngineChoice;
     title: string;
     subtitle: string;
-  }> = isIt
-    ? [
-        {
-          id: 'impulseTracker',
-          title: 'Impulse Tracker',
-          subtitle: 'Native IT sample, envelope, NNA, and resonant filter playback engine.',
-        },
-        {
-          id: 'furnace',
-          title: 'Furnace',
-          subtitle: 'Hardware-accurate DivEngine core with pattern and channel oscilloscope output.',
-        },
-      ]
-    : [
-        {
-          id: 'spessasynth',
-          title: 'SpessaSynth',
-          subtitle: 'Converts module patterns with embedded PCM samples via SoundFont synthesis.',
-        },
-        {
-          id: 'furnace',
-          title: 'Furnace',
-          subtitle: 'Hardware-accurate DivEngine core with native Amiga Paula and tracker playback.',
-        },
-      ];
+  }>;
+
+  if (request.category === 'it') {
+    options = [
+      {
+        id: 'impulseTracker',
+        title: 'Impulse Tracker',
+        subtitle: 'Native IT sample, envelope, NNA, and resonant filter playback engine.',
+      },
+      {
+        id: 'furnace',
+        title: 'Furnace',
+        subtitle: 'Hardware-accurate DivEngine core with pattern and channel oscilloscope output.',
+      },
+    ];
+  } else if (request.category === 'midi') {
+    options = [
+      {
+        id: 'spessasynth',
+        title: 'SpessaSynth',
+        subtitle: 'Full General MIDI SoundFont (SF2/SF3/DLS/SFe) synthesis & 16-channel mixer.',
+      },
+      {
+        id: 'famitracker',
+        title: 'FamiTracker',
+        subtitle: 'Imports MIDI notes into NES 2A03 tracker channels via FamiTracker / Furnace core.',
+      },
+      {
+        id: 'famistudio',
+        title: 'FamiStudio',
+        subtitle: 'Imports MIDI notes, tempo, and time signatures directly into the FamiStudio NES Deck.',
+      },
+    ];
+  } else if (request.category === 'ftm') {
+    options = [
+      {
+        id: 'famistudio',
+        title: 'FamiStudio',
+        subtitle: 'Imports FamiTracker binary (.ftm) into FamiStudio NES 2A03 + expansion audio deck.',
+      },
+      {
+        id: 'famitracker',
+        title: 'FamiTracker (Furnace Core)',
+        subtitle: 'Hardware-accurate DivEngine playback with full FamiTracker effects and pattern grid.',
+      },
+    ];
+  } else if (request.category === 'nsf') {
+    options = [
+      {
+        id: 'famistudio',
+        title: 'FamiStudio',
+        subtitle: 'Limited NSF/NSFE metadata & track import into the FamiStudio NES Deck.',
+      },
+      {
+        id: 'furnace',
+        title: 'Furnace',
+        subtitle: 'Hardware-accurate NES chip core playback and pattern view.',
+      },
+    ];
+  } else {
+    options = [
+      {
+        id: 'spessasynth',
+        title: 'SpessaSynth',
+        subtitle: 'Converts module patterns with embedded PCM samples via SoundFont synthesis.',
+      },
+      {
+        id: 'furnace',
+        title: 'Furnace',
+        subtitle: 'Hardware-accurate DivEngine core with native Amiga Paula and tracker playback.',
+      },
+    ];
+  }
 
   return (
     <div

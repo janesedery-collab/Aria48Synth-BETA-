@@ -124,20 +124,70 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
     }
   };
 
-  const handleExportTxt = () => {
-    const text = FamiStudioBridge.exportProjectText();
-    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  const getProjectSlug = () =>
+    (project.name || 'famistudio-project').toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'famistudio-project';
+
+  const triggerDownload = (blob: Blob, filename: string, msg: string) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    const slug = (project.name || 'famistudio-project').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    a.download = `${slug}.txt`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setStatusMsg(`Exported "${slug}.txt" in FamiStudio Text format.`);
+    setStatusMsg(msg);
     setTimeout(() => setStatusMsg(null), 3500);
+  };
+
+  const handleExportTxt = () => {
+    const slug = getProjectSlug();
+    const text = FamiStudioBridge.exportProjectText();
+    triggerDownload(
+      new Blob([text], { type: 'text/plain;charset=utf-8' }),
+      `${slug}.txt`,
+      `Exported "${slug}.txt" (FamiStudio Text).`
+    );
+  };
+
+  const handleExportNsf = () => {
+    const slug = getProjectSlug();
+    const bytes = FamiStudioBridge.exportNsf();
+    triggerDownload(
+      new Blob([new Uint8Array(bytes)], { type: 'application/octet-stream' }),
+      `${slug}.nsf`,
+      `Exported "${slug}.nsf" (NES Sound Format).`
+    );
+  };
+
+  const handleExportVgm = () => {
+    const slug = getProjectSlug();
+    const bytes = FamiStudioBridge.exportVgm();
+    triggerDownload(
+      new Blob([new Uint8Array(bytes)], { type: 'application/octet-stream' }),
+      `${slug}.vgm`,
+      `Exported "${slug}.vgm" (VGM 1.70 NES APU).`
+    );
+  };
+
+  const handleExportFamiToneMusic = () => {
+    const slug = getProjectSlug();
+    const asm = FamiStudioBridge.exportFamiToneMusic();
+    triggerDownload(
+      new Blob([asm], { type: 'text/plain;charset=utf-8' }),
+      `${slug}_music.s`,
+      `Exported "${slug}_music.s" (FamiTone2 Music ASM).`
+    );
+  };
+
+  const handleExportFamiToneSfx = () => {
+    const slug = getProjectSlug();
+    const asm = FamiStudioBridge.exportFamiToneSfx();
+    triggerDownload(
+      new Blob([asm], { type: 'text/plain;charset=utf-8' }),
+      `${slug}_sfx.s`,
+      `Exported "${slug}_sfx.s" (FamiTone2 SFX ASM).`
+    );
   };
 
   const handleSyncToTracker = () => {
@@ -158,7 +208,7 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
       <input
         ref={fileInputRef}
         type="file"
-        accept=".fms,.txt"
+        accept=".fms,.txt,.ftm,.fti,.mid,.midi,.nsf,.nsfe"
         onChange={(e) => void handleImportFile(e)}
         className="hidden"
       />
@@ -214,17 +264,55 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
             type="button"
             onClick={() => fileInputRef.current?.click()}
             className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-cyan-600/50 text-cyan-300 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+            title="Import .fms, .txt, .ftm, .fti, .mid, .nsf, .nsfe"
           >
             <Upload size={13} />
-            Import .fms / .txt
+            Import
           </button>
           <button
             type="button"
             onClick={handleExportTxt}
-            className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+            className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+            title="Export FamiStudio Text (.txt)"
           >
-            <Download size={13} />
-            Export .txt
+            <Download size={12} />
+            .txt
+          </button>
+          <button
+            type="button"
+            onClick={handleExportNsf}
+            className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-amber-700/60 text-amber-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+            title="Export NES Sound Format (.nsf)"
+          >
+            <Download size={12} />
+            .nsf
+          </button>
+          <button
+            type="button"
+            onClick={handleExportVgm}
+            className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-emerald-700/60 text-emerald-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+            title="Export VGM 1.70 NES APU (.vgm)"
+          >
+            <Download size={12} />
+            .vgm
+          </button>
+          <button
+            type="button"
+            onClick={handleExportFamiToneMusic}
+            className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-rose-700/60 text-rose-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+            title="Export FamiTone2 Music Assembly (.s)"
+          >
+            <Download size={12} />
+            Music .s
+          </button>
+          <button
+            type="button"
+            onClick={handleExportFamiToneSfx}
+            className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-indigo-700/60 text-indigo-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+            title="Export FamiTone2 Sound Effects Assembly (.s)"
+          >
+            <Download size={12} />
+            SFX .s
           </button>
         </div>
       </div>

@@ -423,7 +423,7 @@ export default function Header({
                id="player-tracker-file-file-btn"
                type="file" 
                className="hidden"
-               accept={`.zip,.rar,.fur,.dmf,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.fms,.txt,.0cc,.dnm,.eft,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.mus,.str,.sunvox,.sunsynth,.nsf,.nsfe,.gbs,.vgm,.vgz,.spc,.wav,.mp3,.ogg,.flac,.json,${SOUNDFONT_ACCEPT_ATTR}`}
+               accept={`.zip,.rar,.fur,.dmf,.fui,.fuw,.dmp,.opm,.dmc,.brr,.ftm,.fti,.fms,.txt,.0cc,.dnm,.eft,.mid,.midi,.rmi,.kar,.xmf,.mod,.xm,.s3m,.it,.sid,.mus,.str,.sunvox,.sunsynth,.nsf,.nsfe,.gbs,.vgm,.vgz,.spc,.wav,.mp3,.ogg,.flac,.json,${SOUNDFONT_ACCEPT_ATTR}`}
                onChange={(e) => {
                  unlockAudioContextSync();
                  const inputEl = e.target;

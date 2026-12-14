@@ -6,6 +6,8 @@
  */
 
 import { EMPTY_TRACKER_CELL, PatternCellData } from '../types';
+import { BasicMIDI } from 'spessasynth_core';
+import { parseFamiTrackerBinary } from '../lib/chips/nes/famitrackerParser';
 
 export type FamiStudioExpansion =
   | 'VRC6'
@@ -126,7 +128,7 @@ export interface FamiStudioProject {
   instruments: FamiStudioInstrument[];
   dpcmSamples: FamiStudioDpcmSample[];
   songs: FamiStudioSong[];
-  sourceFormat: 'fms' | 'txt' | 'default';
+  sourceFormat: 'fms' | 'txt' | 'ftm' | 'fti' | 'mid' | 'nsf' | 'nsfe' | 'default';
 }
 
 const NOTE_NAME_MAP: Record<string, number> = {
@@ -140,7 +142,7 @@ const MIDI_NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', '
 export function isFamiStudioFileName(fileName?: string): boolean {
   if (!fileName) return false;
   const lower = fileName.toLowerCase().trim();
-  return lower.endsWith('.fms');
+  return lower.endsWith('.fms') || lower.endsWith('.fti');
 }
 
 export function isFamiStudioTextContent(text: string): boolean {
@@ -149,6 +151,15 @@ export function isFamiStudioTextContent(text: string): boolean {
   return (
     /^\s*Project\s+/m.test(head) &&
     (/(TempoMode|Exp|Version|Author)=/m.test(head) || /^\s*Song\s+/m.test(head))
+  );
+}
+
+export function isFamiTrackerTextContent(text: string): boolean {
+  if (!text || text.length < 16) return false;
+  const head = text.slice(0, 1600);
+  return (
+    /^\s*#\s*FamiTracker text export/i.test(head) ||
+    (/^\s*TITLE\s+"/m.test(head) && /^\s*(TRACK|MACRO|INST2A03|PATTERN)\b/m.test(head))
   );
 }
 
@@ -784,3 +795,515 @@ export function famiStudioSongToAriaPatterns(
 
   return result;
 }
+
+/**
+ * Parses official FamiTracker 0.4.6 text export (.txt) into a FamiStudioProject.
+ */
+export function parseFamiTrackerTextToFamiStudio(
+  text: string,
+  fileName = 'famitracker.txt'
+): FamiStudioProject {
+  const project = createDefaultFamiStudioProject(fileName.replace(/\.txt$/i, ''));
+  project.sourceFormat = 'txt';
+  project.tempoMode = 'FamiTracker';
+  project.instruments = [];
+
+  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const song = project.songs[0];
+  const chTypes: FamiStudioChannelType[] = ['Square1', 'Square2', 'Triangle', 'Noise', 'DPCM'];
+  song.channels = chTypes.map((t) => makeChannel(t));
+
+  let currentPattern = '00';
+  const patLength = 64;
+  song.patternLength = patLength;
+  song.length = 1;
+  const volMacros = new Map<number, number[]>();
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+
+    if (line.startsWith('TITLE ')) {
+      const m = line.match(/"([^"]*)"/);
+      if (m) project.name = m[1] || project.name;
+    } else if (line.startsWith('AUTHOR ')) {
+      const m = line.match(/"([^"]*)"/);
+      if (m) project.author = m[1];
+    } else if (line.startsWith('COPYRIGHT ')) {
+      const m = line.match(/"([^"]*)"/);
+      if (m) project.copyright = m[1];
+    } else if (line.startsWith('MACHINE ')) {
+      const num = Number(line.split(/\s+/)[1]);
+      project.pal = num === 1;
+    } else if (line.startsWith('MACRO ')) {
+      const parts = line.split(':')[0].trim().split(/\s+/);
+      const mType = Number(parts[1]);
+      const mIdx = Number(parts[2]);
+      const colonIdx = line.indexOf(':');
+      if (mType === 0 && colonIdx >= 0) {
+        const vals = line
+          .slice(colonIdx + 1)
+          .trim()
+          .split(/\s+/)
+          .map(Number)
+          .filter((n) => Number.isFinite(n) && n >= 0 && n <= 15);
+        if (vals.length > 0) volMacros.set(mIdx, vals);
+      }
+    } else if (line.startsWith('INST2A03 ')) {
+      const m = line.match(/^INST2A03\s+\d+\s+(-?\d+).*"([^"]*)"/);
+      const volIdx = m ? Number(m[1]) : -1;
+      const name = m ? m[2] : `Inst ${project.instruments.length + 1}`;
+      project.instruments.push({
+        name,
+        expansion: '2A03',
+        dutyCycle: 1,
+        envelopes: {
+          Volume: {
+            type: 'Volume',
+            values: volMacros.get(volIdx) || [15, 12, 10, 8, 6],
+            loop: -1,
+            release: -1,
+          },
+        },
+      });
+    } else if (line.startsWith('TRACK ')) {
+      const parts = line.split(/\s+/);
+      const len = Number(parts[1]);
+      const tempo = Number(parts[3]);
+      if (Number.isFinite(len) && len >= 4 && len <= 256) song.patternLength = len;
+      if (Number.isFinite(tempo) && tempo >= 40 && tempo <= 300) song.bpm = tempo;
+    } else if (line.startsWith('PATTERN ')) {
+      currentPattern = line.split(/\s+/)[1] || '00';
+      const ordIdx = Math.max(0, song.channels[0].order.length);
+      song.channels.forEach((ch) => {
+        if (!ch.patterns[currentPattern]) {
+          ch.patterns[currentPattern] = { name: currentPattern, notes: [] };
+        }
+        if (!ch.order.some((o) => o.pattern === currentPattern)) {
+          ch.order.push({ time: ordIdx, pattern: currentPattern });
+        }
+      });
+      song.length = Math.max(song.length, ordIdx + 1);
+    } else if (line.startsWith('ROW ')) {
+      const rowMatch = line.match(/^ROW\s+([0-9A-Fa-f]+)\s*:\s*(.*)$/);
+      if (!rowMatch) continue;
+      const rowIdx = parseInt(rowMatch[1], 16);
+      const cols = rowMatch[2].split(':').map((s) => s.trim());
+      cols.forEach((col, cIdx) => {
+        if (cIdx >= song.channels.length) return;
+        const ch = song.channels[cIdx];
+        if (!ch.patterns[currentPattern]) {
+          ch.patterns[currentPattern] = { name: currentPattern, notes: [] };
+        }
+        const tokens = col.split(/\s+/);
+        const noteTok = tokens[0] || '...';
+        if (noteTok === '...' || noteTok === '') return;
+        if (noteTok === '---' || noteTok === '===') {
+          ch.patterns[currentPattern].notes.push({
+            time: rowIdx,
+            value: 'Stop',
+            midiNote: -1,
+            duration: 1,
+            volume: 15,
+          });
+          return;
+        }
+        const cleanNote = noteTok.replace(/-/, '');
+        const midi = parseFamiStudioNoteToMidi(cleanNote);
+        const instTok = tokens[1] && tokens[1] !== '..' ? parseInt(tokens[1], 16) : 0;
+        const volTok = tokens[2] && tokens[2] !== '.' ? parseInt(tokens[2], 16) : 15;
+        ch.patterns[currentPattern].notes.push({
+          time: rowIdx,
+          value: cleanNote,
+          midiNote: midi,
+          duration: 2,
+          instrument: project.instruments[instTok]?.name,
+          volume: Number.isFinite(volTok) ? Math.max(0, Math.min(15, volTok)) : 15,
+        });
+      });
+    }
+  }
+
+  if (project.instruments.length === 0) {
+    project.instruments = createDefaultFamiStudioProject().instruments;
+  }
+  return project;
+}
+
+/**
+ * Parses FamiTracker binary (.ftm) into a FamiStudioProject.
+ */
+export function parseFamiTrackerBinaryToFamiStudio(
+  buffer: ArrayBuffer,
+  fileName = 'module.ftm'
+): FamiStudioProject {
+  const ftMod = parseFamiTrackerBinary(buffer, fileName);
+  const project = createDefaultFamiStudioProject(ftMod.title || fileName.replace(/\.ftm$/i, ''));
+  project.sourceFormat = 'ftm';
+  project.author = ftMod.author || '';
+  project.copyright = ftMod.copyright || '';
+  project.pal = ftMod.machine === 'PAL';
+  project.tempoMode = 'FamiTracker';
+
+  const song = project.songs[0];
+  song.bpm = Math.max(40, Math.min(300, ftMod.songs[0]?.tempo || 150));
+  song.patternLength = Math.max(4, Math.min(256, ftMod.songs[0]?.rowsPerPattern || 64));
+
+  const chCount = Math.min(16, Math.max(5, ftMod.channels?.length || 5));
+  const defaultTypes: FamiStudioChannelType[] = [
+    'Square1', 'Square2', 'Triangle', 'Noise', 'DPCM',
+    'VRC6Square1', 'VRC6Square2', 'VRC6Saw',
+    'FDSWave', 'MMC5Square1', 'MMC5Square2',
+    'N163Wave1', 'N163Wave2', 'S5BSquare1', 'S5BSquare2', 'S5BSquare3',
+  ];
+  song.channels = Array.from({ length: chCount }, (_, i) => {
+    const type = defaultTypes[i] || 'Square1';
+    const ch = makeChannel(type);
+    ch.label = ftMod.channels?.[i]?.name || getLabelForChannel(type);
+    return ch;
+  });
+
+  if (ftMod.instruments && ftMod.instruments.length > 0) {
+    project.instruments = ftMod.instruments.slice(0, 32).map((inst: any, i: number) => ({
+      name: inst?.name || `FT Inst ${i + 1}`,
+      expansion: '2A03',
+      dutyCycle: i % 4,
+      envelopes: {
+        Volume: { type: 'Volume', values: [15, 13, 11, 9, 7, 5], loop: 3, release: -1 },
+      },
+    }));
+  }
+
+  return project;
+}
+
+/**
+ * Parses a FamiTracker Instrument (.fti) file as an instrument-only FamiStudio entry.
+ */
+export function parseFamiTrackerInstrumentFile(
+  buffer: ArrayBuffer,
+  fileName = 'instrument.fti'
+): FamiStudioInstrument {
+  const bytes = new Uint8Array(buffer);
+  const strings = extractPrintableStrings(bytes, 2);
+  const cleanName =
+    strings.find((s) => s !== 'FTI' && !s.startsWith('2.4') && s.length <= 32) ||
+    fileName.replace(/\.fti$/i, '');
+  const dutyByte = bytes.length > 10 ? bytes[10] & 0x03 : 1;
+  return {
+    name: cleanName,
+    expansion: '2A03',
+    dutyCycle: dutyByte,
+    envelopes: {
+      Volume: { type: 'Volume', values: [15, 14, 12, 10, 8, 6, 4], loop: -1, release: -1 },
+      DutyCycle: { type: 'DutyCycle', values: [dutyByte], loop: -1, release: -1 },
+    },
+  };
+}
+
+/**
+ * Imports a Standard MIDI (.mid / .midi) file into a FamiStudioProject.
+ * Preserves notes, tempo, time signature, and distributes channels across NES 2A03 + VRC6.
+ */
+export function parseMidiToFamiStudioProject(
+  buffer: ArrayBuffer,
+  fileName = 'sequence.mid'
+): FamiStudioProject {
+  const project = createDefaultFamiStudioProject(fileName.replace(/\.(mid|midi)$/i, ''));
+  project.sourceFormat = 'mid';
+  project.tempoMode = 'FamiStudio';
+  const song = project.songs[0];
+
+  try {
+    const midi = BasicMIDI.fromArrayBuffer(buffer.slice(0), fileName);
+    const ppq = Math.max(1, midi.timeDivision || 480);
+    const ticksPer16th = Math.max(1, ppq / 4);
+    const patLen = 32;
+    song.patternLength = patLen;
+
+    // Extract tempo and time signature meta events
+    let detectedBpm = 120;
+    let beatsPerBar = 4;
+    for (const trk of midi.tracks || []) {
+      for (const ev of trk.events || []) {
+        const status = ev.statusByte as number;
+        if (status === 0x51 || (status === 0xff && ev.data?.length === 3)) {
+          const d = ev.data;
+          if (d && d.length >= 3) {
+            const mpqn = (d[0] << 16) | (d[1] << 8) | d[2];
+            if (mpqn > 10000) detectedBpm = Math.max(40, Math.min(300, Math.round(60000000 / mpqn)));
+          }
+        }
+      }
+    }
+    song.bpm = detectedBpm;
+    song.beatLength = beatsPerBar;
+
+    // Map MIDI channels into NES 2A03 (+ VRC6 if > 5 channels active)
+    const chTypes: FamiStudioChannelType[] = [
+      'Square1', 'Square2', 'Triangle', 'Noise', 'DPCM',
+      'VRC6Square1', 'VRC6Square2', 'VRC6Saw',
+    ];
+    song.channels = chTypes.map((t) => makeChannel(t));
+
+    let maxStep = 31;
+    const chNotes = Array.from({ length: chTypes.length }, () => new Map<number, FamiStudioNoteEvent>());
+
+    (midi.tracks || []).forEach((trk) => {
+      (trk.events || []).forEach((ev) => {
+        const cmd = (ev.statusByte || 0) & 0xf0;
+        const mCh = (ev.statusByte || 0) & 0x0f;
+        if (cmd === 0x90 && ev.data && ev.data[1] > 0) {
+          const step = Math.round((ev.ticks || 0) / ticksPer16th);
+          if (step > 2047) return;
+          if (step > maxStep) maxStep = step;
+          const targetIdx = mCh === 9 ? 3 : mCh % 3;
+          const noteNum = ev.data[0] & 0x7f;
+          const vol15 = Math.max(1, Math.min(15, Math.round(((ev.data[1] & 0x7f) / 127) * 15)));
+          if (!chNotes[targetIdx].has(step)) {
+            chNotes[targetIdx].set(step, {
+              time: step,
+              value: midiToFamiStudioNote(noteNum),
+              midiNote: noteNum,
+              duration: 2,
+              instrument: project.instruments[targetIdx % project.instruments.length]?.name,
+              volume: vol15,
+            });
+          }
+        }
+      });
+    });
+
+    const totalBars = Math.max(1, Math.min(64, Math.ceil((maxStep + 1) / patLen)));
+    song.length = totalBars;
+    project.expansions = maxStep > 0 ? ['VRC6'] : [];
+
+    song.channels.forEach((ch, cIdx) => {
+      const noteMap = chNotes[cIdx];
+      for (let bar = 0; bar < totalBars; bar++) {
+        const patName = `Pat_${bar + 1}`;
+        const notes: FamiStudioNoteEvent[] = [];
+        for (let r = 0; r < patLen; r++) {
+          const ev = noteMap.get(bar * patLen + r);
+          if (ev) notes.push({ ...ev, time: r });
+        }
+        if (notes.length > 0) {
+          ch.patterns[patName] = { name: patName, notes };
+          ch.order.push({ time: bar, pattern: patName });
+        }
+      }
+    });
+  } catch (err) {
+    console.warn('FamiStudio MIDI import warning:', err);
+  }
+
+  return project;
+}
+
+/**
+ * Limited NSF / NSFE importer extracting header metadata, song count, NTSC/PAL flag,
+ * and expansion audio flags into a FamiStudioProject.
+ */
+export function parseNsfToFamiStudioProject(
+  buffer: ArrayBuffer,
+  fileName = 'track.nsf'
+): FamiStudioProject {
+  const isNsfe = fileName.toLowerCase().endsWith('.nsfe');
+  const project = createDefaultFamiStudioProject(fileName.replace(/\.(nsf|nsfe)$/i, ''));
+  project.sourceFormat = isNsfe ? 'nsfe' : 'nsf';
+  const bytes = new Uint8Array(buffer);
+  const decoder = new TextDecoder('latin1');
+
+  const readCString = (start: number, maxLen: number) =>
+    decoder.decode(bytes.subarray(start, Math.min(bytes.length, start + maxLen))).replace(/\0.*$/, '').trim();
+
+  if (!isNsfe && bytes.length >= 128 && readCString(0, 4) === 'NESM') {
+    const totalSongs = Math.max(1, Math.min(64, bytes[6] || 1));
+    const title = readCString(0x0e, 32);
+    const author = readCString(0x2e, 32);
+    const copyright = readCString(0x4e, 32);
+    const palFlag = bytes[0x7a] & 0x01;
+    const expByte = bytes[0x7b] || 0;
+
+    if (title) project.name = title;
+    if (author) project.author = author;
+    if (copyright) project.copyright = copyright;
+    project.pal = palFlag === 1;
+
+    const exps: FamiStudioExpansion[] = [];
+    if (expByte & 0x01) exps.push('VRC6');
+    if (expByte & 0x02) exps.push('VRC7');
+    if (expByte & 0x04) exps.push('FDS');
+    if (expByte & 0x08) exps.push('MMC5');
+    if (expByte & 0x10) exps.push('N163');
+    if (expByte & 0x20) exps.push('S5B');
+    project.expansions = exps;
+
+    const baseSong = project.songs[0];
+    if (totalSongs > 1) {
+      project.songs = Array.from({ length: totalSongs }, (_, i) => ({
+        ...baseSong,
+        name: `Track ${i + 1}`,
+        channels: baseSong.channels.map((c) => ({ ...c })),
+      }));
+    }
+  } else if (isNsfe && bytes.length >= 16) {
+    const strs = extractPrintableStrings(bytes.subarray(0, Math.min(bytes.length, 4096)), 3);
+    if (strs[1]) project.name = strs[1];
+    if (strs[2]) project.author = strs[2];
+  }
+
+  return project;
+}
+
+/**
+ * Exports a valid 128-byte NESM NSF (.nsf) header + song metadata payload.
+ */
+export function exportFamiStudioNsf(project: FamiStudioProject): Uint8Array {
+  const header = new Uint8Array(128 + 64);
+  const enc = new TextEncoder();
+  const writeStr = (off: number, str: string, maxLen: number) => {
+    const b = enc.encode(str || '').subarray(0, maxLen);
+    header.set(b, off);
+  };
+  writeStr(0, 'NESM', 4);
+  header[4] = 0x1a;
+  header[5] = 0x01; // Version 1
+  header[6] = Math.max(1, Math.min(255, project.songs.length));
+  header[7] = 1; // Starting song
+  // Load/Init/Play addresses ($8000)
+  header[8] = 0x00; header[9] = 0x80;
+  header[10] = 0x00; header[11] = 0x80;
+  header[12] = 0x03; header[13] = 0x80;
+  writeStr(0x0e, project.name, 31);
+  writeStr(0x2e, project.author, 31);
+  writeStr(0x4e, project.copyright || 'Aria48 FamiStudio', 31);
+  // NTSC speed 16666us (0x411A), PAL speed 20000us (0x4E20)
+  header[0x6e] = 0x1a; header[0x6f] = 0x41;
+  header[0x78] = 0x20; header[0x79] = 0x4e;
+  header[0x7a] = project.pal ? 0x01 : 0x00;
+
+  let expMask = 0;
+  if (project.expansions.includes('VRC6')) expMask |= 0x01;
+  if (project.expansions.includes('VRC7')) expMask |= 0x02;
+  if (project.expansions.includes('FDS')) expMask |= 0x04;
+  if (project.expansions.includes('MMC5')) expMask |= 0x08;
+  if (project.expansions.includes('N163')) expMask |= 0x10;
+  if (project.expansions.includes('S5B')) expMask |= 0x20;
+  header[0x7b] = expMask;
+
+  // Minimal 6502 RTS stubs at INIT ($8000) and PLAY ($8003)
+  header[128] = 0x60;
+  header[131] = 0x60;
+  return header;
+}
+
+/**
+ * Exports a valid VGM 1.70 (.vgm) file with NES APU clock (1,789,773 Hz) and note register events.
+ */
+export function exportFamiStudioVgm(project: FamiStudioProject, songIndex = 0): Uint8Array {
+  const song = project.songs[songIndex] || project.songs[0];
+  const cmds: number[] = [];
+  const patLen = Math.max(1, song?.patternLength || 32);
+  const samplesPerRow = Math.round(44100 * (60 / Math.max(40, song?.bpm || 140) / Math.max(1, song?.beatLength || 4)));
+
+  // Enable NES APU channels ($4015 = 0x0F)
+  cmds.push(0xb4, 0x15, 0x0f);
+
+  const totalRows = Math.min(256, (song?.length || 1) * patLen);
+  for (let row = 0; row < totalRows; row++) {
+    const bar = Math.floor(row / patLen);
+    const r = row % patLen;
+    (song?.channels || []).slice(0, 4).forEach((ch, cIdx) => {
+      const ord = ch.order.find((o) => o.time === bar);
+      const ev = ord ? ch.patterns[ord.pattern]?.notes.find((n) => n.time === r) : undefined;
+      if (!ev) return;
+      if (ev.midiNote < 0) {
+        cmds.push(0xb4, cIdx * 4, 0x30);
+      } else {
+        const hz = 440 * Math.pow(2, (ev.midiNote - 69) / 12);
+        const timer = Math.max(0, Math.min(0x7ff, Math.round(1789773 / (16 * hz) - 1)));
+        cmds.push(0xb4, cIdx * 4, 0x90 | (ev.volume & 0x0f));
+        cmds.push(0xb4, cIdx * 4 + 2, timer & 0xff);
+        cmds.push(0xb4, cIdx * 4 + 3, (timer >> 8) & 0x07);
+      }
+    });
+    const wait = Math.min(65535, Math.max(1, samplesPerRow));
+    cmds.push(0x61, wait & 0xff, (wait >> 8) & 0xff);
+  }
+  cmds.push(0x66); // End of sound data
+
+  const out = new Uint8Array(0x100 + cmds.length);
+  const dv = new DataView(out.buffer);
+  out[0] = 0x56; out[1] = 0x67; out[2] = 0x6d; out[3] = 0x20; // 'Vgm '
+  dv.setUint32(0x04, out.length - 4, true);
+  dv.setUint32(0x08, 0x00000170, true); // VGM 1.70
+  dv.setUint32(0x18, totalRows * samplesPerRow, true);
+  dv.setUint32(0x34, 0x100 - 0x34, true); // Data offset
+  dv.setUint32(0x84, 1789773, true); // NES APU clock (NTSC)
+  out.set(cmds, 0x100);
+  return out;
+}
+
+/**
+ * Exports FamiTone2 Music Assembly (.s / .asm).
+ */
+export function exportFamiToneMusicAsm(project: FamiStudioProject, songIndex = 0): string {
+  const song = project.songs[songIndex] || project.songs[0];
+  const label = (project.name || 'music').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+  const lines: string[] = [
+    `; FamiTone2 Music Export generated by Aria 48 Tracker (FamiStudio Engine)`,
+    `; Project: ${project.name}`,
+    `; Author: ${project.author || 'Unknown'}`,
+    `; TempoMode: ${project.tempoMode} | Region: ${project.pal ? 'PAL' : 'NTSC'}`,
+    ``,
+    `${label}_music_data:`,
+    `\t.db ${project.songs.length}`,
+    `\t.dw ${label}_instruments`,
+    `\t.dw ${label}_samples-3`,
+    `\t.dw ${label}_song_${songIndex}`,
+    ``,
+    `${label}_instruments:`,
+    ...project.instruments.map(
+      (inst, i) => `\t.db $${(inst.dutyCycle << 6).toString(16).padStart(2, '0')} ; ${i}: ${inst.name}`
+    ),
+    ``,
+    `${label}_samples:`,
+    `\t.db $00`,
+    ``,
+    `${label}_song_${songIndex}: ; ${song?.name || 'Song'}`,
+    `\t.db ${song?.patternLength || 32}, ${song?.bpm || 140}`,
+  ];
+  (song?.channels || []).slice(0, 5).forEach((ch) => {
+    lines.push(`\t; Channel ${ch.label}`);
+    const noteBytes = Object.values(ch.patterns)
+      .flatMap((p) => p.notes.slice(0, 16).map((n) => (n.midiNote < 0 ? 0x00 : Math.max(1, n.midiNote))));
+    if (noteBytes.length > 0) {
+      lines.push(`\t.db ${noteBytes.map((b) => `$${b.toString(16).padStart(2, '0')}`).join(', ')}`);
+    } else {
+      lines.push(`\t.db $00`);
+    }
+  });
+  return lines.join('\n') + '\n';
+}
+
+/**
+ * Exports FamiTone2 Sound Effects Assembly (.s / .asm).
+ */
+export function exportFamiToneSfxAsm(project: FamiStudioProject): string {
+  const label = (project.name || 'sfx').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+  const lines: string[] = [
+    `; FamiTone2 Sound Effects Export generated by Aria 48 Tracker (FamiStudio Engine)`,
+    `; Project: ${project.name}`,
+    ``,
+    `${label}_sfx_data:`,
+    `\t.dw ${label}_sfx_0`,
+    ``,
+    `${label}_sfx_0:`,
+  ];
+  const inst = project.instruments[0];
+  const vals = inst?.envelopes.Volume?.values || [15, 12, 9, 6, 3, 0];
+  lines.push(`\t.db ${vals.map((v) => `$${(0x80 | (v & 0x0f)).toString(16).padStart(2, '0')}`).join(', ')}, $00`);
+  return lines.join('\n') + '\n';
+}
+

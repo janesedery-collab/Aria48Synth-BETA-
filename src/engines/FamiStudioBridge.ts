@@ -17,9 +17,19 @@ import {
   buildExpansionChannels,
   createDefaultFamiStudioProject,
   exportFamiStudioText,
+  exportFamiStudioNsf,
+  exportFamiStudioVgm,
+  exportFamiToneMusicAsm,
+  exportFamiToneSfxAsm,
   parseFamiStudioBinary,
   parseFamiStudioText,
+  parseFamiTrackerTextToFamiStudio,
+  parseFamiTrackerBinaryToFamiStudio,
+  parseFamiTrackerInstrumentFile,
+  parseMidiToFamiStudioProject,
+  parseNsfToFamiStudioProject,
   isFamiStudioTextContent,
+  isFamiTrackerTextContent,
 } from './famistudioParser';
 
 export const FAMISTUDIO_ENGINE_ID = 'famistudio-nes-engine';
@@ -39,7 +49,7 @@ export interface FamiStudioStateSnapshot {
   isPlaying: boolean;
   projectName: string;
   author: string;
-  sourceFormat: 'fms' | 'txt' | 'default';
+  sourceFormat: 'fms' | 'txt' | 'ftm' | 'fti' | 'mid' | 'nsf' | 'nsfe' | 'default';
   pal: boolean;
   bpm: number;
   songIndex: number;
@@ -213,11 +223,27 @@ class FamiStudioBridgeEngine {
   public async loadFromBuffer(buffer: ArrayBuffer, fileName: string): Promise<FamiStudioProject> {
     const lower = fileName.toLowerCase();
     let project: FamiStudioProject;
-    if (lower.endsWith('.txt')) {
+    if (lower.endsWith('.fti')) {
+      const inst = parseFamiTrackerInstrumentFile(buffer, fileName);
+      this.project.instruments = [...this.project.instruments, inst];
+      this.project.sourceFormat = 'fti';
+      this.notify();
+      return this.project;
+    } else if (lower.endsWith('.ftm')) {
+      project = parseFamiTrackerBinaryToFamiStudio(buffer, fileName);
+    } else if (lower.endsWith('.mid') || lower.endsWith('.midi')) {
+      project = parseMidiToFamiStudioProject(buffer, fileName);
+    } else if (lower.endsWith('.nsf') || lower.endsWith('.nsfe')) {
+      project = parseNsfToFamiStudioProject(buffer, fileName);
+    } else if (lower.endsWith('.txt')) {
       const text = new TextDecoder('utf-8', { fatal: false }).decode(buffer);
-      project = isFamiStudioTextContent(text)
-        ? parseFamiStudioText(text, fileName)
-        : await parseFamiStudioBinary(buffer, fileName);
+      if (isFamiStudioTextContent(text)) {
+        project = parseFamiStudioText(text, fileName);
+      } else if (isFamiTrackerTextContent(text)) {
+        project = parseFamiTrackerTextToFamiStudio(text, fileName);
+      } else {
+        project = await parseFamiStudioBinary(buffer, fileName);
+      }
     } else {
       project = await parseFamiStudioBinary(buffer, fileName);
     }
@@ -227,6 +253,22 @@ class FamiStudioBridgeEngine {
 
   public exportProjectText(): string {
     return exportFamiStudioText(this.project);
+  }
+
+  public exportNsf(): Uint8Array {
+    return exportFamiStudioNsf(this.project);
+  }
+
+  public exportVgm(): Uint8Array {
+    return exportFamiStudioVgm(this.project, this.songIndex);
+  }
+
+  public exportFamiToneMusic(): string {
+    return exportFamiToneMusicAsm(this.project, this.songIndex);
+  }
+
+  public exportFamiToneSfx(): string {
+    return exportFamiToneSfxAsm(this.project);
   }
 
   public setSongIndex(idx: number) {

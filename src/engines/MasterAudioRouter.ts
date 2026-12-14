@@ -244,7 +244,7 @@ class MasterAudioRouterEngine {
     if (lower.endsWith('.it')) {
       return 'IMPULSE';
     }
-    if (lower.endsWith('.fms')) {
+    if (lower.endsWith('.fms') || lower.endsWith('.fti')) {
       return 'FAMISTUDIO';
     }
     return 'FURNACE';
