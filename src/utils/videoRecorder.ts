@@ -87,6 +87,8 @@ export interface LiveTrackerRecorderState {
   sidClockOverride?: 'auto' | 'pal' | 'ntsc';
   loadedSunVoxBuffer?: ArrayBuffer | null;
   loadedSunVoxFileName?: string | null;
+  loadedFamiStudioBuffer?: ArrayBuffer | null;
+  loadedFamiStudioFileName?: string | null;
   oscPreset?: WebScopePreset;
   oscAmplifier?: number;
 }
@@ -231,6 +233,8 @@ class VideoRecorderService {
       loadedItFileName: ls.loadedItFileName ?? null,
       loadedSidBuffer: ls.loadedSidBuffer || null,
       loadedSidFileName: ls.loadedSidFileName ?? null,
+      loadedFamiStudioBuffer: ls.loadedFamiStudioBuffer || null,
+      loadedFamiStudioFileName: ls.loadedFamiStudioFileName ?? null,
       sidSubtune: ls.sidSubtune,
       sidChipOverride: ls.sidChipOverride,
       sidClockOverride: ls.sidClockOverride,
@@ -481,10 +485,28 @@ class VideoRecorderService {
       // 5. Encode Offline Audio Track first cleanly
       if (audioNeg && audioPcm && typeof AudioEncoder !== 'undefined' && typeof AudioData !== 'undefined') {
         let audioEncodeErr: any = null;
+        let lastAudioTsUs = -1;
         const audioEncoder = new AudioEncoder({
           output: (chunk, meta) => {
-            mp4Muxer?.addAudioChunk(chunk, meta);
-            webmMuxer?.addAudioChunk(chunk, meta);
+            try {
+              let outChunk = chunk;
+              if (chunk.timestamp <= lastAudioTsUs) {
+                const clampedTs = lastAudioTsUs + Math.max(1, chunk.duration || 1000);
+                const raw = new Uint8Array(chunk.byteLength);
+                chunk.copyTo(raw);
+                outChunk = new EncodedAudioChunk({
+                  type: chunk.type,
+                  timestamp: clampedTs,
+                  duration: chunk.duration ?? undefined,
+                  data: raw,
+                });
+              }
+              lastAudioTsUs = outChunk.timestamp;
+              mp4Muxer?.addAudioChunk(outChunk, meta);
+              webmMuxer?.addAudioChunk(outChunk, meta);
+            } catch (err) {
+              audioEncodeErr = err;
+            }
           },
           error: (err) => {
             audioEncodeErr = err;
@@ -519,8 +541,11 @@ class VideoRecorderService {
           audioEncoder.encode(audioData);
           audioData.close();
 
-          if (audioEncoder.encodeQueueSize > 32) {
-            await audioEncoder.flush();
+          // Backpressure without calling flush() mid-stream (Opus flush resets lookahead by ~2.667ms)
+          while (audioEncoder.encodeQueueSize > 32) {
+            if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
+            if (audioEncodeErr) throw audioEncodeErr;
+            await yieldBackground();
           }
           if ((offset / audioFramesPerChunk) % 30 === 0) {
             await yieldBackground();
@@ -548,10 +573,28 @@ class VideoRecorderService {
       const scaleY = videoNeg.height / logicalH;
 
       let encoderErr: any = null;
+      let lastVideoTsUs = -1;
       const videoEncoder = new VideoEncoder({
         output: (chunk, meta) => {
-          mp4Muxer?.addVideoChunk(chunk, meta);
-          webmMuxer?.addVideoChunk(chunk, meta);
+          try {
+            let outChunk = chunk;
+            if (chunk.timestamp <= lastVideoTsUs) {
+              const clampedTs = lastVideoTsUs + Math.max(1, chunk.duration || 1000);
+              const raw = new Uint8Array(chunk.byteLength);
+              chunk.copyTo(raw);
+              outChunk = new EncodedVideoChunk({
+                type: chunk.type,
+                timestamp: clampedTs,
+                duration: chunk.duration ?? undefined,
+                data: raw,
+              });
+            }
+            lastVideoTsUs = outChunk.timestamp;
+            mp4Muxer?.addVideoChunk(outChunk, meta);
+            webmMuxer?.addVideoChunk(outChunk, meta);
+          } catch (err) {
+            encoderErr = err;
+          }
         },
         error: (err) => {
           encoderErr = err;

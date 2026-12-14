@@ -3,7 +3,7 @@ import { X } from 'lucide-react';
 
 export type ModuleEngineChoice = 'spessasynth' | 'furnace' | 'impulseTracker' | 'famistudio' | 'famitracker';
 
-export type EnginePromptCategory = 'mod_xm' | 'it' | 'midi' | 'ftm' | 'nsf';
+export type EnginePromptCategory = 'mod_xm' | 'it' | 'midi' | 'ftm';
 
 interface PendingPromptRequest {
   fileName: string;
@@ -37,7 +37,6 @@ export function needsEngineSelectionPrompt(fileName: string): EnginePromptCatego
   if (ext === '.it') return 'it';
   if (ext === '.mid' || ext === '.midi') return 'midi';
   if (ext === '.ftm') return 'ftm';
-  if (ext === '.nsf' || ext === '.nsfe') return 'nsf';
   return null;
 }
 
@@ -45,7 +44,7 @@ export function requestModuleEngineChoice(fileName: string): Promise<ModuleEngin
   const category = needsEngineSelectionPrompt(fileName);
   if (!category) {
     const ext = getExtensionLower(fileName);
-    if (ext === '.fms' || ext === '.fti') {
+    if (ext === '.fms' || ext === '.fti' || ext === '.nsf' || ext === '.nsfe') {
       return Promise.resolve('famistudio');
     }
     if (
@@ -160,19 +159,6 @@ export const EngineChoiceModalHost: React.FC = () => {
         id: 'famitracker',
         title: 'FamiTracker (Furnace Core)',
         subtitle: 'Hardware-accurate DivEngine playback with full FamiTracker effects and pattern grid.',
-      },
-    ];
-  } else if (request.category === 'nsf') {
-    options = [
-      {
-        id: 'famistudio',
-        title: 'FamiStudio',
-        subtitle: 'Limited NSF/NSFE metadata & track import into the FamiStudio NES Deck.',
-      },
-      {
-        id: 'furnace',
-        title: 'Furnace',
-        subtitle: 'Hardware-accurate NES chip core playback and pattern view.',
       },
     ];
   } else {

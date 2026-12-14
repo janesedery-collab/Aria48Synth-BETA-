@@ -53,6 +53,8 @@ export interface OfflineSongSnapshot {
   loadedItFileName?: string | null;
   loadedSidBuffer?: ArrayBuffer | null;
   loadedSidFileName?: string | null;
+  loadedFamiStudioBuffer?: ArrayBuffer | null;
+  loadedFamiStudioFileName?: string | null;
   sidSubtune?: number;
   sidChipOverride?: 'auto' | '6581' | '8580';
   sidClockOverride?: 'auto' | 'pal' | 'ntsc';

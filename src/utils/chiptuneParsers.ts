@@ -353,6 +353,8 @@ export async function parseChiptuneFileAsync(
   const isFamiStudioRoute =
     preferredEngine === 'famistudio' ||
     isFamiStudioFileName(fileName) ||
+    extension === '.nsf' ||
+    extension === '.nsfe' ||
     (extension === '.txt' &&
       (isFamiStudioTextContent(headerSample) || isFamiTrackerTextContent(headerSample)));
 

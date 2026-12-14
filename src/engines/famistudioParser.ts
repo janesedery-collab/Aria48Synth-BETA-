@@ -234,7 +234,7 @@ export function buildExpansionChannels(expansions: FamiStudioExpansion[], numN16
     list.push('MMC5Square1', 'MMC5Square2');
   }
   if (expansions.includes('N163')) {
-    const n = Math.max(1, Math.min(4, numN163));
+    const n = Math.max(1, Math.min(8, numN163));
     for (let i = 1; i <= n; i++) {
       list.push(`N163Wave${i}` as FamiStudioChannelType);
     }
@@ -1137,9 +1137,14 @@ export function parseNsfToFamiStudioProject(
     if (expByte & 0x08) exps.push('MMC5');
     if (expByte & 0x10) exps.push('N163');
     if (expByte & 0x20) exps.push('S5B');
+    if (expByte & 0x40) exps.push('EPSM');
     project.expansions = exps;
 
     const baseSong = project.songs[0];
+    if (exps.length > 0) {
+      const chTypes = buildExpansionChannels(exps, project.numN163Channels);
+      baseSong.channels = chTypes.map((t) => makeChannel(t));
+    }
     if (totalSongs > 1) {
       project.songs = Array.from({ length: totalSongs }, (_, i) => ({
         ...baseSong,

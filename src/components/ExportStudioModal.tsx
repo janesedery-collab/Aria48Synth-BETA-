@@ -20,6 +20,7 @@ import {
 } from '../utils/videoRecorder';
 import { WebScopePreset } from '../engines/webscopeOscilloscope';
 import { LoadedSequenceMetadata, WorkletSynthBridge } from '../engines/workletSynthBridge';
+import { FamiStudioBridge } from '../engines/FamiStudioBridge';
 
 interface ExportStudioModalProps {
   isOpen: boolean;
@@ -43,6 +44,11 @@ export const CHIPTUNE_MODES = [
   { id: 's3m', label: 'ScreamTracker 3 (.S3M)', channels: 16, chip: 'S3M Digital / AdLib', ext: '.s3m' },
   { id: 'it', label: 'Impulse Tracker (.IT)', channels: 16, chip: 'Impulse Tracker (IT Mixer)', ext: '.it' },
   { id: 'fur', label: 'Furnace Tracker (.FUR)', channels: 16, chip: 'Furnace (WASM Chip Core)', ext: '.fur' },
+  { id: 'fms', label: 'FamiStudio Text (.TXT)', channels: 5, chip: 'RP2A03 (NES APU)', ext: '.txt' },
+  { id: 'nsf', label: 'NES Sound Format (.NSF)', channels: 5, chip: 'RP2A03 (NES APU)', ext: '.nsf' },
+  { id: 'vgm', label: 'VGM 1.70 NES APU (.VGM)', channels: 5, chip: 'RP2A03 (NES APU)', ext: '.vgm' },
+  { id: 'famitone_music', label: 'FamiTone2 Music (.S)', channels: 5, chip: 'RP2A03 (NES APU)', ext: '.s' },
+  { id: 'famitone_sfx', label: 'FamiTone2 SFX (.S)', channels: 5, chip: 'RP2A03 (NES APU)', ext: '.s' },
   { id: 'mid', label: 'General MIDI (.MID)', channels: 16, chip: 'General MIDI (SoundFont)', ext: '.mid' },
   { id: 'json', label: 'Aria48 Matrix (.JSON)', channels: 8, chip: 'Universal Synthesizer', ext: '.json' }
 ];
@@ -147,6 +153,47 @@ export default function ExportStudioModal({
 
   const handleExportChiptune = () => {
     try {
+      const slug = (trackTitle || 'Aria48_FamiStudio_Track').replace(/[^a-z0-9_-]+/gi, '_');
+      const dlBlob = (blob: Blob, filename: string) => {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setExportError(null);
+        setDownloadSuccess(`Exported tracker file: ${filename} (${(blob.size / 1024).toFixed(1)} KB)`);
+        setTimeout(() => setDownloadSuccess(null), 4000);
+      };
+
+      if (selectedChiptuneMode === 'fms') {
+        const txt = FamiStudioBridge.exportProjectText();
+        dlBlob(new Blob([txt], { type: 'text/plain;charset=utf-8' }), `${slug}.txt`);
+        return;
+      }
+      if (selectedChiptuneMode === 'nsf') {
+        const bytes = FamiStudioBridge.exportNsf();
+        dlBlob(new Blob([new Uint8Array(bytes)], { type: 'application/octet-stream' }), `${slug}.nsf`);
+        return;
+      }
+      if (selectedChiptuneMode === 'vgm') {
+        const bytes = FamiStudioBridge.exportVgm();
+        dlBlob(new Blob([new Uint8Array(bytes)], { type: 'application/octet-stream' }), `${slug}.vgm`);
+        return;
+      }
+      if (selectedChiptuneMode === 'famitone_music') {
+        const asm = FamiStudioBridge.exportFamiToneMusic();
+        dlBlob(new Blob([asm], { type: 'text/plain;charset=utf-8' }), `${slug}_music.s`);
+        return;
+      }
+      if (selectedChiptuneMode === 'famitone_sfx') {
+        const asm = FamiStudioBridge.exportFamiToneSfx();
+        dlBlob(new Blob([asm], { type: 'text/plain;charset=utf-8' }), `${slug}_sfx.s`);
+        return;
+      }
+
       const patternsToExport = songPatterns && songPatterns.length > 0 ? songPatterns : [];
       const res = exportChiptuneFile(
         selectedChiptuneMode as any,

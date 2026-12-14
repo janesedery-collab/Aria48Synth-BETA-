@@ -12,6 +12,7 @@ import { SunVoxBridge } from './sunvoxBridge';
 import { FurnaceBridge } from './FurnaceBridge';
 import { ImpulseTrackerBridge } from './ImpulseTrackerBridge';
 import { MasterAudioRouter } from './MasterAudioRouter';
+import { FamiStudioBridge } from './FamiStudioBridge';
 
 export const WEBSCOPE_ENGINE_ID = "webscope-oscilloscope-master.zip";
 
@@ -264,13 +265,37 @@ class WebScopeEngine {
         !useSunVoxTrace &&
         itState.engineEnabled &&
         (itState.isLoaded || itState.isPlaying || itState.activeNotes.some(Boolean));
+      const fsState = FamiStudioBridge.getState();
+      const useFamiStudioTrace =
+        !useSidTrace &&
+        !useSunVoxTrace &&
+        fsState.isPlaying &&
+        fsState.engineEnabled;
       const useFurnaceTrace =
         !useSidTrace &&
         !useSunVoxTrace &&
+        !useFamiStudioTrace &&
         furnaceState.engineEnabled &&
         FurnaceBridge.isWasmReady();
 
-      if (useSidTrace) {
+      if (useFamiStudioTrace) {
+        const ok = FamiStudioBridge.getChannelScopeBuffer(channelIndex, this.timeDomainBuffer);
+        if (ok) {
+          let fsPeak = 0;
+          let fsSumSq = 0;
+          const fsLen = Math.min(512, this.timeDomainBuffer.length);
+          for (let i = 0; i < fsLen; i++) {
+            const s = this.timeDomainBuffer[i];
+            const a = Math.abs(s);
+            if (a > fsPeak) fsPeak = a;
+            fsSumSq += s * s;
+          }
+          validLen = fsLen;
+          peakLevel = fsPeak;
+          sumSquares = fsSumSq;
+          hasSignal = fsPeak > 0.0005;
+        }
+      } else if (useSidTrace) {
         const sidRes = TinyRsidBridge.getVoiceScopeSamples(channelIndex, this.scratchBuffer);
         if (sidRes.hasData) {
           this.timeDomainBuffer.set(this.scratchBuffer);
@@ -355,6 +380,26 @@ class WebScopeEngine {
             peakLevel = itBusRes.peak;
             sumSquares = itBusRes.sumSq;
             hasSignal = true;
+          }
+        }
+
+        // Isolated per-channel FamiStudio NSF trace (2A03 ch 0-4 + expansion chips ch 5-11)
+        if (!hasSignal && FamiStudioBridge.getState().isPlaying) {
+          const ok = FamiStudioBridge.getChannelScopeBuffer(channelIndex, this.timeDomainBuffer);
+          if (ok) {
+            let fsPeak = 0;
+            let fsSumSq = 0;
+            const fsLen = Math.min(512, this.timeDomainBuffer.length);
+            for (let i = 0; i < fsLen; i++) {
+              const s = this.timeDomainBuffer[i];
+              const a = Math.abs(s);
+              if (a > fsPeak) fsPeak = a;
+              fsSumSq += s * s;
+            }
+            validLen = fsLen;
+            peakLevel = fsPeak;
+            sumSquares = fsSumSq;
+            hasSignal = fsPeak > 0.0005;
           }
         }
       }

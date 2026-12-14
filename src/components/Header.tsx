@@ -48,7 +48,8 @@ interface HeaderProps {
     rawSunVoxBuffer?: ArrayBuffer,
     rawFurnaceBuffer?: ArrayBuffer,
     rawItBuffer?: ArrayBuffer,
-    itSongMessage?: string
+    itSongMessage?: string,
+    rawFamiStudioBuffer?: ArrayBuffer
   ) => void;
   onLoadTrack?: (tracksJson: string, bpm: number) => void;
   trackTitle?: string | null;
@@ -470,7 +471,8 @@ export default function Header({
                            result.rawSunVoxBuffer,
                            result.rawFurnaceBuffer,
                            result.rawItBuffer,
-                           result.itSongMessage
+                           result.itSongMessage,
+                           result.rawFamiStudioBuffer
                          );
                          setIsPlaying(true);
                          addRecentSong({
