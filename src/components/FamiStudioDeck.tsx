@@ -13,7 +13,9 @@ import {
   Disc,
   Radio,
   CheckCircle2,
+  Trash2,
 } from 'lucide-react';
+import FrameOrderMatrix from './FrameOrderMatrix';
 import {
   FamiStudioBridge,
   FamiStudioStateSnapshot,
@@ -66,6 +68,7 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
   const [selectedInst, setSelectedInst] = useState<number>(0);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dpcmInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const ctx = unlockAudioContextSync();
@@ -121,6 +124,22 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
       setTimeout(() => setStatusMsg(null), 4000);
     } catch (err: any) {
       setStatusMsg(`Import failed: ${err?.message || 'Unsupported file'}`);
+    }
+  };
+
+  const handleImportDpcm = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const ctx = unlockAudioContextSync();
+      if (ctx) FamiStudioBridge.setHostAudioContext(ctx);
+      const buf = await file.arrayBuffer();
+      const res = await FamiStudioBridge.importDpcmSample(buf, file.name);
+      setStatusMsg(`Imported DPCM sample "${res.name}" (${res.bytes} bytes). Click it to audition!`);
+      setTimeout(() => setStatusMsg(null), 4000);
+    } catch (err: any) {
+      setStatusMsg(`DPCM import failed: ${err?.message || 'Unsupported sample'}`);
     }
   };
 
@@ -210,6 +229,13 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
         type="file"
         accept=".fms,.txt,.ftm,.fti,.mid,.midi,.nsf,.nsfe"
         onChange={(e) => void handleImportFile(e)}
+        className="hidden"
+      />
+      <input
+        ref={dpcmInputRef}
+        type="file"
+        accept=".dmc,.bin,.wav,.mp3,.ogg,.flac"
+        onChange={(e) => void handleImportDpcm(e)}
         className="hidden"
       />
 
@@ -413,7 +439,7 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
             />
           </label>
 
-          <div className="flex items-center gap-2 pt-1">
+          <div className="flex flex-wrap items-center gap-2 pt-1">
             <button
               type="button"
               onClick={handleSyncToTracker}
@@ -422,6 +448,30 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
               Sync Song to Tracker & Piano View
             </button>
           </div>
+
+          <FrameOrderMatrix
+            frameCount={Math.max(1, activeSong?.length || 1)}
+            currentFrame={snap.currentPattern}
+            channelCount={activeSong?.channels.length || 5}
+            selectedChannel={selectedCh}
+            onSelectChannel={(ch) => setSelectedCh(ch)}
+            onSelectFrame={(frameIdx) => {
+              const totalFrames = Math.max(1, activeSong?.length || 1);
+              FamiStudioBridge.seekRatio(frameIdx / totalFrames);
+            }}
+            matrix={
+              activeSong
+                ? Array.from({ length: Math.max(1, activeSong.length) }, (_, fIdx) =>
+                    activeSong.channels.map((ch) => {
+                      const ord = ch.order.find((o) => o.time === fIdx);
+                      const patNames = Object.keys(ch.patterns);
+                      const foundIdx = ord ? patNames.indexOf(ord.pattern) : -1;
+                      return foundIdx >= 0 ? foundIdx : 0;
+                    })
+                  )
+                : undefined
+            }
+          />
         </section>
 
         {/* Expansion Chip Rack */}
@@ -465,23 +515,47 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
 
           {/* DPCM Sample Bank */}
           <div className="pt-2 border-t border-zinc-800/70 flex flex-col gap-2">
-            <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-zinc-400">
-              <Disc size={12} className="text-rose-400" />
-              <span>DPCM Sample Bank ({project.dpcmSamples.length})</span>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-zinc-400">
+                <Disc size={12} className="text-rose-400" />
+                <span>DPCM Sample Bank ({project.dpcmSamples.length})</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => dpcmInputRef.current?.click()}
+                className="px-2 py-1 rounded-md bg-rose-950/40 hover:bg-rose-900/50 border border-rose-500/50 text-rose-200 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                title="Import raw NES .dmc/.bin or convert .wav/.mp3/.ogg to 1-bit NES DPCM"
+              >
+                <Upload size={10} />
+                Import .DMC / .WAV
+              </button>
             </div>
             <div className="flex flex-wrap gap-1.5">
               {project.dpcmSamples.length === 0 ? (
-                <span className="text-[10px] text-zinc-500">No DPCM samples in project.</span>
+                <span className="text-[10px] text-zinc-500">No DPCM samples in project. Import a .dmc or .wav sample.</span>
               ) : (
                 project.dpcmSamples.map((s, idx) => (
-                  <button
+                  <div
                     key={idx}
-                    type="button"
-                    onClick={() => FamiStudioBridge.auditionDpcmSample(idx)}
-                    className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-rose-950/50 border border-zinc-700 hover:border-rose-500/50 text-[10px] text-zinc-200 cursor-pointer"
+                    className="flex items-center rounded-lg bg-zinc-900 border border-zinc-700 overflow-hidden"
                   >
-                    {s.name} ({s.data.byteLength} B)
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => FamiStudioBridge.auditionDpcmSample(idx)}
+                      className="px-2.5 py-1 hover:bg-rose-950/50 text-[10px] text-zinc-200 cursor-pointer"
+                      title="Click to audition real 1-bit DPCM sample"
+                    >
+                      {s.name} ({s.data.byteLength} B)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => FamiStudioBridge.removeDpcmSample(idx)}
+                      className="px-1.5 py-1 border-l border-zinc-700 text-zinc-500 hover:text-rose-400 hover:bg-zinc-800 cursor-pointer"
+                      title="Remove DPCM sample"
+                    >
+                      <Trash2 size={10} />
+                    </button>
+                  </div>
                 ))
               )}
             </div>

@@ -546,12 +546,82 @@ class FamiStudioBridgeEngine {
     this.triggerVoice(chType, midiNote, 14, durationSec, (ch?.volume ?? 100) / 100, inst);
   }
 
+  public async importDpcmSample(buffer: ArrayBuffer, fileName: string): Promise<{ name: string; bytes: number }> {
+    const cleanName = fileName.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_') || 'dpcm_sample';
+    const lower = fileName.toLowerCase();
+    let dmcData: Uint8Array;
+
+    if (lower.endsWith('.dmc') || lower.endsWith('.bin')) {
+      const raw = new Uint8Array(buffer);
+      // Pad to valid NES 16*n+1 byte length
+      const targetLen = raw.length <= 1 ? 1 : Math.min(4081, Math.ceil((raw.length - 1) / 16) * 16 + 1);
+      dmcData = new Uint8Array(targetLen);
+      dmcData.set(raw.subarray(0, targetLen));
+    } else {
+      // Decode audio (.wav/.mp3/.ogg/.flac) and encode to 1-bit NES DPCM bitstream
+      if (!this.ctx) {
+        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        if (AudioCtx) this.setHostAudioContext(new AudioCtx());
+      }
+      if (!this.ctx) throw new Error('AudioContext unavailable for audio-to-DPCM conversion.');
+      const decoded = await this.ctx.decodeAudioData(buffer.slice(0));
+      const src = decoded.getChannelData(0);
+      const dpcmRate = 33144; // NES NTSC DPCM rate 15 (highest quality)
+      const ratio = Math.max(1, decoded.sampleRate / dpcmRate);
+      const maxBits = Math.min(4081 * 8, Math.floor(src.length / ratio));
+      const byteLen = Math.max(1, Math.min(4081, Math.ceil(maxBits / 128) * 16 + 1));
+      dmcData = new Uint8Array(byteLen);
+      let level = 64; // 7-bit midpoint (0..127)
+      for (let bitIdx = 0; bitIdx < byteLen * 8; bitIdx++) {
+        const sIdx = Math.min(src.length - 1, Math.floor(bitIdx * ratio));
+        const target = Math.max(0, Math.min(127, Math.round((src[sIdx] * 0.5 + 0.5) * 127)));
+        if (target >= level) {
+          dmcData[bitIdx >> 3] |= 1 << (bitIdx & 7);
+          level = Math.min(127, level + 2);
+        } else {
+          level = Math.max(0, level - 2);
+        }
+      }
+    }
+
+    this.project.dpcmSamples = [
+      ...this.project.dpcmSamples,
+      { name: cleanName, data: dmcData },
+    ];
+    this.notify();
+    return { name: cleanName, bytes: dmcData.byteLength };
+  }
+
+  public removeDpcmSample(sampleIndex: number) {
+    if (sampleIndex < 0 || sampleIndex >= this.project.dpcmSamples.length) return;
+    this.project.dpcmSamples = this.project.dpcmSamples.filter((_, idx) => idx !== sampleIndex);
+    this.notify();
+  }
+
   public auditionDpcmSample(sampleIndex = 0) {
     if (!this.ctx || !this.masterGain) return;
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume().catch(() => {});
     }
     const sample = this.project.dpcmSamples[sampleIndex];
+    if (sample && sample.data && sample.data.byteLength > 1) {
+      // Decode and play real 1-bit NES DPCM bitstream
+      const dpcmRate = 33144;
+      const numSamples = sample.data.byteLength * 8;
+      const audioBuf = this.ctx.createBuffer(1, numSamples, dpcmRate);
+      const out = audioBuf.getChannelData(0);
+      let level = 64;
+      for (let i = 0; i < numSamples; i++) {
+        const bit = (sample.data[i >> 3] >> (i & 7)) & 1;
+        level = bit ? Math.min(127, level + 2) : Math.max(0, level - 2);
+        out[i] = ((level / 63.5) - 1) * 0.65;
+      }
+      const src = this.ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(this.masterGain);
+      src.start();
+      return;
+    }
     const isSnare = (sample?.name || '').toLowerCase().includes('snare');
     this.triggerVoice('DPCM', isSnare ? 38 : 36, 15, 0.22, 0.9);
   }
@@ -717,8 +787,12 @@ class FamiStudioBridgeEngine {
       this.nsfPollTimer = setInterval(() => {
         if (!this.isPlaying || !this.nsfPlayer.isActive()) return;
         const st = this.nsfPlayer.getState();
-        this.activeNotesByCh = st.activeNotes;
         const song = this.getActiveSong();
+        const mappedNotes = (song?.channels || []).map((ch, idx) => {
+          const slot = this.getNsfChannelSlot(ch, idx);
+          return st.activeNotes[slot] ?? -1;
+        });
+        this.activeNotesByCh = mappedNotes;
         const rowsPerSec = (Math.max(40, song?.bpm || 140) / 60) * Math.max(1, song?.beatLength || 4);
         this.currentRow = Math.floor(st.elapsedSec * rowsPerSec) % this.getTotalRows();
         this.notify();

@@ -551,19 +551,24 @@ export class NsfPlayer {
 
   public getState(): NsfPlaybackState {
     const cpuHz = this.pal ? PAL_CPU_HZ : NTSC_CPU_HZ;
+    const notes = [
+      this.chMute[0] ? -1 : this.pulse1.getMidiNote(cpuHz),
+      this.chMute[1] ? -1 : this.pulse2.getMidiNote(cpuHz),
+      this.chMute[2] ? -1 : this.triangle.getMidiNote(cpuHz),
+      this.chMute[3] ? -1 : (this.noise.getActive() ? 38 : -1),
+      this.chMute[4] ? -1 : (this.dmc.enabled && this.dmc.bytesRemaining > 0 ? 36 : -1),
+    ];
+    for (let e = 0; e < 7; e++) {
+      const hasExp = Math.abs(this.expansions.lastOutputs[e]) > 0.008;
+      notes.push(hasExp ? 60 + e * 2 : -1);
+    }
     return {
       active: this.active,
       playing: this.playing,
       songIndex: this.songIndex,
       totalSongs: this.header?.totalSongs || 1,
       elapsedSec: this.elapsedSec,
-      activeNotes: [
-        this.chMute[0] ? -1 : this.pulse1.getMidiNote(cpuHz),
-        this.chMute[1] ? -1 : this.pulse2.getMidiNote(cpuHz),
-        this.chMute[2] ? -1 : this.triangle.getMidiNote(cpuHz),
-        this.chMute[3] ? -1 : (this.noise.getActive() ? 38 : -1),
-        this.chMute[4] ? -1 : (this.dmc.enabled && this.dmc.bytesRemaining > 0 ? 36 : -1),
-      ],
+      activeNotes: notes,
       error: this.error,
     };
   }

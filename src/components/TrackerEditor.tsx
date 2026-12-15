@@ -45,6 +45,7 @@ import { SequenceMetadataStrip } from './WebMidiDeckPanel';
 import { addRecentSong } from '../utils/recentSongsManager';
 import { requestModuleEngineChoice } from './EngineChoiceModal';
 import { resolveArchiveIntake } from './ArchivePickerModal';
+import FrameOrderMatrix from './FrameOrderMatrix';
 
 interface TrackerEditorProps {
   channels: Channel[];
@@ -1800,8 +1801,22 @@ export default function TrackerEditor({
           ))}
         </div>
 
-        {/* SIDE BAR NOTE & INSTRUMENT PROGRAMMER */}
+        {/* SIDE BAR FRAME MATRIX + NOTE & INSTRUMENT PROGRAMMER */}
         <div className="bg-zinc-900/65 border border-zinc-800 rounded-xl p-4 flex flex-col gap-4">
+          <FrameOrderMatrix
+            frameCount={totalPatterns}
+            currentFrame={currentPatternIndex}
+            channelCount={Math.max(1, Math.min(12, channels.filter(c => c.enabled).length || 5))}
+            selectedChannel={
+              selectedCell
+                ? Math.max(0, channels.filter(c => c.enabled).findIndex(c => c.id === selectedCell.col))
+                : 0
+            }
+            onSelectFrame={(frameIdx) => {
+              if (setCurrentPatternIndex) setCurrentPatternIndex(frameIdx);
+            }}
+          />
+
           <div className="flex items-center gap-1.5 border-b border-zinc-800 pb-2">
             <Edit3 className="w-4 h-4 text-cyan-400" />
             <h3 className="font-bold text-xs uppercase tracking-wider text-zinc-300">Tone & Instrument Editor</h3>
