@@ -73,6 +73,134 @@ function midiToHz(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
 }
 
+const DPCM_COOKIE_PREFIX = 'aria48_dpcm_';
+const DPCM_COOKIE_COUNT_KEY = 'aria48_dpcm_count';
+const DPCM_LS_FALLBACK_KEY = 'aria48_dpcm_library_v1';
+const DPCM_COOKIE_CHUNK_SIZE = 2800;
+
+interface StoredDpcmEntry {
+  name: string;
+  b64: string;
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function readCookieMap(): Map<string, string> {
+  const map = new Map<string, string>();
+  if (typeof document === 'undefined' || !document.cookie) return map;
+  for (const part of document.cookie.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    map.set(k, v);
+  }
+  return map;
+}
+
+function saveDpcmLibraryToCookies(entries: Array<{ name: string; data: Uint8Array }>) {
+  try {
+    const payload: StoredDpcmEntry[] = entries.map((e) => ({
+      name: e.name,
+      b64: uint8ToBase64(e.data),
+    }));
+    const serialized = JSON.stringify(payload);
+    const encoded = encodeURIComponent(serialized);
+
+    if (typeof document !== 'undefined') {
+      const oldCookies = readCookieMap();
+      const oldCount = parseInt(oldCookies.get(DPCM_COOKIE_COUNT_KEY) || '0', 10) || 0;
+      const maxChunks = 16; // Safe browser cookie header budget
+      const totalChunks = Math.ceil(encoded.length / DPCM_COOKIE_CHUNK_SIZE);
+
+      if (totalChunks <= maxChunks) {
+        const attrs = 'path=/; max-age=31536000; SameSite=Lax';
+        for (let i = 0; i < totalChunks; i++) {
+          const slice = encoded.slice(i * DPCM_COOKIE_CHUNK_SIZE, (i + 1) * DPCM_COOKIE_CHUNK_SIZE);
+          document.cookie = `${DPCM_COOKIE_PREFIX}${i}=${slice}; ${attrs}`;
+        }
+        document.cookie = `${DPCM_COOKIE_COUNT_KEY}=${totalChunks}; ${attrs}`;
+        // Clear any leftover old chunks
+        for (let i = totalChunks; i < oldCount; i++) {
+          document.cookie = `${DPCM_COOKIE_PREFIX}${i}=; path=/; max-age=0; SameSite=Lax`;
+        }
+      }
+    }
+
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(DPCM_LS_FALLBACK_KEY, serialized);
+    }
+  } catch {
+    // Ignore storage quota or cookie restrictions
+  }
+}
+
+function loadDpcmLibraryFromCookies(): Array<{ name: string; data: Uint8Array }> {
+  let rawJson: string | null = null;
+  try {
+    if (typeof document !== 'undefined') {
+      const map = readCookieMap();
+      const count = parseInt(map.get(DPCM_COOKIE_COUNT_KEY) || '0', 10) || 0;
+      if (count > 0) {
+        let joined = '';
+        let complete = true;
+        for (let i = 0; i < count; i++) {
+          const chunk = map.get(`${DPCM_COOKIE_PREFIX}${i}`);
+          if (chunk === undefined) {
+            complete = false;
+            break;
+          }
+          joined += chunk;
+        }
+        if (complete && joined) {
+          rawJson = decodeURIComponent(joined);
+        }
+      }
+    }
+  } catch {
+    rawJson = null;
+  }
+
+  if (!rawJson) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        rawJson = localStorage.getItem(DPCM_LS_FALLBACK_KEY);
+      }
+    } catch {
+      rawJson = null;
+    }
+  }
+
+  if (!rawJson) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is StoredDpcmEntry => Boolean(item && typeof item.name === 'string' && typeof item.b64 === 'string'))
+      .map((item) => ({
+        name: item.name,
+        data: base64ToUint8(item.b64),
+      }));
+  } catch {
+    return [];
+  }
+}
+
 class FamiStudioBridgeEngine {
   public readonly engineId = FAMISTUDIO_ENGINE_ID;
   private ctx: AudioContext | null = null;
@@ -91,7 +219,33 @@ class FamiStudioBridgeEngine {
   private triWave: PeriodicWave | null = null;
   private nsfPlayer = new NsfPlayer();
   private nsfPollTimer: ReturnType<typeof setInterval> | null = null;
+  private savedUserDpcm: Array<{ name: string; data: Uint8Array }> = [];
   private listeners = new Set<(snap: FamiStudioStateSnapshot) => void>();
+
+  constructor() {
+    this.savedUserDpcm = loadDpcmLibraryFromCookies();
+    this.mergeSavedUserDpcmIntoProject();
+  }
+
+  private mergeSavedUserDpcmIntoProject() {
+    if (this.savedUserDpcm.length === 0) return;
+    const existingNames = new Set(this.project.dpcmSamples.map((s) => s.name));
+    const additions = this.savedUserDpcm
+      .filter((u) => !existingNames.has(u.name))
+      .map((u) => ({ name: u.name, data: new Uint8Array(u.data) }));
+    if (additions.length > 0) {
+      this.project.dpcmSamples = [...this.project.dpcmSamples, ...additions];
+    }
+  }
+
+  private persistUserDpcm() {
+    // Save all non-locked, non-module-original samples so user imports/renames survive reloads
+    const userSamples = this.project.dpcmSamples
+      .filter((s) => !s.locked && !s.originalData)
+      .map((s) => ({ name: s.name, data: new Uint8Array(s.data) }));
+    this.savedUserDpcm = userSamples;
+    saveDpcmLibraryToCookies(userSamples);
+  }
 
   private notify() {
     const snap = this.getState();
@@ -235,6 +389,7 @@ class FamiStudioBridgeEngine {
     this.stop();
     this.nsfPlayer.clear();
     this.project = project;
+    this.mergeSavedUserDpcmIntoProject();
     this.songIndex = 0;
     this.baseBpm = Math.max(40, project.songs[0]?.bpm || 140);
     this.isLoaded = true;
@@ -252,7 +407,7 @@ class FamiStudioBridgeEngine {
       this.project.sourceFormat = 'fti';
       this.notify();
       return this.project;
-    } else if (lower.endsWith('.ftm')) {
+    } else if (lower.endsWith('.ftm') || lower.endsWith('.0cc')) {
       project = parseFamiTrackerBinaryToFamiStudio(buffer, fileName);
     } else if (lower.endsWith('.mid') || lower.endsWith('.midi')) {
       project = parseMidiToFamiStudioProject(buffer, fileName);
@@ -592,8 +747,39 @@ class FamiStudioBridgeEngine {
       ...this.project.dpcmSamples,
       { name: cleanName, data: dmcData },
     ];
+    this.persistUserDpcm();
     this.notify();
     return { name: cleanName, bytes: dmcData.byteLength };
+  }
+
+  public renameDpcmSample(sampleIndex: number, rawName: string): boolean {
+    if (sampleIndex < 0 || sampleIndex >= this.project.dpcmSamples.length) return false;
+    const cleanName = rawName.trim().slice(0, 48);
+    if (!cleanName) return false;
+    const target = this.project.dpcmSamples[sampleIndex];
+    const oldName = target.name;
+    if (oldName === cleanName) return true;
+
+    this.project.dpcmSamples = this.project.dpcmSamples.map((s, idx) => {
+      if (idx === sampleIndex) {
+        return { ...s, name: cleanName };
+      }
+      if (s.overrideName === oldName) {
+        return { ...s, overrideName: cleanName };
+      }
+      return s;
+    });
+
+    // Keep any active NSF override mapped under the renamed label
+    for (const slot of this.nsfPlayer.getDpcmSlots()) {
+      if (slot.overrideName === oldName) {
+        this.nsfPlayer.setDpcmOverride(slot.addr, cleanName, target.data);
+      }
+    }
+
+    this.persistUserDpcm();
+    this.notify();
+    return true;
   }
 
   public removeDpcmSample(sampleIndex: number) {
@@ -608,6 +794,7 @@ class FamiStudioBridgeEngine {
         }
       }
     }
+    this.persistUserDpcm();
     this.notify();
   }
 
@@ -645,6 +832,52 @@ class FamiStudioBridgeEngine {
 
   public clearAllNsfDpcmOverrides() {
     this.nsfPlayer.clearAllDpcmOverrides();
+    this.notify();
+  }
+
+  public swapProjectDpcmSample(targetIndex: number, sourceIndex: number) {
+    const target = this.project.dpcmSamples[targetIndex];
+    const source = this.project.dpcmSamples[sourceIndex];
+    if (!target || !source || targetIndex === sourceIndex) return;
+    const origBackup = target.originalData ? target.originalData : new Uint8Array(target.data);
+    this.project.dpcmSamples = this.project.dpcmSamples.map((s, idx) =>
+      idx === targetIndex
+        ? {
+            ...s,
+            originalData: origBackup,
+            data: new Uint8Array(source.data),
+            overrideName: source.name,
+          }
+        : s
+    );
+    this.notify();
+  }
+
+  public async importAndSwapProjectDpcmSample(
+    targetIndex: number,
+    buffer: ArrayBuffer,
+    fileName: string
+  ): Promise<{ name: string; bytes: number }> {
+    const res = await this.importDpcmSample(buffer, fileName);
+    const sourceIndex = this.project.dpcmSamples.length - 1;
+    if (sourceIndex >= 0 && targetIndex >= 0 && targetIndex < this.project.dpcmSamples.length) {
+      this.swapProjectDpcmSample(targetIndex, sourceIndex);
+    }
+    return res;
+  }
+
+  public revertProjectDpcmSample(targetIndex: number) {
+    const target = this.project.dpcmSamples[targetIndex];
+    if (!target || !target.originalData) return;
+    this.project.dpcmSamples = this.project.dpcmSamples.map((s, idx) =>
+      idx === targetIndex
+        ? {
+            ...s,
+            data: new Uint8Array(target.originalData!),
+            overrideName: null,
+          }
+        : s
+    );
     this.notify();
   }
 
@@ -886,6 +1119,22 @@ class FamiStudioBridgeEngine {
     this.currentRow = Math.max(0, Math.min(total - 1, Math.floor(clamped * total)));
     if (this.nsfPlayer.isActive()) {
       this.nsfPlayer.seekSeconds(clamped * 180);
+    }
+    this.notify();
+  }
+
+  public seekToFrame(frameIdx: number) {
+    const song = this.getActiveSong();
+    const patLen = Math.max(1, song?.patternLength || 32);
+    const totalFrames = Math.max(1, song?.length || 1);
+    const clampedFrame = Math.max(0, Math.min(totalFrames - 1, frameIdx));
+    const targetRow = clampedFrame * patLen;
+    this.currentRow = targetRow;
+    if (this.nsfPlayer.isActive()) {
+      const bpm = Math.max(40, song?.bpm || 140);
+      const beatLen = Math.max(1, song?.beatLength || 4);
+      const rowsPerSec = (bpm / 60) * beatLen;
+      this.nsfPlayer.seekSeconds(targetRow / Math.max(0.1, rowsPerSec));
     }
     this.notify();
   }

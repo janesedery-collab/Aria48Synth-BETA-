@@ -76,6 +76,10 @@ export interface FamiStudioDpcmSample {
   data: Uint8Array;
   pitch?: number;
   locked?: boolean;
+  /** Original sample bytes before user swap (used by .ftm/.0cc swapper revert) */
+  originalData?: Uint8Array;
+  /** Name of the replacement sample when swapped */
+  overrideName?: string | null;
 }
 
 export interface FamiStudioNoteEvent {
@@ -973,6 +977,17 @@ export function parseFamiTrackerBinaryToFamiStudio(
         Volume: { type: 'Volume', values: [15, 13, 11, 9, 7, 5], loop: 3, release: -1 },
       },
     }));
+  }
+
+  if (ftMod.dpcmSamples && ftMod.dpcmSamples.length > 0) {
+    const lockedDefaults = project.dpcmSamples.filter((s) => s.locked);
+    const importedDpcm: FamiStudioDpcmSample[] = ftMod.dpcmSamples.map((dmc, i) => ({
+      name: dmc.name || `FTM Sample ${i + 1}`,
+      data: new Uint8Array(dmc.data),
+      originalData: new Uint8Array(dmc.data),
+      overrideName: null,
+    }));
+    project.dpcmSamples = [...lockedDefaults, ...importedDpcm];
   }
 
   return project;

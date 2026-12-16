@@ -15,6 +15,9 @@ import {
   CheckCircle2,
   Trash2,
   Lock,
+  Pencil,
+  Check,
+  X,
 } from 'lucide-react';
 import FrameOrderMatrix from './FrameOrderMatrix';
 import {
@@ -68,10 +71,13 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
   const [selectedCh, setSelectedCh] = useState<number>(0);
   const [selectedInst, setSelectedInst] = useState<number>(0);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [editingDpcmIdx, setEditingDpcmIdx] = useState<number | null>(null);
+  const [editingDpcmName, setEditingDpcmName] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dpcmInputRef = useRef<HTMLInputElement>(null);
   const dpcmSlotInputRef = useRef<HTMLInputElement>(null);
   const targetDpcmAddrRef = useRef<number | null>(null);
+  const targetProjDpcmIdxRef = useRef<number | null>(null);
 
   useEffect(() => {
     const ctx = unlockAudioContextSync();
@@ -149,17 +155,25 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
   const handleImportDpcmForSlot = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     const targetAddr = targetDpcmAddrRef.current;
+    const targetProjIdx = targetProjDpcmIdxRef.current;
     e.target.value = '';
     targetDpcmAddrRef.current = null;
-    if (!file || targetAddr === null) return;
+    targetProjDpcmIdxRef.current = null;
+    if (!file) return;
     try {
       const ctx = unlockAudioContextSync();
       if (ctx) FamiStudioBridge.setHostAudioContext(ctx);
       const buf = await file.arrayBuffer();
-      const res = await FamiStudioBridge.importAndOverrideNsfDpcmSlot(targetAddr, buf, file.name);
-      const hex = `$${targetAddr.toString(16).toUpperCase().padStart(4, '0')}`;
-      setStatusMsg(`Swapped NSF DPCM slot ${hex} → "${res.name}" (${res.bytes} B).`);
-      setTimeout(() => setStatusMsg(null), 4000);
+      if (targetAddr !== null) {
+        const res = await FamiStudioBridge.importAndOverrideNsfDpcmSlot(targetAddr, buf, file.name);
+        const hex = `$${targetAddr.toString(16).toUpperCase().padStart(4, '0')}`;
+        setStatusMsg(`Swapped NSF DPCM slot ${hex} → "${res.name}" (${res.bytes} B).`);
+        setTimeout(() => setStatusMsg(null), 4000);
+      } else if (targetProjIdx !== null) {
+        const res = await FamiStudioBridge.importAndSwapProjectDpcmSample(targetProjIdx, buf, file.name);
+        setStatusMsg(`Swapped FTM/0CC DPCM sample #${targetProjIdx + 1} → "${res.name}" (${res.bytes} B).`);
+        setTimeout(() => setStatusMsg(null), 4000);
+      }
     } catch (err: any) {
       setStatusMsg(`DPCM swap failed: ${err?.message || 'Unsupported sample'}`);
     }
@@ -249,7 +263,7 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
       <input
         ref={fileInputRef}
         type="file"
-        accept=".fms,.txt,.ftm,.fti,.mid,.midi,.nsf,.nsfe"
+        accept=".fms,.txt,.ftm,.0cc,.fti,.mid,.midi,.nsf,.nsfe"
         onChange={(e) => void handleImportFile(e)}
         className="hidden"
       />
@@ -485,8 +499,7 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
             selectedChannel={selectedCh}
             onSelectChannel={(ch) => setSelectedCh(ch)}
             onSelectFrame={(frameIdx) => {
-              const totalFrames = Math.max(1, activeSong?.length || 1);
-              FamiStudioBridge.seekRatio(frameIdx / totalFrames);
+              FamiStudioBridge.seekToFrame(frameIdx);
             }}
             matrix={
               activeSong
@@ -563,38 +576,101 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
               {project.dpcmSamples.length === 0 ? (
                 <span className="text-[10px] text-zinc-500">No DPCM samples in project. Import a .dmc or .wav sample.</span>
               ) : (
-                project.dpcmSamples.map((s, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-center rounded-lg bg-zinc-900 border border-zinc-700 overflow-hidden"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => FamiStudioBridge.auditionDpcmSample(idx)}
-                      className="px-2.5 py-1 hover:bg-rose-950/50 text-[10px] text-zinc-200 cursor-pointer"
-                      title="Click to audition real 1-bit DPCM sample"
+                project.dpcmSamples.map((s, idx) => {
+                  const isEditing = editingDpcmIdx === idx;
+                  const commitRename = () => {
+                    if (FamiStudioBridge.renameDpcmSample(idx, editingDpcmName)) {
+                      setStatusMsg(`Renamed DPCM sample to "${editingDpcmName.trim()}".`);
+                      setTimeout(() => setStatusMsg(null), 3000);
+                    }
+                    setEditingDpcmIdx(null);
+                    setEditingDpcmName('');
+                  };
+                  return (
+                    <div
+                      key={idx}
+                      className="flex items-center rounded-lg bg-zinc-900 border border-zinc-700 overflow-hidden"
                     >
-                      {s.name} ({s.data.byteLength} B)
-                    </button>
-                    {s.locked ? (
-                      <span
-                        className="px-1.5 py-1 border-l border-zinc-700 text-zinc-500 flex items-center"
-                        title="Preinstalled DPCM sample (protected)"
-                      >
-                        <Lock size={10} />
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => FamiStudioBridge.removeDpcmSample(idx)}
-                        className="px-1.5 py-1 border-l border-zinc-700 text-zinc-500 hover:text-rose-400 hover:bg-zinc-800 cursor-pointer"
-                        title="Remove DPCM sample"
-                      >
-                        <Trash2 size={10} />
-                      </button>
-                    )}
-                  </div>
-                ))
+                      {isEditing ? (
+                        <div className="flex items-center gap-0.5 px-1 py-0.5">
+                          <input
+                            type="text"
+                            autoFocus
+                            value={editingDpcmName}
+                            maxLength={48}
+                            onChange={(e) => setEditingDpcmName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') commitRename();
+                              if (e.key === 'Escape') {
+                                setEditingDpcmIdx(null);
+                                setEditingDpcmName('');
+                              }
+                            }}
+                            className="w-24 bg-zinc-950 border border-cyan-500/70 rounded px-1.5 py-0.5 text-[10px] text-zinc-100 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={commitRename}
+                            className="p-0.5 text-emerald-400 hover:bg-zinc-800 rounded cursor-pointer"
+                            title="Save sample name"
+                          >
+                            <Check size={10} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingDpcmIdx(null);
+                              setEditingDpcmName('');
+                            }}
+                            className="p-0.5 text-zinc-400 hover:text-rose-300 hover:bg-zinc-800 rounded cursor-pointer"
+                            title="Cancel rename"
+                          >
+                            <X size={10} />
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => FamiStudioBridge.auditionDpcmSample(idx)}
+                            className="px-2.5 py-1 hover:bg-rose-950/50 text-[10px] text-zinc-200 cursor-pointer"
+                            title="Click to audition real 1-bit DPCM sample"
+                          >
+                            {s.name} ({s.data.byteLength} B)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingDpcmIdx(idx);
+                              setEditingDpcmName(s.name);
+                            }}
+                            className="px-1.5 py-1 border-l border-zinc-700 text-zinc-500 hover:text-cyan-300 hover:bg-zinc-800 cursor-pointer"
+                            title="Rename DPCM sample"
+                          >
+                            <Pencil size={10} />
+                          </button>
+                          {s.locked ? (
+                            <span
+                              className="px-1.5 py-1 border-l border-zinc-700 text-zinc-500 flex items-center"
+                              title="Preinstalled DPCM sample (protected)"
+                            >
+                              <Lock size={10} />
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => FamiStudioBridge.removeDpcmSample(idx)}
+                              className="px-1.5 py-1 border-l border-zinc-700 text-zinc-500 hover:text-rose-400 hover:bg-zinc-800 cursor-pointer"
+                              title="Remove DPCM sample"
+                            >
+                              <Trash2 size={10} />
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>
@@ -710,6 +786,97 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
                   })}
                 </div>
               )}
+            </div>
+          )}
+
+          {/* FTM / 0CC Module DPCM Sample Swapper */}
+          {project.dpcmSamples.some((s) => Boolean(s.originalData)) && (
+            <div className="pt-2 border-t border-zinc-800/70 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-zinc-400">
+                  <Disc size={12} className="text-amber-400" />
+                  <span>
+                    FTM / 0CC DPCM Samples ({project.dpcmSamples.filter((s) => Boolean(s.originalData)).length})
+                  </span>
+                </div>
+              </div>
+              <div className="flex flex-col gap-1.5 max-h-[168px] overflow-y-auto pr-0.5">
+                {project.dpcmSamples.map((s, idx) => {
+                  if (!s.originalData) return null;
+                  const selectedIdx = s.overrideName
+                    ? project.dpcmSamples.findIndex((cand) => cand.name === s.overrideName)
+                    : -1;
+                  return (
+                    <div
+                      key={`ftm-dpcm-${idx}`}
+                      className={`flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border transition ${
+                        s.overrideName
+                          ? 'bg-amber-950/25 border-amber-600/50'
+                          : 'bg-zinc-900/60 border-zinc-800'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => FamiStudioBridge.auditionDpcmSample(idx)}
+                          className="text-[10.5px] font-bold text-zinc-100 hover:text-amber-300 cursor-pointer text-left"
+                          title="Click to audition this FTM/0CC DPCM sample"
+                        >
+                          {s.name}
+                        </button>
+                        <div className="text-[9px] text-zinc-400 tabular-nums">
+                          {s.data.byteLength} B
+                          {s.overrideName ? ` · Swapped: ${s.overrideName}` : ' · Original module sample'}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <select
+                          value={selectedIdx >= 0 ? String(selectedIdx) : 'orig'}
+                          onChange={(e) => {
+                            if (e.target.value === 'orig') {
+                              FamiStudioBridge.revertProjectDpcmSample(idx);
+                            } else {
+                              FamiStudioBridge.swapProjectDpcmSample(idx, Number(e.target.value));
+                            }
+                          }}
+                          className="bg-zinc-950 border border-zinc-700 rounded px-1.5 py-1 text-[10px] text-zinc-200 max-w-[130px] focus:outline-none cursor-pointer"
+                          title={`Swap ${s.name} with another DPCM sample`}
+                        >
+                          <option value="orig">Original Sample</option>
+                          {project.dpcmSamples.map((cand, cIdx) =>
+                            cIdx === idx ? null : (
+                              <option key={cIdx} value={String(cIdx)}>
+                                {cand.name}
+                              </option>
+                            )
+                          )}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            targetProjDpcmIdxRef.current = idx;
+                            dpcmSlotInputRef.current?.click();
+                          }}
+                          className="px-1.5 py-1 rounded bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-amber-300 text-[9.5px] font-bold cursor-pointer"
+                          title={`Upload custom .dmc or .wav to replace ${s.name}`}
+                        >
+                          Swap File
+                        </button>
+                        {s.overrideName && (
+                          <button
+                            type="button"
+                            onClick={() => FamiStudioBridge.revertProjectDpcmSample(idx)}
+                            className="px-1.5 py-1 rounded bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-rose-300 text-[9.5px] cursor-pointer"
+                            title={`Revert ${s.name} back to original sample`}
+                          >
+                            Orig
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
         </section>

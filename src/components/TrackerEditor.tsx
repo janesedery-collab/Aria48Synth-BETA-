@@ -20,7 +20,8 @@ import {
   MasterAudioRouter,
   getAudioContext,
   selectActiveSoundFont,
-  unlockAudioContextSync
+  unlockAudioContextSync,
+  FamiStudioBridge
 } from './AudioEngine';
 import { SidChipOverride, SidClockOverride } from '../engines/tinyRsidBridge';
 import { SidHeaderMetadata, formatTimeMsPrecise } from '../utils/hvscManager';
@@ -144,6 +145,7 @@ export default function TrackerEditor({
   const [sunvoxState, setSunvoxState] = useState(() => SunVoxBridge.getState());
   const [furnaceState, setFurnaceState] = useState(() => FurnaceBridge.getState());
   const [itState, setItState] = useState(() => ImpulseTrackerBridge.getState());
+  const [fsState, setFsState] = useState(() => FamiStudioBridge.getState());
 
   useEffect(() => {
     setTrackerBpmText((bpm || 125).toString());
@@ -179,6 +181,9 @@ export default function TrackerEditor({
     const unsubIt = ImpulseTrackerBridge.subscribe((nextIt) => {
       setItState(nextIt);
     });
+    const unsubFs = FamiStudioBridge.subscribe((nextFs) => {
+      setFsState(nextFs);
+    });
     return () => {
       unsubSf();
       unsubEngines();
@@ -188,6 +193,7 @@ export default function TrackerEditor({
       unsubSunVox();
       unsubFurnace();
       unsubIt();
+      unsubFs();
     };
   }, []);
 
@@ -1803,19 +1809,46 @@ export default function TrackerEditor({
 
         {/* SIDE BAR FRAME MATRIX + NOTE & INSTRUMENT PROGRAMMER */}
         <div className="bg-zinc-900/65 border border-zinc-800 rounded-xl p-4 flex flex-col gap-4">
-          <FrameOrderMatrix
-            frameCount={totalPatterns}
-            currentFrame={currentPatternIndex}
-            channelCount={Math.max(1, Math.min(12, channels.filter(c => c.enabled).length || 5))}
-            selectedChannel={
-              selectedCell
-                ? Math.max(0, channels.filter(c => c.enabled).findIndex(c => c.id === selectedCell.col))
-                : 0
-            }
-            onSelectFrame={(frameIdx) => {
-              if (setCurrentPatternIndex) setCurrentPatternIndex(frameIdx);
-            }}
-          />
+          {(() => {
+            const useFsMatrix = fsState.nsfActive || fsState.isLoaded;
+            const fsSong = useFsMatrix ? FamiStudioBridge.getActiveSong() : null;
+            const frameCount = fsSong ? Math.max(1, fsSong.length) : totalPatterns;
+            const currentFrame = fsSong ? fsState.currentPattern : currentPatternIndex;
+            const chCount = fsSong
+              ? Math.max(1, Math.min(16, fsSong.channels.length))
+              : Math.max(1, Math.min(12, channels.filter(c => c.enabled).length || 5));
+            const matrix = fsSong
+              ? Array.from({ length: frameCount }, (_, fIdx) =>
+                  fsSong.channels.map((ch) => {
+                    const ord = ch.order.find((o) => o.time === fIdx);
+                    const patNames = Object.keys(ch.patterns);
+                    const foundIdx = ord ? patNames.indexOf(ord.pattern) : -1;
+                    return foundIdx >= 0 ? foundIdx : 0;
+                  })
+                )
+              : undefined;
+            return (
+              <FrameOrderMatrix
+                frameCount={frameCount}
+                currentFrame={currentFrame}
+                channelCount={chCount}
+                matrix={matrix}
+                selectedChannel={
+                  selectedCell
+                    ? Math.max(0, channels.filter(c => c.enabled).findIndex(c => c.id === selectedCell.col))
+                    : 0
+                }
+                onSelectFrame={(frameIdx) => {
+                  if (useFsMatrix) {
+                    FamiStudioBridge.seekToFrame(frameIdx);
+                  }
+                  if (setCurrentPatternIndex) {
+                    setCurrentPatternIndex(Math.max(0, Math.min(totalPatterns - 1, frameIdx)));
+                  }
+                }}
+              />
+            );
+          })()}
 
           <div className="flex items-center gap-1.5 border-b border-zinc-800 pb-2">
             <Edit3 className="w-4 h-4 text-cyan-400" />
