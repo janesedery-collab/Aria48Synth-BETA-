@@ -1828,14 +1828,15 @@ class WorkletSynthController {
   } {
     const seq = this.sequencer;
     const baseDur = Math.max(0.5, seq?.duration || this.currentSequenceMetadata?.durationSeconds || 10);
-    const rawCur = Math.max(0, Math.min(baseDur, seq ? seq.currentHighResolutionTime : 0));
-    const ratio = Math.max(0, Math.min(1, rawCur / baseDur));
+    const rawCur = Math.max(0, seq ? seq.currentHighResolutionTime : 0);
+    const effectiveDur = Math.max(baseDur, rawCur);
+    const ratio = Math.max(0, Math.min(1, rawCur / effectiveDur));
     const safeRate = Math.max(0.25, Math.min(4.0, rate || 1));
-    const scaledTotal = Math.max(0.5, baseDur / safeRate);
+    const scaledTotal = Math.max(0.5, effectiveDur / safeRate);
     return {
       play: this.sequencerPlaying,
       currentTime: rawCur,
-      duration: baseDur,
+      duration: effectiveDur,
       ratio,
       elapsedSeconds: ratio * scaledTotal,
       totalSeconds: scaledTotal

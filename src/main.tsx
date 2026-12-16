@@ -19,6 +19,30 @@ if (import.meta.env.DEV && typeof navigator !== 'undefined' && 'serviceWorker' i
   }
 }
 
+if (typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', (event) => {
+    event.preventDefault();
+    try {
+      const guardKey = 'aria48_preload_recover_v1';
+      if (sessionStorage.getItem(guardKey)) return;
+      sessionStorage.setItem(guardKey, '1');
+      if ('serviceWorker' in navigator) {
+        void navigator.serviceWorker.getRegistrations().then((regs) => {
+          for (const reg of regs) void reg.unregister();
+        }).catch(() => {});
+      }
+      if (typeof caches !== 'undefined') {
+        void caches.keys().then((keys) => {
+          for (const k of keys) void caches.delete(k);
+        }).catch(() => {});
+      }
+      window.location.reload();
+    } catch {
+      // Ignore storage restrictions
+    }
+  });
+}
+
 initAndroidTouchClickFix();
 
 createRoot(document.getElementById('root')!).render(

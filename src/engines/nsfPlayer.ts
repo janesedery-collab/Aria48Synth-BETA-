@@ -489,6 +489,24 @@ class NesDmc {
     this.bytesRemaining = ov ? ov.data.byteLength : this.sampleLen;
   }
 
+  triggerCustomSample(
+    data: Uint8Array,
+    rateIdx = 15,
+    loop = false,
+    addrTag = 0xff00
+  ) {
+    if (!data || data.byteLength === 0) return;
+    this.enabled = true;
+    this.rateIdx = rateIdx & 0x0f;
+    this.loop = Boolean(loop);
+    this.activeAddr = addrTag;
+    this.curAddr = addrTag;
+    this.activeOverride = { name: 'custom-note', data };
+    this.overrideOffset = 0;
+    this.bytesRemaining = data.byteLength;
+    this.bitsRemaining = 0;
+  }
+
   write(reg: number, val: number) {
     if (reg === 0) {
       this.loop = (val & 0x40) !== 0;
@@ -528,7 +546,12 @@ class NesDmc {
           this.bytesRemaining--;
           this.bitsRemaining = 8;
           if (this.bytesRemaining === 0 && this.loop) {
-            this.startSample();
+            if (this.activeAddr >= 0xff00 && this.activeOverride) {
+              this.overrideOffset = 0;
+              this.bytesRemaining = this.activeOverride.data.byteLength;
+            } else {
+              this.startSample();
+            }
           }
         }
       }
@@ -632,6 +655,13 @@ export class NsfPlayer {
   private chScopes = Array.from({ length: 12 }, () => new Float32Array(512));
   private chScopeWriteIdx = 0;
 
+  // Live Noise -> DPCM per-note sample routing
+  private noiseToDpcmEnabled = false;
+  private muteRawNoiseWhenRouted = true;
+  private noiseDpcmResolver:
+    | ((midiNote: number) => { data: Uint8Array; pitch?: number; loop?: boolean } | null)
+    | null = null;
+
   constructor() {
     this.pulseTable[0] = 0;
     for (let i = 1; i < 31; i++) {
@@ -734,6 +764,25 @@ export class NsfPlayer {
 
   public clearDetectedDpcmSlots() {
     this.dpcmDetected.clear();
+  }
+
+  public setNoiseToDpcmConfig(opts: {
+    enabled?: boolean;
+    muteRawNoise?: boolean;
+    resolver?:
+      | ((midiNote: number) => { data: Uint8Array; pitch?: number; loop?: boolean } | null)
+      | null;
+  }) {
+    if (opts.enabled !== undefined) this.noiseToDpcmEnabled = opts.enabled;
+    if (opts.muteRawNoise !== undefined) this.muteRawNoiseWhenRouted = opts.muteRawNoise;
+    if (opts.resolver !== undefined) this.noiseDpcmResolver = opts.resolver;
+  }
+
+  public getNoiseToDpcmState(): { enabled: boolean; muteRawNoise: boolean } {
+    return {
+      enabled: this.noiseToDpcmEnabled,
+      muteRawNoise: this.muteRawNoiseWhenRouted,
+    };
   }
 
   public load(buffer: ArrayBuffer, songIndex?: number): boolean {
@@ -1008,7 +1057,20 @@ export class NsfPlayer {
       return;
     }
     if (addr >= 0x400c && addr <= 0x400f) {
-      this.noise.write(addr - 0x400c, val);
+      const reg = addr - 0x400c;
+      this.noise.write(reg, val);
+      if (reg === 3 && this.noiseToDpcmEnabled && this.noiseDpcmResolver && this.noise.enabled) {
+        const noiseMidi = 36 + (15 - (this.noise.periodIdx & 0x0f));
+        const resolved = this.noiseDpcmResolver(noiseMidi);
+        if (resolved && resolved.data.byteLength > 0) {
+          this.dmc.triggerCustomSample(
+            resolved.data,
+            resolved.pitch ?? 15,
+            Boolean(resolved.loop),
+            0xff00 + (noiseMidi & 0x7f)
+          );
+        }
+      }
       return;
     }
     if (addr >= 0x4010 && addr <= 0x4013) {
@@ -1110,7 +1172,10 @@ export class NsfPlayer {
       const p1 = this.chMute[0] ? 0 : this.pulse1.output() * this.chVol[0];
       const p2 = this.chMute[1] ? 0 : this.pulse2.output() * this.chVol[1];
       const tr = this.chMute[2] ? 0 : this.triangle.output() * this.chVol[2];
-      const no = this.chMute[3] ? 0 : this.noise.output() * this.chVol[3];
+      const no =
+        this.chMute[3] || (this.noiseToDpcmEnabled && this.muteRawNoiseWhenRouted)
+          ? 0
+          : this.noise.output() * this.chVol[3];
       const dm = this.chMute[4] ? 0 : this.dmc.output() * this.chVol[4];
 
       const pSum = Math.min(30, Math.round(p1 + p2));

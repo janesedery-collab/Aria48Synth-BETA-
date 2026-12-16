@@ -1121,12 +1121,13 @@ class TinyRsidBridgeClass {
       } catch {}
     }
     const dur = Math.max(1, this.state.durationSeconds || DEFAULT_FALLBACK_SID_DURATION_SEC);
-    const clampedElapsed = Math.max(0, Math.min(dur, elapsed));
+    const safeElapsed = Math.max(0, elapsed);
+    const effectiveDur = Math.max(dur, safeElapsed);
     return {
       playing: this.state.isPlaying,
-      elapsedSeconds: clampedElapsed,
-      durationSeconds: dur,
-      ratio: Math.max(0, Math.min(1, clampedElapsed / dur))
+      elapsedSeconds: safeElapsed,
+      durationSeconds: effectiveDur,
+      ratio: Math.max(0, Math.min(1, safeElapsed / effectiveDur))
     };
   }
 

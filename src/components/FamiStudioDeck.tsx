@@ -18,9 +18,13 @@ import {
   Pencil,
   Check,
   X,
+  ArrowRightLeft,
+  Plus,
 } from 'lucide-react';
 import FrameOrderMatrix from './FrameOrderMatrix';
 import {
+  DMC_RATES_NTSC,
+  DMC_RATES_PAL,
   FamiStudioBridge,
   FamiStudioStateSnapshot,
   FAMISTUDIO_ENGINE_ID,
@@ -29,6 +33,7 @@ import {
   ALL_FAMISTUDIO_EXPANSIONS,
   FamiStudioExpansion,
   famiStudioSongToAriaPatterns,
+  midiToFamiStudioNote,
 } from '../engines/famistudioParser';
 import { PatternCellData } from '../types';
 import {
@@ -73,11 +78,14 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [editingDpcmIdx, setEditingDpcmIdx] = useState<number | null>(null);
   const [editingDpcmName, setEditingDpcmName] = useState<string>('');
+  const [newMapMidi, setNewMapMidi] = useState<number>(36);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dpcmInputRef = useRef<HTMLInputElement>(null);
   const dpcmSlotInputRef = useRef<HTMLInputElement>(null);
+  const dpcmNoteInputRef = useRef<HTMLInputElement>(null);
   const targetDpcmAddrRef = useRef<number | null>(null);
   const targetProjDpcmIdxRef = useRef<number | null>(null);
+  const targetNoteMidiRef = useRef<number | null>(null);
 
   useEffect(() => {
     const ctx = unlockAudioContextSync();
@@ -180,6 +188,50 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
     }
   };
 
+  const handleImportDpcmForNote = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const midiNote = targetNoteMidiRef.current;
+    e.target.value = '';
+    targetNoteMidiRef.current = null;
+    if (!file || midiNote === null) return;
+    try {
+      const ctx = unlockAudioContextSync();
+      if (ctx) FamiStudioBridge.setHostAudioContext(ctx);
+      const buf = await file.arrayBuffer();
+      const existing = snap.dpcmNoteMap?.[midiNote];
+      const res = await FamiStudioBridge.importAndAssignDpcmToNote(
+        midiNote,
+        buf,
+        file.name,
+        existing?.pitch ?? 15,
+        existing?.loop ?? false
+      );
+      const noteLabel = midiToFamiStudioNote(midiNote);
+      setStatusMsg(`Assigned "${res.name}" (${res.bytes} B) to note ${noteLabel} (MIDI ${midiNote}).`);
+      setTimeout(() => setStatusMsg(null), 4000);
+    } catch (err: any) {
+      setStatusMsg(`Per-note DPCM upload failed: ${err?.message || 'Unsupported file'}`);
+    }
+  };
+
+  const handleConvertNoiseToDpcm = (mode: 'copy' | 'move') => {
+    const res = FamiStudioBridge.convertNoiseToDpcm(mode);
+    const updatedPatterns = famiStudioSongToAriaPatterns(FamiStudioBridge.getProject(), snap.songIndex);
+    onSyncPatterns?.(
+      updatedPatterns,
+      `${project.name} - ${activeSong?.name || 'Song'}`,
+      snap.bpm
+    );
+    if (res.convertedCount > 0) {
+      setStatusMsg(
+        `${mode === 'move' ? 'Moved' : 'Copied'} ${res.convertedCount} Noise note(s) into DPCM channel${res.createdDpcmChannel ? ' (added DPCM track)' : ''}.`
+      );
+    } else {
+      setStatusMsg('No active Noise notes found in current song to place into DPCM.');
+    }
+    setTimeout(() => setStatusMsg(null), 4000);
+  };
+
   const getProjectSlug = () =>
     (project.name || 'famistudio-project').toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'famistudio-project';
 
@@ -280,6 +332,13 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
         type="file"
         accept=".dmc,.bin,.wav,.mp3,.ogg,.flac"
         onChange={(e) => void handleImportDpcmForSlot(e)}
+        className="hidden"
+      />
+      <input
+        ref={dpcmNoteInputRef}
+        type="file"
+        accept=".dmc,.bin,.wav,.mp3,.ogg,.flac"
+        onChange={(e) => void handleImportDpcmForNote(e)}
         className="hidden"
       />
 
@@ -889,6 +948,260 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
               </div>
             </div>
           )}
+          {/* Noise (NSF / 0CC / FTM) -> DPCM & Per-Note DPCM Sample Mapper */}
+          <div className="pt-2 border-t border-zinc-800/70 flex flex-col gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-zinc-400">
+                <ArrowRightLeft size={12} className="text-emerald-400" />
+                <span>Noise (NSF / 0CC / FTM) → DPCM & Per-Note Samples</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleConvertNoiseToDpcm('copy')}
+                  className="px-2 py-1 rounded-md bg-emerald-950/50 hover:bg-emerald-900/60 border border-emerald-500/50 text-emerald-200 text-[10px] font-bold cursor-pointer"
+                  title="Copy Noise channel notes (NSF / 0CC / FTM) into the DPCM channel with per-note samples"
+                >
+                  Copy Noise → DPCM
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleConvertNoiseToDpcm('move')}
+                  className="px-2 py-1 rounded-md bg-cyan-950/50 hover:bg-cyan-900/60 border border-cyan-500/50 text-cyan-200 text-[10px] font-bold cursor-pointer"
+                  title="Move Noise channel notes into the DPCM channel"
+                >
+                  Move Noise → DPCM
+                </button>
+              </div>
+            </div>
+
+            {(snap.nsfActive || snap.sourceFormat === 'nsf' || snap.sourceFormat === 'nsfe') && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-900/70 border border-zinc-800">
+                <span className="text-[10px] text-zinc-300">
+                  Live NSF Noise → DPCM Playback
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => FamiStudioBridge.setNsfNoiseToDpcm(!snap.nsfNoiseToDpcm)}
+                    className={`px-2 py-0.5 rounded border text-[9.5px] font-bold cursor-pointer ${
+                      snap.nsfNoiseToDpcm
+                        ? 'bg-emerald-950/70 border-emerald-500/70 text-emerald-300'
+                        : 'bg-zinc-950 border-zinc-700 text-zinc-400'
+                    }`}
+                  >
+                    {snap.nsfNoiseToDpcm ? 'Routing ON' : 'Routing OFF'}
+                  </button>
+                  {snap.nsfNoiseToDpcm && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        FamiStudioBridge.setNsfNoiseToDpcm(true, !snap.nsfMuteRawNoise)
+                      }
+                      className={`px-2 py-0.5 rounded border text-[9.5px] font-bold cursor-pointer ${
+                        snap.nsfMuteRawNoise
+                          ? 'bg-amber-950/60 border-amber-500/60 text-amber-300'
+                          : 'bg-zinc-950 border-zinc-700 text-zinc-400'
+                      }`}
+                      title="Mute original LFSR Noise audio when triggering DPCM samples live"
+                    >
+                      {snap.nsfMuteRawNoise ? 'Mute Raw Noise' : 'Layer Noise + DPCM'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Add custom note + Clear row */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={newMapMidi}
+                  onChange={(e) => setNewMapMidi(Number(e.target.value))}
+                  className="bg-zinc-950 border border-zinc-700 rounded px-1.5 py-1 text-[10px] text-zinc-200 cursor-pointer"
+                  title="Pick a note to assign a DPCM sample"
+                >
+                  {Array.from({ length: 60 }, (_, i) => 24 + i).map((m) => (
+                    <option key={m} value={m}>
+                      {midiToFamiStudioNote(m)} (MIDI {m})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fallbackSample = project.dpcmSamples[0]?.name;
+                    if (!fallbackSample) {
+                      targetNoteMidiRef.current = newMapMidi;
+                      dpcmNoteInputRef.current?.click();
+                      return;
+                    }
+                    FamiStudioBridge.setDpcmNoteAssignment(newMapMidi, {
+                      sampleName: fallbackSample,
+                      pitch: 15,
+                      loop: false,
+                    });
+                  }}
+                  className="px-2 py-1 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus size={10} />
+                  Add Note
+                </button>
+              </div>
+              {Object.keys(snap.dpcmNoteMap || {}).length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => FamiStudioBridge.clearAllDpcmNoteAssignments()}
+                  className="px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[9.5px] text-zinc-400 hover:text-rose-300 cursor-pointer"
+                >
+                  Clear Map
+                </button>
+              )}
+            </div>
+
+            {(() => {
+              const noteRows = FamiStudioBridge.getSongNoiseAndDpcmNotes(snap.songIndex);
+              const rates = snap.pal ? DMC_RATES_PAL : DMC_RATES_NTSC;
+              if (noteRows.length === 0) {
+                return (
+                  <span className="text-[10px] text-zinc-500">
+                    No Noise or DPCM notes detected in current song yet. Pick a note above and click &quot;Add Note&quot; to assign a DPCM sample.
+                  </span>
+                );
+              }
+              return (
+                <div className="flex flex-col gap-1.5 max-h-[220px] overflow-y-auto pr-0.5">
+                  {noteRows.map((row) => {
+                    const curMapping = row.mapping;
+                    const curSample = curMapping?.sampleName || '';
+                    const curPitch = curMapping?.pitch ?? 15;
+                    const curLoop = Boolean(curMapping?.loop);
+                    return (
+                      <div
+                        key={row.midiNote}
+                        className={`flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border transition ${
+                          curSample
+                            ? 'bg-emerald-950/20 border-emerald-700/50'
+                            : 'bg-zinc-900/60 border-zinc-800'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => FamiStudioBridge.auditionDpcmForNote(row.midiNote)}
+                            className="px-1.5 py-0.5 rounded bg-zinc-950 hover:bg-emerald-950/60 border border-zinc-700 text-emerald-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                            title={`Audition DPCM sample for ${row.label}`}
+                          >
+                            <Play size={9} />
+                            {row.label}
+                          </button>
+                          <span className="text-[9px] text-zinc-500 tabular-nums">
+                            #{row.midiNote}
+                            {row.noiseCount > 0 ? ` · Noise×${row.noiseCount}` : ''}
+                            {row.dpcmCount > 0 ? ` · DPCM×${row.dpcmCount}` : ''}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1 shrink-0">
+                          <select
+                            value={curSample}
+                            onChange={(e) => {
+                              const nextName = e.target.value;
+                              if (!nextName) {
+                                FamiStudioBridge.setDpcmNoteAssignment(row.midiNote, null);
+                              } else {
+                                FamiStudioBridge.setDpcmNoteAssignment(row.midiNote, {
+                                  sampleName: nextName,
+                                  pitch: curPitch,
+                                  loop: curLoop,
+                                });
+                              }
+                            }}
+                            className="bg-zinc-950 border border-zinc-700 rounded px-1.5 py-1 text-[10px] text-zinc-200 max-w-[130px] cursor-pointer"
+                            title={`Assign DPCM sample to ${row.label}`}
+                          >
+                            <option value="">-- Unassigned --</option>
+                            {project.dpcmSamples.map((s, idx) => (
+                              <option key={`${s.name}-${idx}`} value={s.name}>
+                                {s.name}
+                              </option>
+                            ))}
+                          </select>
+
+                          <select
+                            value={curPitch}
+                            disabled={!curSample}
+                            onChange={(e) => {
+                              if (!curSample) return;
+                              FamiStudioBridge.setDpcmNoteAssignment(row.midiNote, {
+                                sampleName: curSample,
+                                pitch: Number(e.target.value),
+                                loop: curLoop,
+                              });
+                            }}
+                            className="bg-zinc-950 border border-zinc-700 rounded px-1 py-1 text-[9.5px] text-zinc-300 tabular-nums disabled:opacity-40 cursor-pointer"
+                            title="NES DMC Playback Rate (0..15)"
+                          >
+                            {rates.map((hz, pIdx) => (
+                              <option key={pIdx} value={pIdx}>
+                                P{pIdx} ({(hz / 1000).toFixed(1)}k)
+                              </option>
+                            ))}
+                          </select>
+
+                          <button
+                            type="button"
+                            disabled={!curSample}
+                            onClick={() => {
+                              if (!curSample) return;
+                              FamiStudioBridge.setDpcmNoteAssignment(row.midiNote, {
+                                sampleName: curSample,
+                                pitch: curPitch,
+                                loop: !curLoop,
+                              });
+                            }}
+                            className={`px-1.5 py-1 rounded border text-[9px] font-bold disabled:opacity-40 cursor-pointer ${
+                              curLoop
+                                ? 'bg-cyan-950/70 border-cyan-500/70 text-cyan-300'
+                                : 'bg-zinc-950 border-zinc-700 text-zinc-500'
+                            }`}
+                            title="Toggle DMC loop flag for this note"
+                          >
+                            Loop
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              targetNoteMidiRef.current = row.midiNote;
+                              dpcmNoteInputRef.current?.click();
+                            }}
+                            className="px-1.5 py-1 rounded bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-emerald-300 text-[9.5px] font-bold cursor-pointer"
+                            title={`Upload .dmc/.wav directly for ${row.label}`}
+                          >
+                            Upload
+                          </button>
+
+                          {curSample && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                FamiStudioBridge.setDpcmNoteAssignment(row.midiNote, null)
+                              }
+                              className="p-1 rounded bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-500 hover:text-rose-300 cursor-pointer"
+                              title={`Remove DPCM mapping for ${row.label}`}
+                            >
+                              <X size={10} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+          </div>
         </section>
       </div>
 

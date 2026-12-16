@@ -493,17 +493,17 @@ class ImpulseTrackerBridgeSingleton {
     tempo: number;
   } {
     let elapsed = this.state.elapsedSeconds;
-    const total = this.state.totalSeconds;
-    let ratio = this.state.ratio;
-    if (this.state.isPlaying && total > 0 && this.lastWorkletStateWallMs > 0) {
+    const baseTotal = this.state.totalSeconds;
+    if (this.state.isPlaying && this.lastWorkletStateWallMs > 0) {
       const dt = Math.max(0, Math.min(0.16, (performance.now() - this.lastWorkletStateWallMs) / 1000));
-      elapsed = Math.min(total, Math.max(0, elapsed + dt * this.currentTempoScale));
-      ratio = Math.max(0, Math.min(1, elapsed / total));
+      elapsed = Math.max(0, elapsed + dt * this.currentTempoScale);
     }
+    const effectiveTotal = Math.max(baseTotal, elapsed);
+    const ratio = effectiveTotal > 0 ? Math.max(0, Math.min(1, elapsed / effectiveTotal)) : this.state.ratio;
     return {
       isPlaying: this.state.isPlaying,
       elapsedSeconds: elapsed,
-      totalSeconds: total,
+      totalSeconds: effectiveTotal,
       ratio,
       orderIdx: this.state.orderIdx,
       rowIdx: this.state.rowIdx,

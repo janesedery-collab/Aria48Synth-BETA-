@@ -83,6 +83,12 @@ export interface FamiStudioDpcmSample {
   overrideName?: string | null;
 }
 
+export interface DpcmNoteMapping {
+  sampleName: string;
+  pitch?: number; // 0..15 DMC rate index
+  loop?: boolean;
+}
+
 export interface FamiStudioNoteEvent {
   time: number;      // Row index within pattern
   value: string;     // e.g. 'C4', 'F#3', 'Stop', 'Release'
@@ -93,6 +99,9 @@ export interface FamiStudioNoteEvent {
   dutyCycle?: number;
   slideTarget?: number;
   finePitch?: number;
+  dpcmSample?: string;
+  dpcmPitch?: number;
+  dpcmLoop?: boolean;
 }
 
 export interface FamiStudioPattern {
@@ -133,6 +142,7 @@ export interface FamiStudioProject {
   numN163Channels: number;
   instruments: FamiStudioInstrument[];
   dpcmSamples: FamiStudioDpcmSample[];
+  dpcmNoteMap?: Record<number, DpcmNoteMapping>;
   songs: FamiStudioSong[];
   sourceFormat: 'fms' | 'txt' | 'ftm' | 'fti' | 'mid' | 'nsf' | 'nsfe' | 'default';
 }
@@ -386,6 +396,7 @@ export function createDefaultFamiStudioProject(name = 'FamiStudio NES Demo'): Fa
       { name: 'NES Kick', data: new Uint8Array([0xaa, 0x55, 0xfe, 0x01, 0xcc, 0x33]), locked: true },
       { name: 'NES Snare', data: new Uint8Array([0x92, 0x49, 0xb6, 0x6d, 0xdb, 0x24]), locked: true },
     ],
+    dpcmNoteMap: {},
     songs: [
       {
         name: 'Pattern Demo',
@@ -415,6 +426,7 @@ export function parseFamiStudioText(text: string, fileName = 'project.txt'): Fam
     numN163Channels: 1,
     instruments: [],
     dpcmSamples: [],
+    dpcmNoteMap: {},
     songs: [],
     sourceFormat: 'txt',
   };
@@ -460,6 +472,21 @@ export function parseFamiStudioText(text: string, fileName = 'project.txt'): Fam
         name: attrs.Name || `Sample ${project.dpcmSamples.length + 1}`,
         data: bytes,
       });
+      continue;
+    }
+
+    if (keyword === 'DPCMNoteMap' && attrs.Note && attrs.Sample) {
+      const midi = /^\d+$/.test(attrs.Note)
+        ? Math.max(0, Math.min(127, Number(attrs.Note)))
+        : parseFamiStudioNoteToMidi(attrs.Note);
+      if (midi >= 0) {
+        if (!project.dpcmNoteMap) project.dpcmNoteMap = {};
+        project.dpcmNoteMap[midi] = {
+          sampleName: attrs.Sample,
+          pitch: attrs.Pitch !== undefined ? Math.max(0, Math.min(15, Number(attrs.Pitch))) : 15,
+          loop: attrs.Loop === 'True' || attrs.Loop === '1',
+        };
+      }
       continue;
     }
 
@@ -553,6 +580,9 @@ export function parseFamiStudioText(text: string, fileName = 'project.txt'): Fam
         dutyCycle: attrs.DutyCycle !== undefined ? Math.max(0, Math.min(3, Number(attrs.DutyCycle))) : undefined,
         slideTarget: attrs.SlideTarget ? parseFamiStudioNoteToMidi(attrs.SlideTarget) : undefined,
         finePitch: attrs.FinePitch !== undefined ? Number(attrs.FinePitch) : undefined,
+        dpcmSample: attrs.DpcmSample,
+        dpcmPitch: attrs.DpcmPitch !== undefined ? Math.max(0, Math.min(15, Number(attrs.DpcmPitch))) : undefined,
+        dpcmLoop: attrs.DpcmLoop === 'True' || attrs.DpcmLoop === '1' ? true : undefined,
       });
       continue;
     }
@@ -706,6 +736,22 @@ export function exportFamiStudioText(project: FamiStudioProject): string {
     out.push(`\tDPCMSample Name="${esc(s.name)}" Data="${hex}"`);
   }
 
+  if (project.dpcmNoteMap) {
+    const mappedNotes = Object.entries(project.dpcmNoteMap).sort((a, b) => Number(a[0]) - Number(b[0]));
+    for (const [midiKey, mapEntry] of mappedNotes) {
+      const midiNum = Number(midiKey);
+      if (!Number.isFinite(midiNum) || !mapEntry?.sampleName) continue;
+      const noteLabel = midiToFamiStudioNote(midiNum);
+      const mapAttrs = [
+        `Note="${noteLabel}"`,
+        `Sample="${esc(mapEntry.sampleName)}"`,
+        mapEntry.pitch !== undefined ? `Pitch="${mapEntry.pitch}"` : '',
+        mapEntry.loop ? `Loop="True"` : '',
+      ].filter(Boolean);
+      out.push(`\tDPCMNoteMap ${mapAttrs.join(' ')}`);
+    }
+  }
+
   for (const inst of project.instruments) {
     const expAttr = inst.expansion && inst.expansion !== '2A03' ? ` Expansion="${inst.expansion}"` : '';
     out.push(`\tInstrument Name="${esc(inst.name)}"${expAttr}`);
@@ -737,6 +783,9 @@ export function exportFamiStudioText(project: FamiStudioProject): string {
             n.instrument ? `Instrument="${esc(n.instrument)}"` : '',
             n.volume !== 15 ? `Volume="${n.volume}"` : '',
             n.dutyCycle !== undefined ? `DutyCycle="${n.dutyCycle}"` : '',
+            n.dpcmSample ? `DpcmSample="${esc(n.dpcmSample)}"` : '',
+            n.dpcmPitch !== undefined ? `DpcmPitch="${n.dpcmPitch}"` : '',
+            n.dpcmLoop ? `DpcmLoop="True"` : '',
           ].filter(Boolean);
           out.push(`\t\t\t\tNote ${nAttrs.join(' ')}`);
         }
@@ -937,42 +986,39 @@ export function parseFamiTrackerTextToFamiStudio(
 }
 
 /**
- * Parses FamiTracker binary (.ftm) into a FamiStudioProject.
+ * Parses FamiTracker binary (.ftm / .0cc) into a FamiStudioProject with full patterns,
+ * frame order matrix, and instrument DPCM note mappings.
  */
 export function parseFamiTrackerBinaryToFamiStudio(
   buffer: ArrayBuffer,
   fileName = 'module.ftm'
 ): FamiStudioProject {
   const ftMod = parseFamiTrackerBinary(buffer, fileName);
-  const project = createDefaultFamiStudioProject(ftMod.title || fileName.replace(/\.ftm$/i, ''));
+  const project = createDefaultFamiStudioProject(ftMod.title || fileName.replace(/\.(ftm|0cc|dnm)$/i, ''));
   project.sourceFormat = 'ftm';
   project.author = ftMod.author || '';
   project.copyright = ftMod.copyright || '';
   project.pal = ftMod.machine === 'PAL';
   project.tempoMode = 'FamiTracker';
+  project.dpcmNoteMap = {};
 
-  const song = project.songs[0];
-  song.bpm = Math.max(40, Math.min(300, ftMod.songs[0]?.tempo || 150));
-  song.patternLength = Math.max(4, Math.min(256, ftMod.songs[0]?.rowsPerPattern || 64));
-
-  const chCount = Math.min(16, Math.max(5, ftMod.channels?.length || 5));
-  const defaultTypes: FamiStudioChannelType[] = [
-    'Square1', 'Square2', 'Triangle', 'Noise', 'DPCM',
-    'VRC6Square1', 'VRC6Square2', 'VRC6Saw',
-    'FDSWave', 'MMC5Square1', 'MMC5Square2',
-    'N163Wave1', 'N163Wave2', 'S5BSquare1', 'S5BSquare2', 'S5BSquare3',
-  ];
-  song.channels = Array.from({ length: chCount }, (_, i) => {
-    const type = defaultTypes[i] || 'Square1';
-    const ch = makeChannel(type);
-    ch.label = ftMod.channels?.[i]?.name || getLabelForChannel(type);
-    return ch;
-  });
+  const expMap: Record<string, FamiStudioExpansion> = {
+    VRC6: 'VRC6',
+    VRC7: 'VRC7',
+    FDS: 'FDS',
+    MMC5: 'MMC5',
+    N163: 'N163',
+    'Sunsoft 5B': 'S5B',
+  };
+  project.expansions = (ftMod.expansions || [])
+    .map((e) => expMap[e])
+    .filter((e): e is FamiStudioExpansion => Boolean(e));
+  project.numN163Channels = Math.max(1, Math.min(8, ftMod.n163Channels || 1));
 
   if (ftMod.instruments && ftMod.instruments.length > 0) {
-    project.instruments = ftMod.instruments.slice(0, 32).map((inst: any, i: number) => ({
+    project.instruments = ftMod.instruments.slice(0, 64).map((inst: any, i: number) => ({
       name: inst?.name || `FT Inst ${i + 1}`,
-      expansion: '2A03',
+      expansion: (expMap[inst?.chip] || '2A03') as FamiStudioExpansion | '2A03',
       dutyCycle: i % 4,
       envelopes: {
         Volume: { type: 'Volume', values: [15, 13, 11, 9, 7, 5], loop: 3, release: -1 },
@@ -980,18 +1026,294 @@ export function parseFamiTrackerBinaryToFamiStudio(
     }));
   }
 
+  const ftSampleIndexToName = new Map<number, string>();
   if (ftMod.dpcmSamples && ftMod.dpcmSamples.length > 0) {
     const lockedDefaults = project.dpcmSamples.filter((s) => s.locked);
-    const importedDpcm: FamiStudioDpcmSample[] = ftMod.dpcmSamples.map((dmc, i) => ({
-      name: dmc.name || `FTM Sample ${i + 1}`,
-      data: new Uint8Array(dmc.data),
-      originalData: new Uint8Array(dmc.data),
-      overrideName: null,
-    }));
+    const importedDpcm: FamiStudioDpcmSample[] = ftMod.dpcmSamples.map((dmc, i) => {
+      const sName = dmc.name || `FTM Sample ${i + 1}`;
+      ftSampleIndexToName.set(typeof dmc.index === 'number' ? dmc.index : i, sName);
+      ftSampleIndexToName.set(i, sName);
+      return {
+        name: sName,
+        data: new Uint8Array(dmc.data),
+        originalData: new Uint8Array(dmc.data),
+        overrideName: null,
+      };
+    });
     project.dpcmSamples = [...lockedDefaults, ...importedDpcm];
   }
 
+  // Extract 2A03 DPCM note-to-sample map from FamiTracker instruments
+  const ftInstByIdx = new Map<number, (typeof ftMod.instruments)[number]>();
+  for (const inst of ftMod.instruments || []) {
+    ftInstByIdx.set(inst.index, inst);
+    if (inst.dpcmMap) {
+      inst.dpcmMap.forEach((entry, keyIdx) => {
+        if (entry && entry.sampleIndex >= 0) {
+          const sampleName = ftSampleIndexToName.get(entry.sampleIndex);
+          if (sampleName) {
+            const midiNote = Math.max(0, Math.min(127, keyIdx + 12));
+            if (!project.dpcmNoteMap![midiNote]) {
+              project.dpcmNoteMap![midiNote] = {
+                sampleName,
+                pitch: entry.pitch & 0x0f,
+                loop: Boolean(entry.loop),
+              };
+            }
+          }
+        }
+      });
+    }
+  }
+
+  const chCount = Math.min(24, Math.max(5, ftMod.channels?.length || 5));
+  const defaultTypes: FamiStudioChannelType[] = [
+    'Square1', 'Square2', 'Triangle', 'Noise', 'DPCM',
+    'VRC6Square1', 'VRC6Square2', 'VRC6Saw',
+    'FDSWave', 'MMC5Square1', 'MMC5Square2',
+    'N163Wave1', 'N163Wave2', 'N163Wave3', 'N163Wave4',
+    'S5BSquare1', 'S5BSquare2', 'S5BSquare3',
+  ];
+
+  const ftToChannelType = (chIdx: number): FamiStudioChannelType => {
+    const desc = ftMod.channels?.[chIdx];
+    if (!desc) return defaultTypes[chIdx] || 'Square1';
+    if (desc.chip === '2A03') {
+      if (desc.subChannel === 0) return 'Square1';
+      if (desc.subChannel === 1) return 'Square2';
+      if (desc.subChannel === 2) return 'Triangle';
+      if (desc.subChannel === 3) return 'Noise';
+      if (desc.subChannel === 4) return 'DPCM';
+    }
+    if (desc.chip === 'VRC6') {
+      return desc.subChannel === 0 ? 'VRC6Square1' : desc.subChannel === 1 ? 'VRC6Square2' : 'VRC6Saw';
+    }
+    if (desc.chip === 'VRC7') return `VRC7FM${Math.min(6, desc.subChannel + 1)}` as FamiStudioChannelType;
+    if (desc.chip === 'FDS') return 'FDSWave';
+    if (desc.chip === 'MMC5') return desc.subChannel === 0 ? 'MMC5Square1' : 'MMC5Square2';
+    if (desc.chip === 'N163') return `N163Wave${Math.min(4, desc.subChannel + 1)}` as FamiStudioChannelType;
+    if (desc.chip === 'Sunsoft 5B') return `S5BSquare${Math.min(3, desc.subChannel + 1)}` as FamiStudioChannelType;
+    return defaultTypes[chIdx] || 'Square1';
+  };
+
+  if (ftMod.songs && ftMod.songs.length > 0) {
+    project.songs = ftMod.songs.map((ftSong, sIdx) => {
+      const patLen = Math.max(4, Math.min(256, ftSong.rowsPerPattern || 64));
+      const frameCount = Math.max(1, Math.min(256, ftSong.framesCount || ftSong.frameList?.length || 1));
+      const speed = Math.max(1, ftSong.speed || 6);
+      const tempo = Math.max(40, Math.min(300, ftSong.tempo || 150));
+
+      const channels: FamiStudioChannel[] = Array.from({ length: chCount }, (_, cIdx) => {
+        const type = ftToChannelType(cIdx);
+        const ch = makeChannel(type);
+        ch.label = ftMod.channels?.[cIdx]?.name || getLabelForChannel(type);
+
+        // Track pattern IDs referenced by frames
+        const referencedPatIds = new Set<number>();
+        for (let fIdx = 0; fIdx < frameCount; fIdx++) {
+          const patId = ftSong.frameList?.[fIdx]?.[cIdx] ?? 0;
+          referencedPatIds.add(patId);
+          const patName = `Pat_${patId.toString(16).toUpperCase().padStart(2, '0')}`;
+          ch.order.push({ time: fIdx, pattern: patName });
+        }
+
+        // Convert every pattern present in this song for channel cIdx
+        for (const [key, cells] of Object.entries(ftSong.patterns || {})) {
+          const [chStr, patStr] = key.split(':');
+          if (Number(chStr) !== cIdx) continue;
+          const patId = Number(patStr) || 0;
+          const patName = `Pat_${patId.toString(16).toUpperCase().padStart(2, '0')}`;
+          const notes: FamiStudioNoteEvent[] = [];
+
+          for (const cell of cells) {
+            if (!cell || cell.row < 0 || cell.row >= patLen) continue;
+            if (cell.note === 97 || cell.note === 98) {
+              notes.push({
+                time: cell.row,
+                value: cell.note === 98 ? 'Release' : 'Stop',
+                midiNote: cell.note === 98 ? -2 : -1,
+                duration: 1,
+                volume: 15,
+              });
+              continue;
+            }
+            if (cell.note >= 1 && cell.note <= 96) {
+              const midiNote = Math.max(0, Math.min(127, cell.note + 11));
+              const ftInst = cell.instrument >= 0 ? ftInstByIdx.get(cell.instrument) : undefined;
+              const fallbackInst = cell.instrument >= 0 ? project.instruments[cell.instrument]?.name : undefined;
+              const ev: FamiStudioNoteEvent = {
+                time: cell.row,
+                value: midiToFamiStudioNote(midiNote),
+                midiNote,
+                duration: 2,
+                instrument: ftInst?.name || fallbackInst,
+                volume: cell.volume >= 0 ? Math.max(0, Math.min(15, cell.volume)) : 15,
+              };
+              if (type === 'DPCM') {
+                const mapFromInst = ftInst?.dpcmMap?.[cell.note - 1];
+                if (mapFromInst && mapFromInst.sampleIndex >= 0) {
+                  ev.dpcmSample = ftSampleIndexToName.get(mapFromInst.sampleIndex);
+                  ev.dpcmPitch = mapFromInst.pitch & 0x0f;
+                  ev.dpcmLoop = Boolean(mapFromInst.loop);
+                } else if (project.dpcmNoteMap?.[midiNote]) {
+                  ev.dpcmSample = project.dpcmNoteMap[midiNote].sampleName;
+                  ev.dpcmPitch = project.dpcmNoteMap[midiNote].pitch;
+                  ev.dpcmLoop = project.dpcmNoteMap[midiNote].loop;
+                }
+              }
+              notes.push(ev);
+            }
+          }
+
+          notes.sort((a, b) => a.time - b.time);
+          ch.patterns[patName] = { name: patName, notes };
+        }
+
+        // Ensure every referenced frame pattern exists
+        referencedPatIds.forEach((patId) => {
+          const patName = `Pat_${patId.toString(16).toUpperCase().padStart(2, '0')}`;
+          if (!ch.patterns[patName]) {
+            ch.patterns[patName] = { name: patName, notes: [] };
+          }
+        });
+
+        return ch;
+      });
+
+      return {
+        name: ftSong.name || `Song ${sIdx + 1}`,
+        length: frameCount,
+        loopPoint: 0,
+        patternLength: patLen,
+        beatLength: 4,
+        noteLength: speed,
+        bpm: tempo,
+        channels,
+      };
+    });
+  }
+
   return project;
+}
+
+/**
+ * Copies or moves notes from the Noise channel (NSF / 0CC / FTM / FamiStudio) into the DPCM channel,
+ * attaching each note's assigned DPCM sample, pitch rate, and loop flag.
+ */
+export function convertSongNoiseToDpcm(
+  project: FamiStudioProject,
+  songIndex = 0,
+  options: {
+    mode?: 'copy' | 'move';
+    defaultSampleName?: string;
+    preserveExisting?: boolean;
+  } = {}
+): { convertedCount: number; createdDpcmChannel: boolean } {
+  const song = project.songs[songIndex] || project.songs[0];
+  if (!song) return { convertedCount: 0, createdDpcmChannel: false };
+
+  const mode = options.mode || 'copy';
+  const preserveExisting = options.preserveExisting ?? true;
+  const noiseCh = song.channels.find((c) => c.type === 'Noise');
+  if (!noiseCh) return { convertedCount: 0, createdDpcmChannel: false };
+
+  let dpcmCh = song.channels.find((c) => c.type === 'DPCM');
+  let createdDpcmChannel = false;
+  if (!dpcmCh) {
+    dpcmCh = makeChannel('DPCM');
+    const noiseIdx = song.channels.indexOf(noiseCh);
+    song.channels.splice(noiseIdx + 1, 0, dpcmCh);
+    createdDpcmChannel = true;
+  }
+
+  const fallbackSample =
+    options.defaultSampleName ||
+    project.dpcmSamples[0]?.name ||
+    undefined;
+
+  // Ensure DPCM channel has an order slot for every bar present in Noise or song
+  const totalBars = Math.max(song.length || 1, noiseCh.order.length || 1);
+  if (dpcmCh.order.length === 0) {
+    for (let bar = 0; bar < totalBars; bar++) {
+      const nOrd = noiseCh.order.find((o) => o.time === bar) || noiseCh.order[bar];
+      const patName = nOrd ? `DPCM_${nOrd.pattern}` : `DPCM_Pat_${bar.toString(16).toUpperCase().padStart(2, '0')}`;
+      dpcmCh.order.push({ time: bar, pattern: patName });
+      if (!dpcmCh.patterns[patName]) {
+        dpcmCh.patterns[patName] = { name: patName, notes: [] };
+      }
+    }
+  }
+
+  let convertedCount = 0;
+  const processedPairs = new Set<string>();
+
+  for (let bar = 0; bar < totalBars; bar++) {
+    const nOrd = noiseCh.order.find((o) => o.time === bar) || noiseCh.order[bar];
+    if (!nOrd) continue;
+    const nPat = noiseCh.patterns[nOrd.pattern];
+    if (!nPat || nPat.notes.length === 0) continue;
+
+    let dOrd = dpcmCh.order.find((o) => o.time === bar);
+    if (!dOrd) {
+      dOrd = { time: bar, pattern: `DPCM_${nOrd.pattern}` };
+      dpcmCh.order.push(dOrd);
+    }
+    if (!dpcmCh.patterns[dOrd.pattern]) {
+      dpcmCh.patterns[dOrd.pattern] = { name: dOrd.pattern, notes: [] };
+    }
+    const dPat = dpcmCh.patterns[dOrd.pattern];
+    const pairKey = `${nOrd.pattern}->${dOrd.pattern}`;
+    if (processedPairs.has(pairKey)) continue;
+    processedPairs.add(pairKey);
+
+    const existingByTime = new Map<number, FamiStudioNoteEvent>();
+    for (const existing of dPat.notes) {
+      existingByTime.set(existing.time, existing);
+    }
+
+    const remainingNoiseNotes: FamiStudioNoteEvent[] = [];
+    for (const nEv of nPat.notes) {
+      if (nEv.midiNote < 0) {
+        if (!existingByTime.has(nEv.time)) {
+          dPat.notes.push({ ...nEv });
+        }
+        if (mode === 'copy') remainingNoiseNotes.push(nEv);
+        continue;
+      }
+
+      const mapped = project.dpcmNoteMap?.[nEv.midiNote];
+      const nextDpcmEv: FamiStudioNoteEvent = {
+        ...nEv,
+        instrument: undefined,
+        volume: 15,
+        dpcmSample: mapped?.sampleName || nEv.dpcmSample || fallbackSample,
+        dpcmPitch: mapped?.pitch ?? nEv.dpcmPitch ?? 15,
+        dpcmLoop: mapped?.loop ?? nEv.dpcmLoop ?? false,
+      };
+
+      const prev = existingByTime.get(nEv.time);
+      if (!prev || !preserveExisting) {
+        if (prev) {
+          const idx = dPat.notes.indexOf(prev);
+          if (idx >= 0) dPat.notes.splice(idx, 1);
+        }
+        dPat.notes.push(nextDpcmEv);
+        existingByTime.set(nEv.time, nextDpcmEv);
+        convertedCount++;
+      }
+
+      if (mode === 'copy') {
+        remainingNoiseNotes.push(nEv);
+      }
+    }
+
+    dPat.notes.sort((a, b) => a.time - b.time);
+    if (mode === 'move') {
+      nPat.notes = remainingNoiseNotes;
+    }
+  }
+
+  return { convertedCount, createdDpcmChannel };
 }
 
 /**

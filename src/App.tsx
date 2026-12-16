@@ -13,16 +13,121 @@ import TrackerEditor from './components/TrackerEditor';
 import { EngineChoiceModalHost, requestModuleEngineChoice } from './components/EngineChoiceModal';
 import { ArchivePickerModalHost, resolveArchiveIntake } from './components/ArchivePickerModal';
 
-const ChipConfigurator = React.lazy(() => import('./components/ChipConfigurator'));
-const TinySynthConfigurator = React.lazy(() => import('./components/TinySynthConfigurator'));
-const FurnaceControlDeck = React.lazy(() => import('./components/FurnaceControlDeck'));
-const FamiStudioDeck = React.lazy(() => import('./components/FamiStudioDeck'));
-const MixerEQ = React.lazy(() => import('./components/MixerEQ'));
-const FileConverterUI = React.lazy(() => import('./components/FileConverterUI'));
-const HardwareConnectionScript = React.lazy(() => import('./components/HardwareConnectionScript'));
-const ChiptuneRevolutionsHub = React.lazy(() => import('./components/ChiptuneRevolutionsHub'));
-const ShareApkModal = React.lazy(() => import('./components/ShareApkModal'));
-const PianoView = React.lazy(() => import('./components/PianoView'));
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return React.lazy(async () => {
+    try {
+      const mod = await factory();
+      try {
+        sessionStorage.removeItem('aria48_chunk_retry_v1');
+      } catch {}
+      return mod;
+    } catch (err) {
+      try {
+        if ('serviceWorker' in navigator) {
+          const regs = await navigator.serviceWorker.getRegistrations();
+          await Promise.all(regs.map((r) => r.unregister().catch(() => false)));
+        }
+        if (typeof caches !== 'undefined') {
+          const keys = await caches.keys();
+          await Promise.all(keys.map((k) => caches.delete(k).catch(() => false)));
+        }
+      } catch {}
+
+      try {
+        const guardKey = 'aria48_chunk_retry_v1';
+        if (!sessionStorage.getItem(guardKey)) {
+          sessionStorage.setItem(guardKey, '1');
+          return await factory();
+        }
+      } catch {}
+      throw err;
+    }
+  });
+}
+
+class TabErrorBoundary extends React.Component<
+  { resetKey: string; onReturnToTracker?: () => void; children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  declare state: { hasError: boolean; message: string };
+  declare props: { resetKey: string; onReturnToTracker?: () => void; children: React.ReactNode };
+  declare setState: (next: { hasError: boolean; message: string }) => void;
+
+  constructor(props: { resetKey: string; onReturnToTracker?: () => void; children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Unexpected view error' };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false, message: '' });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="max-w-lg mx-auto my-12 bg-zinc-900/90 border border-red-800/60 rounded-xl p-6 text-zinc-200 flex flex-col gap-3 font-mono">
+          <div className="flex items-center gap-2 text-red-400 font-bold text-sm">
+            <AlertTriangle size={18} />
+            <span>View Failed to Load</span>
+          </div>
+          <p className="text-xs text-zinc-400 font-sans break-words">
+            {this.state.message}
+          </p>
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, message: '' })}
+              className="px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold cursor-pointer"
+            >
+              Retry View
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (typeof window !== 'undefined') window.location.reload();
+              }}
+              className="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-bold cursor-pointer"
+            >
+              Reload App
+            </button>
+            {this.props.onReturnToTracker && (
+              <button
+                type="button"
+                onClick={() => {
+                  this.setState({ hasError: false, message: '' });
+                  this.props.onReturnToTracker?.();
+                }}
+                className="px-3.5 py-2 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 text-xs font-bold cursor-pointer"
+              >
+                Back to Tracker
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const ChipConfigurator = lazyWithRetry(() => import('./components/ChipConfigurator'));
+const TinySynthConfigurator = lazyWithRetry(() => import('./components/TinySynthConfigurator'));
+const FurnaceControlDeck = lazyWithRetry(() => import('./components/FurnaceControlDeck'));
+const FamiStudioDeck = lazyWithRetry(() => import('./components/FamiStudioDeck'));
+const MixerEQ = lazyWithRetry(() => import('./components/MixerEQ'));
+const FileConverterUI = lazyWithRetry(() => import('./components/FileConverterUI'));
+const HardwareConnectionScript = lazyWithRetry(() => import('./components/HardwareConnectionScript'));
+const ChiptuneRevolutionsHub = lazyWithRetry(() => import('./components/ChiptuneRevolutionsHub'));
+const ShareApkModal = lazyWithRetry(() => import('./components/ShareApkModal'));
+const PianoView = lazyWithRetry(() => import('./components/PianoView'));
 import { 
   playNote, 
   stopChannelSound,
@@ -1094,8 +1199,8 @@ export default function App() {
           if (prog.isPlaying) {
             furWasActiveRef.current = true;
           }
-          if (prog.totalSeconds > 0) {
-            setFurnaceLiveTotalSec(prog.totalSeconds);
+          if (prog.totalSeconds > 0 || prog.elapsedSeconds > 0) {
+            setFurnaceLiveTotalSec(Math.max(prog.totalSeconds, prog.elapsedSeconds));
           }
           pendingSeekRatioRef.current = prog.ratio;
           setLiveElapsedSec(prog.elapsedSeconds);
@@ -1835,30 +1940,31 @@ export default function App() {
         trackTitle={trackTitle}
         loadedAudioBuffer={loadedAudioBuffer}
         actualTotalSeconds={(() => {
+          const liveCur = liveElapsedSec ?? 0;
           if (loadedSidBuffer) {
-            return Math.max(1, sidRuntime.durationSeconds || 135);
+            return Math.max(1, sidRuntime.durationSeconds || 135, liveCur);
           }
           if (loadedSunVoxBuffer) {
-            return Math.max(1, sunvoxRuntime.durationSeconds || 180);
+            return Math.max(1, sunvoxRuntime.durationSeconds || 180, liveCur);
           }
           if (loadedFurBuffer || loadedFtmDiverted) {
-            if (furnaceLiveTotalSec && furnaceLiveTotalSec > 0) return furnaceLiveTotalSec;
+            if (furnaceLiveTotalSec && furnaceLiveTotalSec > 0) return Math.max(furnaceLiveTotalSec, liveCur);
           }
           const rate = Math.max(0.25, Math.min(4.0, bpm / (baseSongBpm || 125)));
           if (loadedItBuffer) {
             const itTotal = itLiveTotalSec || ImpulseTrackerBridge.getState().totalSeconds;
-            if (itTotal && itTotal > 0) return itTotal / rate;
+            if (itTotal && itTotal > 0) return Math.max(itTotal / rate, liveCur);
           }
           if (loadedFamiStudioBuffer) {
-            return FamiStudioBridge.getPlaybackProgress().totalSeconds;
+            return Math.max(FamiStudioBridge.getPlaybackProgress().totalSeconds, liveCur);
           }
           if (loadedAudioBuffer) {
-            return loadedAudioBuffer.duration / rate;
+            return Math.max(loadedAudioBuffer.duration / rate, liveCur);
           }
           if (loadedMidiBuffer) {
-            if (midiLiveTotalSec && midiLiveTotalSec > 0) return midiLiveTotalSec;
+            if (midiLiveTotalSec && midiLiveTotalSec > 0) return Math.max(midiLiveTotalSec, liveCur);
             const parsedDur = parseDurationStringSec(trackDuration);
-            if (parsedDur) return parsedDur / rate;
+            if (parsedDur) return Math.max(parsedDur / rate, liveCur);
           }
           return null;
         })()}
@@ -2117,99 +2223,101 @@ export default function App() {
                   }}
                 />
               )}
-              <Suspense
-                fallback={
-                  <div className="flex items-center justify-center py-16 gap-2 text-xs text-zinc-400">
-                    <RefreshCw size={14} className="animate-spin text-cyan-400" />
-                    <span>Loading view...</span>
-                  </div>
-                }
-              >
-                {activeTab === 'piano' && (
-                  <PianoView
-                    isPlaying={isPlaying}
-                    setIsPlaying={setIsPlaying}
-                    playMode={playMode}
-                    setPlayMode={handleSetPlayMode}
-                    bpm={bpm}
-                    baseSongBpm={baseSongBpm}
-                    songPatterns={songPatterns}
-                    currentPatternIndex={currentPatternIndex}
-                    activeRow={activeRow}
-                    channels={channels}
-                    setChannels={setChannels}
-                    trackTitle={trackTitle}
-                    trackChipType={trackChipType}
-                    loadedMidiBuffer={loadedMidiBuffer}
-                    loadedMidiFileName={loadedMidiFileName}
-                    loadedFurBuffer={loadedFurBuffer}
-                    loadedFtmDiverted={loadedFtmDiverted}
-                    loadedItBuffer={loadedItBuffer}
-                    loadedSidBuffer={loadedSidBuffer}
-                    loadedSidFileName={loadedSidFileName}
-                    loadedSunVoxBuffer={loadedSunVoxBuffer}
-                    loadedSunVoxFileName={loadedSunVoxFileName}
-                    liveElapsedSec={liveElapsedSec ?? 0}
-                    seekRatio={pendingSeekRatioRef.current}
-                  />
-                )}
-                {activeTab === 'chips' && (
-                  <ChipConfigurator 
-                    channels={channels} 
-                    setChannels={setChannels} 
-                    hardwareConnected={hardwareConnected} 
-                  />
-                )}
-                {activeTab === 'tinysynth' && (
-                  <TinySynthConfigurator channels={channels} />
-                )}
-                {activeTab === 'furnace' && (
-                  <FurnaceControlDeck />
-                )}
-                {activeTab === 'famistudio' && (
-                  <FamiStudioDeck
-                    onSyncPatterns={(syncedPatterns, _title, nextBpm) => {
-                      const keys = Object.keys(syncedPatterns).sort();
-                      const list = keys.map((k) => syncedPatterns[k]);
-                      if (list.length > 0) {
-                        setSongPatterns(list);
-                        setCurrentPatternIndex(0);
-                        setPatterns(list[0]);
-                      }
-                      if (nextBpm > 0) {
-                        setBpm(nextBpm);
-                        setBaseSongBpm(nextBpm);
-                      }
-                    }}
-                  />
-                )}
-                {activeTab === 'mixer' && (
-                  <MixerEQ 
-                    channels={channels} 
-                    setChannels={setChannels}
-                    isPlaying={isPlaying} 
-                    driveMode={driveMode} 
-                    channelPitches={channelPitches}
-                    bpm={bpm}
-                    oscConfig={oscConfig}
-                    setOscConfig={handleSetOscConfig}
-                  />
-                )}
-                {activeTab === 'convert' && (
-                  <FileConverterUI 
-                    onImportSequence={handleImportMasterSequence} 
-                  />
-                )}
-                {activeTab === 'hardware' && (
-                  <HardwareConnectionScript 
-                    hardwareConnected={hardwareConnected} 
-                    setHardwareConnected={setHardwareConnected} 
-                  />
-                )}
-                {activeTab === 'community' && (
-                  <ChiptuneRevolutionsHub />
-                )}
-              </Suspense>
+              <TabErrorBoundary resetKey={activeTab} onReturnToTracker={() => setActiveTab('tracker')}>
+                <Suspense
+                  fallback={
+                    <div className="flex items-center justify-center py-16 gap-2 text-xs text-zinc-400">
+                      <RefreshCw size={14} className="animate-spin text-cyan-400" />
+                      <span>Loading view...</span>
+                    </div>
+                  }
+                >
+                  {activeTab === 'piano' && (
+                    <PianoView
+                      isPlaying={isPlaying}
+                      setIsPlaying={setIsPlaying}
+                      playMode={playMode}
+                      setPlayMode={handleSetPlayMode}
+                      bpm={bpm}
+                      baseSongBpm={baseSongBpm}
+                      songPatterns={songPatterns}
+                      currentPatternIndex={currentPatternIndex}
+                      activeRow={activeRow}
+                      channels={channels}
+                      setChannels={setChannels}
+                      trackTitle={trackTitle}
+                      trackChipType={trackChipType}
+                      loadedMidiBuffer={loadedMidiBuffer}
+                      loadedMidiFileName={loadedMidiFileName}
+                      loadedFurBuffer={loadedFurBuffer}
+                      loadedFtmDiverted={loadedFtmDiverted}
+                      loadedItBuffer={loadedItBuffer}
+                      loadedSidBuffer={loadedSidBuffer}
+                      loadedSidFileName={loadedSidFileName}
+                      loadedSunVoxBuffer={loadedSunVoxBuffer}
+                      loadedSunVoxFileName={loadedSunVoxFileName}
+                      liveElapsedSec={liveElapsedSec ?? 0}
+                      seekRatio={pendingSeekRatioRef.current}
+                    />
+                  )}
+                  {activeTab === 'chips' && (
+                    <ChipConfigurator 
+                      channels={channels} 
+                      setChannels={setChannels} 
+                      hardwareConnected={hardwareConnected} 
+                    />
+                  )}
+                  {activeTab === 'tinysynth' && (
+                    <TinySynthConfigurator channels={channels} />
+                  )}
+                  {activeTab === 'furnace' && (
+                    <FurnaceControlDeck />
+                  )}
+                  {activeTab === 'famistudio' && (
+                    <FamiStudioDeck
+                      onSyncPatterns={(syncedPatterns, _title, nextBpm) => {
+                        const keys = Object.keys(syncedPatterns).sort();
+                        const list = keys.map((k) => syncedPatterns[k]);
+                        if (list.length > 0) {
+                          setSongPatterns(list);
+                          setCurrentPatternIndex(0);
+                          setPatterns(list[0]);
+                        }
+                        if (nextBpm > 0) {
+                          setBpm(nextBpm);
+                          setBaseSongBpm(nextBpm);
+                        }
+                      }}
+                    />
+                  )}
+                  {activeTab === 'mixer' && (
+                    <MixerEQ 
+                      channels={channels} 
+                      setChannels={setChannels}
+                      isPlaying={isPlaying} 
+                      driveMode={driveMode} 
+                      channelPitches={channelPitches}
+                      bpm={bpm}
+                      oscConfig={oscConfig}
+                      setOscConfig={handleSetOscConfig}
+                    />
+                  )}
+                  {activeTab === 'convert' && (
+                    <FileConverterUI 
+                      onImportSequence={handleImportMasterSequence} 
+                    />
+                  )}
+                  {activeTab === 'hardware' && (
+                    <HardwareConnectionScript 
+                      hardwareConnected={hardwareConnected} 
+                      setHardwareConnected={setHardwareConnected} 
+                    />
+                  )}
+                  {activeTab === 'community' && (
+                    <ChiptuneRevolutionsHub />
+                  )}
+                </Suspense>
+              </TabErrorBoundary>
             </>
           )}
         </main>
@@ -2217,13 +2325,15 @@ export default function App() {
 
       {/* ANDROID APK & SHARE MODAL */}
       {isShareApkOpen && (
-        <Suspense fallback={null}>
-          <ShareApkModal
-            isOpen={isShareApkOpen}
-            onClose={() => setIsShareApkOpen(false)}
-            trackTitle={trackTitle}
-          />
-        </Suspense>
+        <TabErrorBoundary resetKey="share-modal">
+          <Suspense fallback={null}>
+            <ShareApkModal
+              isOpen={isShareApkOpen}
+              onClose={() => setIsShareApkOpen(false)}
+              trackTitle={trackTitle}
+            />
+          </Suspense>
+        </TabErrorBoundary>
       )}
 
       {/* PACKAGED EXE/APK AUTOMATIC OTA UPDATE TOAST */}

@@ -63,13 +63,13 @@ export default function TimeBar({
   const [speakSubtitles, setSpeakSubtitles] = useState(false);
 
   const totalPatterns = Math.max(1, songPatterns.length);
-  const rowsPerPattern = 64;
+  const rowsPerPattern = Math.max(1, songPatterns[currentPatternIndex]?.length || songPatterns[0]?.length || 64);
   const totalRows = totalPatterns * rowsPerPattern;
-  const currentRowGlobal = Math.max(0, Math.min(totalRows - 1, currentPatternIndex * rowsPerPattern + Math.min(63, activeRow)));
+  const currentRowGlobal = Math.max(0, Math.min(totalRows - 1, currentPatternIndex * rowsPerPattern + Math.min(rowsPerPattern - 1, activeRow)));
 
   // Calculate timestamps in seconds (favoring actual audio/MIDI/SID duration scaled by live BPM)
   const secondsPerRow = 60 / Math.max(30, bpm) / 4;
-  const totalSeconds =
+  const estimatedTotalSeconds =
     actualTotalSeconds && actualTotalSeconds > 0
       ? actualTotalSeconds
       : loadedAudioBuffer
@@ -77,8 +77,11 @@ export default function TimeBar({
         : totalRows * secondsPerRow;
   const hasRealElapsed = actualElapsedSeconds !== undefined && actualElapsedSeconds !== null;
   const elapsedSeconds = hasRealElapsed
-    ? Math.max(0, Math.min(totalSeconds, actualElapsedSeconds))
-    : (totalRows > 1 ? currentRowGlobal / (totalRows - 1) : 0) * totalSeconds;
+    ? Math.max(0, actualElapsedSeconds)
+    : (totalRows > 1 ? currentRowGlobal / (totalRows - 1) : 0) * estimatedTotalSeconds;
+  const totalSeconds = hasRealElapsed
+    ? Math.max(estimatedTotalSeconds, elapsedSeconds)
+    : estimatedTotalSeconds;
   const progressRatio = hasRealElapsed && totalSeconds > 0
     ? Math.max(0, Math.min(1, elapsedSeconds / totalSeconds))
     : (totalRows > 1 ? currentRowGlobal / (totalRows - 1) : 0);
@@ -386,7 +389,13 @@ export default function TimeBar({
             <Clock size={12} className="text-indigo-400" />
             <span className="text-zinc-200">{formatTime(elapsedSeconds)}</span>
             <span className="text-zinc-600">/</span>
-            <span className="text-zinc-400">{actualTotalSeconds ? formatTime(totalSeconds) : (trackDuration || formatTime(totalSeconds))}</span>
+            <span className="text-zinc-400">
+              {elapsedSeconds > estimatedTotalSeconds
+                ? formatTime(totalSeconds)
+                : actualTotalSeconds
+                  ? formatTime(totalSeconds)
+                  : (trackDuration || formatTime(totalSeconds))}
+            </span>
           </div>
 
           <div className="w-[1px] h-3 bg-zinc-800" />
@@ -410,7 +419,7 @@ export default function TimeBar({
               {activeRow.toString().padStart(2, '0')}
             </span>
             <span className="text-zinc-600">/</span>
-            <span className="text-zinc-500">63</span>
+            <span className="text-zinc-500">{(rowsPerPattern - 1).toString().padStart(2, '0')}</span>
           </div>
 
           <div className="w-[1px] h-3 bg-zinc-800 hidden sm:block" />

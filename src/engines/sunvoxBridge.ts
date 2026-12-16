@@ -1805,19 +1805,21 @@ class SunVoxBridgeController {
       if (typeof sv_get_current_line === 'function') {
         const raw = sv_get_current_line(0);
         if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
-          line = Math.min(totalLines, raw);
+          line = raw;
         }
       }
     }
 
     const elapsedSeconds = this.getElapsedSecondsForLine(line);
-    const ratio = Math.max(0, Math.min(1, line / totalLines));
+    const effectiveDur = Math.max(dur, elapsedSeconds);
+    const effectiveLines = Math.max(totalLines, line);
+    const ratio = Math.max(0, Math.min(1, line / effectiveLines));
     return {
       playing: this.state.isPlaying,
       currentLine: line,
-      totalLines,
+      totalLines: effectiveLines,
       elapsedSeconds,
-      durationSeconds: dur,
+      durationSeconds: effectiveDur,
       ratio,
     };
   }

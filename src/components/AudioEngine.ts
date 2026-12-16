@@ -1730,9 +1730,10 @@ export function getMidiPlaybackProgress(targetBpm?: number, baseSongBpm?: number
   }
 
   const st = getMidiPlayStatus();
-  const maxTick = Math.max(1, st.maxTick || midiMaxTickCache || 1);
-  const curTick = Math.max(0, Math.min(maxTick, st.curTick || 0));
-  let ratio = Math.max(0, Math.min(1, curTick / maxTick));
+  const baseMaxTick = Math.max(1, st.maxTick || midiMaxTickCache || 1);
+  const rawCurTick = Math.max(0, st.curTick || 0);
+  const effectiveMaxTick = Math.max(baseMaxTick, rawCurTick);
+  let ratio = Math.max(0, Math.min(1, rawCurTick / effectiveMaxTick));
 
   const synth = tinySynthInstance;
   const baseBpm = Math.max(30, (synth as any)?.__ariaBaseBpm || baseSongBpm || 120);
@@ -1740,20 +1741,23 @@ export function getMidiPlaybackProgress(targetBpm?: number, baseSongBpm?: number
   const rate = Math.max(0.25, Math.min(4.0, curTargetBpm / baseBpm));
 
   const baseTotal = midiBaseDurationSecCache > 0 ? midiBaseDurationSecCache : 60;
-  const totalSeconds = Math.max(0.5, baseTotal / rate);
+  const estTotalSeconds = Math.max(0.5, baseTotal / rate);
+  let totalSeconds = estTotalSeconds * (effectiveMaxTick / baseMaxTick);
 
   // If TinySynth's tick counter hasn't advanced or is unavailable while playing, fall back to wall-clock progress
   if (isMidiPlayingInternal && midiFallbackStartMs > 0 && ratio <= 0.0001) {
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const wallElapsed = Math.max(0, (nowMs - midiFallbackStartMs) / 1000);
-    ratio = Math.max(0, Math.min(1, midiFallbackStartRatio + wallElapsed / totalSeconds));
+    const estElapsed = midiFallbackStartRatio * estTotalSeconds + wallElapsed;
+    totalSeconds = Math.max(estTotalSeconds, estElapsed);
+    ratio = Math.max(0, Math.min(1, estElapsed / totalSeconds));
   }
 
   const elapsedSeconds = ratio * totalSeconds;
   return {
     play: st.play,
-    curTick: st.curTick > 0 ? curTick : Math.round(ratio * maxTick),
-    maxTick,
+    curTick: st.curTick > 0 ? rawCurTick : Math.round(ratio * effectiveMaxTick),
+    maxTick: effectiveMaxTick,
     ratio,
     elapsedSeconds,
     totalSeconds
@@ -2409,12 +2413,13 @@ export function getDirectAudioProgress(): {
   }
   const duration = Math.max(0.001, directAudioBufferRef.duration);
   const elapsed = Math.max(0, audioCtx.currentTime - directAudioStartCtxTime) * directAudioPlaybackRate;
-  const cur = Math.max(0, Math.min(duration, directAudioOffsetSec + elapsed));
+  const cur = Math.max(0, directAudioOffsetSec + elapsed);
+  const effectiveDuration = Math.max(duration, cur);
   return {
     playing: true,
     currentTime: cur,
-    duration,
-    ratio: Math.max(0, Math.min(1, cur / duration))
+    duration: effectiveDuration,
+    ratio: Math.max(0, Math.min(1, cur / effectiveDuration))
   };
 }
 

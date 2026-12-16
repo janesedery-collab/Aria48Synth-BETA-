@@ -9,6 +9,7 @@ import { Channel } from '../types';
 import { MasterAudioRouter } from './MasterAudioRouter';
 import { NsfPlayer, NsfDpcmSlotInfo, parseNsfHeader } from './nsfPlayer';
 import {
+  DpcmNoteMapping,
   FamiStudioChannel,
   FamiStudioChannelType,
   FamiStudioExpansion,
@@ -16,12 +17,14 @@ import {
   FamiStudioProject,
   FamiStudioSong,
   buildExpansionChannels,
+  convertSongNoiseToDpcm,
   createDefaultFamiStudioProject,
   exportFamiStudioText,
   exportFamiStudioNsf,
   exportFamiStudioVgm,
   exportFamiToneMusicAsm,
   exportFamiToneSfxAsm,
+  midiToFamiStudioNote,
   parseFamiStudioBinary,
   parseFamiStudioText,
   parseFamiTrackerTextToFamiStudio,
@@ -36,6 +39,16 @@ import {
 
 export const FAMISTUDIO_ENGINE_ID = 'famistudio-nes-engine';
 
+export const DMC_RATES_NTSC = [
+  4182, 4710, 5264, 5593, 6258, 7046, 7919, 8363,
+  9420, 11186, 12604, 13983, 16885, 21307, 24858, 33144,
+] as const;
+
+export const DMC_RATES_PAL = [
+  4177, 4697, 5261, 5579, 6024, 7045, 7917, 8397,
+  9447, 11234, 12596, 14090, 17319, 21315, 25191, 33252,
+] as const;
+
 export interface FamiStudioChannelNoteState {
   channelIndex: number;
   type: FamiStudioChannelType;
@@ -43,6 +56,14 @@ export interface FamiStudioChannelNoteState {
   midiNote: number;
   active: boolean;
   muted: boolean;
+}
+
+export interface SongNoiseDpcmNoteInfo {
+  midiNote: number;
+  label: string;
+  noiseCount: number;
+  dpcmCount: number;
+  mapping: DpcmNoteMapping | null;
 }
 
 export interface FamiStudioStateSnapshot {
@@ -68,6 +89,9 @@ export interface FamiStudioStateSnapshot {
   activeNotes: number[];
   nsfActive: boolean;
   nsfDpcmSlots: NsfDpcmSlotInfo[];
+  nsfNoiseToDpcm: boolean;
+  nsfMuteRawNoise: boolean;
+  dpcmNoteMap: Record<number, DpcmNoteMapping>;
 }
 
 function midiToHz(midi: number): number {
@@ -77,6 +101,7 @@ function midiToHz(midi: number): number {
 const DPCM_COOKIE_PREFIX = 'aria48_dpcm_';
 const DPCM_COOKIE_COUNT_KEY = 'aria48_dpcm_count';
 const DPCM_LS_FALLBACK_KEY = 'aria48_dpcm_library_v1';
+const DPCM_NOTE_MAP_LS_KEY = 'aria48_dpcm_note_map_v1';
 const DPCM_COOKIE_CHUNK_SIZE = 2800;
 
 interface StoredDpcmEntry {
@@ -202,6 +227,41 @@ function loadDpcmLibraryFromCookies(): Array<{ name: string; data: Uint8Array }>
   }
 }
 
+function loadDpcmNoteMapFromStorage(): Record<number, DpcmNoteMapping> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(DPCM_NOTE_MAP_LS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const clean: Record<number, DpcmNoteMapping> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const midi = Number(k);
+      const val = v as DpcmNoteMapping;
+      if (Number.isFinite(midi) && midi >= 0 && midi <= 127 && val && typeof val.sampleName === 'string') {
+        clean[midi] = {
+          sampleName: val.sampleName,
+          pitch: typeof val.pitch === 'number' ? Math.max(0, Math.min(15, val.pitch)) : 15,
+          loop: Boolean(val.loop),
+        };
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function saveDpcmNoteMapToStorage(map: Record<number, DpcmNoteMapping>) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(DPCM_NOTE_MAP_LS_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 class FamiStudioBridgeEngine {
   public readonly engineId = FAMISTUDIO_ENGINE_ID;
   private ctx: AudioContext | null = null;
@@ -221,12 +281,18 @@ class FamiStudioBridgeEngine {
   private nsfPlayer = new NsfPlayer();
   private nsfRawBuffer: ArrayBuffer | null = null;
   private nsfPollTimer: ReturnType<typeof setInterval> | null = null;
+  private nsfNoiseToDpcm = false;
+  private nsfMuteRawNoise = true;
   private savedUserDpcm: Array<{ name: string; data: Uint8Array }> = [];
+  private savedUserNoteMap: Record<number, DpcmNoteMapping> = {};
   private listeners = new Set<(snap: FamiStudioStateSnapshot) => void>();
 
   constructor() {
     this.savedUserDpcm = loadDpcmLibraryFromCookies();
+    this.savedUserNoteMap = loadDpcmNoteMapFromStorage();
     this.mergeSavedUserDpcmIntoProject();
+    this.mergeSavedUserNoteMapIntoProject();
+    this.syncNsfNoiseToDpcmConfig();
   }
 
   private mergeSavedUserDpcmIntoProject() {
@@ -240,6 +306,16 @@ class FamiStudioBridgeEngine {
     }
   }
 
+  private mergeSavedUserNoteMapIntoProject() {
+    if (!this.project.dpcmNoteMap) this.project.dpcmNoteMap = {};
+    for (const [k, mapping] of Object.entries(this.savedUserNoteMap)) {
+      const midi = Number(k);
+      if (!this.project.dpcmNoteMap[midi]) {
+        this.project.dpcmNoteMap[midi] = { ...mapping };
+      }
+    }
+  }
+
   private persistUserDpcm() {
     // Save all non-locked, non-module-original samples so user imports/renames survive reloads
     const userSamples = this.project.dpcmSamples
@@ -247,6 +323,36 @@ class FamiStudioBridgeEngine {
       .map((s) => ({ name: s.name, data: new Uint8Array(s.data) }));
     this.savedUserDpcm = userSamples;
     saveDpcmLibraryToCookies(userSamples);
+  }
+
+  private syncNsfNoiseToDpcmConfig() {
+    this.nsfPlayer.setNoiseToDpcmConfig({
+      enabled: this.nsfNoiseToDpcm,
+      muteRawNoise: this.nsfMuteRawNoise,
+      resolver: (midiNote: number) => {
+        const mapped = this.project.dpcmNoteMap?.[midiNote];
+        if (mapped) {
+          const sample = this.project.dpcmSamples.find((s) => s.name === mapped.sampleName);
+          if (sample && sample.data && sample.data.byteLength > 0) {
+            return {
+              data: sample.data,
+              pitch: mapped.pitch ?? 15,
+              loop: Boolean(mapped.loop),
+            };
+          }
+        }
+        // Smart default: map higher Noise pitches to snare and lower pitches to kick when unmapped
+        const fallback =
+          (midiNote >= 43
+            ? this.project.dpcmSamples.find((s) => s.name.toLowerCase().includes('snare'))
+            : this.project.dpcmSamples.find((s) => s.name.toLowerCase().includes('kick'))) ||
+          this.project.dpcmSamples[0];
+        if (fallback && fallback.data && fallback.data.byteLength > 0) {
+          return { data: fallback.data, pitch: fallback.pitch ?? 15, loop: false };
+        }
+        return null;
+      },
+    });
   }
 
   private notify() {
@@ -375,6 +481,9 @@ class FamiStudioBridgeEngine {
       activeNotes: [...this.activeNotesByCh],
       nsfActive: this.nsfPlayer.isActive(),
       nsfDpcmSlots: this.nsfPlayer.getDpcmSlots(),
+      nsfNoiseToDpcm: this.nsfNoiseToDpcm,
+      nsfMuteRawNoise: this.nsfMuteRawNoise,
+      dpcmNoteMap: { ...(this.project.dpcmNoteMap || {}) },
     };
   }
 
@@ -394,6 +503,8 @@ class FamiStudioBridgeEngine {
     this.nsfRawBuffer = null;
     this.project = project;
     this.mergeSavedUserDpcmIntoProject();
+    this.mergeSavedUserNoteMapIntoProject();
+    this.syncNsfNoiseToDpcmConfig();
     this.songIndex = 0;
     this.baseBpm = Math.max(40, project.songs[0]?.bpm || 140);
     this.isLoaded = true;
@@ -578,11 +689,13 @@ class FamiStudioBridgeEngine {
     const patLen = Math.max(1, song?.patternLength || 32);
     const totalRows = this.getTotalRows();
     const rowsPerSec = (bpm / 60) * beatLen;
-    const totalSeconds = Math.max(1, totalRows / Math.max(0.1, rowsPerSec));
+    const estimatedTotal = Math.max(1, totalRows / Math.max(0.1, rowsPerSec));
     const elapsedSeconds = this.nsfPlayer.isActive()
-      ? this.nsfPlayer.getState().elapsedSec
-      : this.currentRow / Math.max(0.1, rowsPerSec);
-    const ratio = totalSeconds > 0 ? Math.max(0, Math.min(1, (elapsedSeconds % totalSeconds) / totalSeconds)) : 0;
+      ? Math.max(0, this.nsfPlayer.getState().elapsedSec)
+      : Math.max(0, this.currentRow / Math.max(0.1, rowsPerSec));
+    // Remove hard duration clamp: if song continues past estimated duration, let timeline expand seamlessly
+    const totalSeconds = Math.max(estimatedTotal, elapsedSeconds);
+    const ratio = totalSeconds > 0 ? Math.max(0, Math.min(1, elapsedSeconds / totalSeconds)) : 0;
     const rowGlobal = this.nsfPlayer.isActive()
       ? Math.floor(elapsedSeconds * rowsPerSec) % totalRows
       : this.currentRow % totalRows;
@@ -717,7 +830,18 @@ class FamiStudioBridgeEngine {
     const ch = this.getActiveSong()?.channels[channelIndex];
     const chType: FamiStudioChannelType = ch?.type || 'Square1';
     const inst = this.project.instruments[instIndex];
-    this.triggerVoice(chType, midiNote, 14, durationSec, (ch?.volume ?? 100) / 100, inst);
+    const mapped = chType === 'DPCM' ? this.project.dpcmNoteMap?.[midiNote] : undefined;
+    this.triggerVoice(
+      chType,
+      midiNote,
+      14,
+      durationSec,
+      (ch?.volume ?? 100) / 100,
+      inst,
+      mapped
+        ? { sampleName: mapped.sampleName, pitch: mapped.pitch, loop: mapped.loop }
+        : undefined
+    );
   }
 
   public async importDpcmSample(buffer: ArrayBuffer, fileName: string): Promise<{ name: string; bytes: number }> {
@@ -785,6 +909,21 @@ class FamiStudioBridgeEngine {
       return s;
     });
 
+    // Update any per-note mappings referencing the old sample name
+    if (this.project.dpcmNoteMap) {
+      let changedMap = false;
+      for (const [k, m] of Object.entries(this.project.dpcmNoteMap)) {
+        if (m.sampleName === oldName) {
+          this.project.dpcmNoteMap[Number(k)] = { ...m, sampleName: cleanName };
+          changedMap = true;
+        }
+      }
+      if (changedMap) {
+        this.savedUserNoteMap = { ...this.project.dpcmNoteMap };
+        saveDpcmNoteMapToStorage(this.savedUserNoteMap);
+      }
+    }
+
     // Keep any active NSF override mapped under the renamed label
     for (const slot of this.nsfPlayer.getDpcmSlots()) {
       if (slot.overrideName === oldName) {
@@ -793,6 +932,7 @@ class FamiStudioBridgeEngine {
     }
 
     this.persistUserDpcm();
+    this.syncNsfNoiseToDpcmConfig();
     this.notify();
     return true;
   }
@@ -896,32 +1036,203 @@ class FamiStudioBridgeEngine {
     this.notify();
   }
 
-  public auditionDpcmSample(sampleIndex = 0) {
+  private playDpcmBytes(
+    data: Uint8Array,
+    rateIdx = 15,
+    loop = false,
+    gainLevel = 0.65,
+    maxDurSec = 1.6
+  ) {
+    if (!this.ctx || !this.masterGain || !data || data.byteLength === 0) return;
+    const rates = this.project.pal ? DMC_RATES_PAL : DMC_RATES_NTSC;
+    const clampedRateIdx = Math.max(0, Math.min(15, Math.round(rateIdx)));
+    const dpcmRate = rates[clampedRateIdx] || 33144;
+    const numSamples = Math.max(8, data.byteLength * 8);
+    const audioBuf = this.ctx.createBuffer(1, numSamples, dpcmRate);
+    const out = audioBuf.getChannelData(0);
+    let level = 64;
+    for (let i = 0; i < numSamples; i++) {
+      const bit = (data[i >> 3] >> (i & 7)) & 1;
+      level = bit ? Math.min(127, level + 2) : Math.max(0, level - 2);
+      out[i] = ((level / 63.5) - 1) * 0.72;
+    }
+    const src = this.ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.loop = Boolean(loop);
+    const g = this.ctx.createGain();
+    const now = this.ctx.currentTime;
+    g.gain.setValueAtTime(Math.max(0.02, Math.min(1.2, gainLevel)), now);
+    src.connect(g);
+    g.connect(this.masterGain);
+    src.start(now);
+    if (loop) {
+      src.stop(now + Math.max(0.12, maxDurSec));
+    }
+  }
+
+  public auditionDpcmSample(sampleIndex = 0, rateIdx = 15, loop = false) {
     if (!this.ctx || !this.masterGain) return;
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume().catch(() => {});
     }
     const sample = this.project.dpcmSamples[sampleIndex];
     if (sample && sample.data && sample.data.byteLength > 1) {
-      // Decode and play real 1-bit NES DPCM bitstream
-      const dpcmRate = 33144;
-      const numSamples = sample.data.byteLength * 8;
-      const audioBuf = this.ctx.createBuffer(1, numSamples, dpcmRate);
-      const out = audioBuf.getChannelData(0);
-      let level = 64;
-      for (let i = 0; i < numSamples; i++) {
-        const bit = (sample.data[i >> 3] >> (i & 7)) & 1;
-        level = bit ? Math.min(127, level + 2) : Math.max(0, level - 2);
-        out[i] = ((level / 63.5) - 1) * 0.65;
-      }
-      const src = this.ctx.createBufferSource();
-      src.buffer = audioBuf;
-      src.connect(this.masterGain);
-      src.start();
+      this.playDpcmBytes(sample.data, rateIdx, loop, 0.7, 0.9);
       return;
     }
     const isSnare = (sample?.name || '').toLowerCase().includes('snare');
     this.triggerVoice('DPCM', isSnare ? 38 : 36, 15, 0.22, 0.9);
+  }
+
+  public auditionDpcmForNote(midiNote: number) {
+    if (!this.ctx || !this.masterGain) return;
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+    const mapped = this.project.dpcmNoteMap?.[midiNote];
+    if (mapped) {
+      const sample = this.project.dpcmSamples.find((s) => s.name === mapped.sampleName);
+      if (sample && sample.data && sample.data.byteLength > 1) {
+        this.playDpcmBytes(sample.data, mapped.pitch ?? 15, Boolean(mapped.loop), 0.75, 0.85);
+        return;
+      }
+    }
+    this.triggerVoice('DPCM', midiNote, 15, 0.25, 0.95);
+  }
+
+  public setDpcmNoteAssignment(midiNote: number, mapping: DpcmNoteMapping | null) {
+    if (midiNote < 0 || midiNote > 127) return;
+    if (!this.project.dpcmNoteMap) this.project.dpcmNoteMap = {};
+    if (!mapping || !mapping.sampleName) {
+      delete this.project.dpcmNoteMap[midiNote];
+      delete this.savedUserNoteMap[midiNote];
+    } else {
+      const normalized: DpcmNoteMapping = {
+        sampleName: mapping.sampleName,
+        pitch: mapping.pitch !== undefined ? Math.max(0, Math.min(15, Math.round(mapping.pitch))) : 15,
+        loop: Boolean(mapping.loop),
+      };
+      this.project.dpcmNoteMap[midiNote] = normalized;
+      this.savedUserNoteMap[midiNote] = normalized;
+    }
+
+    // Keep DPCM channel notes matching this midiNote synchronized with latest assignment
+    const song = this.getActiveSong();
+    const dpcmCh = song?.channels.find((c) => c.type === 'DPCM');
+    if (dpcmCh) {
+      const assigned = this.project.dpcmNoteMap[midiNote];
+      for (const pat of Object.values(dpcmCh.patterns)) {
+        for (const ev of pat.notes) {
+          if (ev.midiNote === midiNote) {
+            if (assigned) {
+              ev.dpcmSample = assigned.sampleName;
+              ev.dpcmPitch = assigned.pitch;
+              ev.dpcmLoop = assigned.loop;
+            } else {
+              ev.dpcmSample = undefined;
+              ev.dpcmPitch = undefined;
+              ev.dpcmLoop = undefined;
+            }
+          }
+        }
+      }
+    }
+
+    saveDpcmNoteMapToStorage(this.savedUserNoteMap);
+    this.syncNsfNoiseToDpcmConfig();
+    this.notify();
+  }
+
+  public async importAndAssignDpcmToNote(
+    midiNote: number,
+    buffer: ArrayBuffer,
+    fileName: string,
+    pitch = 15,
+    loop = false
+  ): Promise<{ name: string; bytes: number }> {
+    const res = await this.importDpcmSample(buffer, fileName);
+    this.setDpcmNoteAssignment(midiNote, {
+      sampleName: res.name,
+      pitch,
+      loop,
+    });
+    return res;
+  }
+
+  public clearAllDpcmNoteAssignments() {
+    this.project.dpcmNoteMap = {};
+    this.savedUserNoteMap = {};
+    saveDpcmNoteMapToStorage({});
+    this.syncNsfNoiseToDpcmConfig();
+    this.notify();
+  }
+
+  public getSongNoiseAndDpcmNotes(songIdx = this.songIndex): SongNoiseDpcmNoteInfo[] {
+    const song = this.project.songs[songIdx] || this.getActiveSong();
+    const counts = new Map<number, { noiseCount: number; dpcmCount: number }>();
+    const bump = (midi: number, field: 'noiseCount' | 'dpcmCount') => {
+      if (midi < 0 || midi > 127) return;
+      const cur = counts.get(midi) || { noiseCount: 0, dpcmCount: 0 };
+      cur[field]++;
+      counts.set(midi, cur);
+    };
+
+    if (song) {
+      for (const ch of song.channels) {
+        if (ch.type !== 'Noise' && ch.type !== 'DPCM') continue;
+        const field = ch.type === 'Noise' ? 'noiseCount' : 'dpcmCount';
+        for (const pat of Object.values(ch.patterns)) {
+          for (const ev of pat.notes) {
+            bump(ev.midiNote, field);
+          }
+        }
+      }
+    }
+
+    if (this.project.dpcmNoteMap) {
+      for (const k of Object.keys(this.project.dpcmNoteMap)) {
+        const midi = Number(k);
+        if (Number.isFinite(midi) && midi >= 0 && midi <= 127 && !counts.has(midi)) {
+          counts.set(midi, { noiseCount: 0, dpcmCount: 0 });
+        }
+      }
+    }
+
+    return Array.from(counts.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([midiNote, c]) => ({
+        midiNote,
+        label: midiToFamiStudioNote(midiNote),
+        noiseCount: c.noiseCount,
+        dpcmCount: c.dpcmCount,
+        mapping: this.project.dpcmNoteMap?.[midiNote] || null,
+      }));
+  }
+
+  public convertNoiseToDpcm(
+    mode: 'copy' | 'move' = 'copy',
+    defaultSampleName?: string
+  ): { convertedCount: number; createdDpcmChannel: boolean } {
+    const res = convertSongNoiseToDpcm(this.project, this.songIndex, {
+      mode,
+      defaultSampleName,
+      preserveExisting: false,
+    });
+    if (res.createdDpcmChannel) {
+      this.activeNotesByCh = new Array(this.getActiveSong()?.channels.length || 5).fill(-1);
+    }
+    this.syncNsfNoiseToDpcmConfig();
+    this.notify();
+    return res;
+  }
+
+  public setNsfNoiseToDpcm(enabled: boolean, muteRawNoise?: boolean) {
+    this.nsfNoiseToDpcm = Boolean(enabled);
+    if (muteRawNoise !== undefined) {
+      this.nsfMuteRawNoise = Boolean(muteRawNoise);
+    }
+    this.syncNsfNoiseToDpcmConfig();
+    this.notify();
   }
 
   private triggerVoice(
@@ -930,7 +1241,8 @@ class FamiStudioBridgeEngine {
     vol15: number,
     durSec: number,
     chVolNorm = 1,
-    inst?: FamiStudioInstrument
+    inst?: FamiStudioInstrument,
+    dpcmMeta?: { sampleName?: string; pitch?: number; loop?: boolean }
   ) {
     const ctx = this.ctx;
     const out = this.masterGain;
@@ -958,7 +1270,25 @@ class FamiStudioBridgeEngine {
     }
 
     if (type === 'DPCM') {
-      // Punchy 7-bit NES DPCM kick/snare synthesizer
+      const noteMapEntry = this.project.dpcmNoteMap?.[midiNote];
+      const desiredName = dpcmMeta?.sampleName || noteMapEntry?.sampleName;
+      const matchedSample =
+        (desiredName
+          ? this.project.dpcmSamples.find((s) => s.name === desiredName)
+          : undefined) ||
+        (midiNote >= 43
+          ? this.project.dpcmSamples.find((s) => s.name.toLowerCase().includes('snare'))
+          : this.project.dpcmSamples.find((s) => s.name.toLowerCase().includes('kick'))) ||
+        this.project.dpcmSamples[0];
+
+      if (matchedSample && matchedSample.data && matchedSample.data.byteLength > 1) {
+        const rateIdx = dpcmMeta?.pitch ?? noteMapEntry?.pitch ?? matchedSample.pitch ?? 15;
+        const shouldLoop = dpcmMeta?.loop ?? noteMapEntry?.loop ?? false;
+        this.playDpcmBytes(matchedSample.data, rateIdx, shouldLoop, Math.max(0.15, chVolNorm * 0.72), safeDur);
+        return;
+      }
+
+      // Fallback punchy 7-bit NES DPCM kick/snare synthesizer when sample has <= 1 byte
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = midiNote >= 38 ? 'triangle' : 'sine';
@@ -1043,7 +1373,11 @@ class FamiStudioBridgeEngine {
           ? this.project.instruments.find((i) => i.name === ev.instrument)
           : undefined;
         const durSec = Math.max(0.07, ev.duration * rowSec * 0.92);
-        this.triggerVoice(ch.type, ev.midiNote, ev.volume, durSec, ch.volume / 100, inst);
+        this.triggerVoice(ch.type, ev.midiNote, ev.volume, durSec, ch.volume / 100, inst, {
+          sampleName: ev.dpcmSample,
+          pitch: ev.dpcmPitch,
+          loop: ev.dpcmLoop,
+        });
       }
     });
 
@@ -1137,7 +1471,9 @@ class FamiStudioBridgeEngine {
       const bpm = Math.max(40, song?.bpm || 140);
       const beatLen = Math.max(1, song?.beatLength || 4);
       const rowsPerSec = (bpm / 60) * beatLen;
-      const totalSeconds = Math.max(1, total / Math.max(0.1, rowsPerSec));
+      const estimatedTotal = Math.max(1, total / Math.max(0.1, rowsPerSec));
+      const curElapsed = Math.max(0, this.nsfPlayer.getState().elapsedSec);
+      const totalSeconds = Math.max(estimatedTotal, curElapsed);
       this.nsfPlayer.seekSeconds(clamped * totalSeconds);
       const st = this.nsfPlayer.getState();
       this.activeNotesByCh = (song?.channels || []).map((ch, idx) => {
