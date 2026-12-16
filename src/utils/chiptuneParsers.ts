@@ -362,8 +362,9 @@ export async function parseChiptuneFileAsync(
   if (isFamiStudioRoute) {
     try {
       const fsProject = await FamiStudioBridge.loadFromBuffer(arrayBuffer.slice(0), fileName);
-      const firstSong = fsProject.songs[0];
-      const patMap = famiStudioSongToAriaPatterns(fsProject, 0);
+      const activeSongIdx = Math.max(0, Math.min(fsProject.songs.length - 1, FamiStudioBridge.getState().songIndex || 0));
+      const firstSong = fsProject.songs[activeSongIdx] || fsProject.songs[0];
+      const patMap = famiStudioSongToAriaPatterns(fsProject, activeSongIdx);
       const patArrays = Object.values(patMap);
       result.title = fsProject.name || result.title;
       result.bpm = firstSong?.bpm || 140;

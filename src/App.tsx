@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { Suspense, useState, useEffect, useRef, useMemo } from 'react';
 import { 
   Play, Square, Settings, Cpu, AlertTriangle, 
   Download, Upload, Music, Radio, Monitor, Cable, Activity,
@@ -10,18 +10,19 @@ import { INITIAL_PATTERNS } from './initialPatterns';
 import Header from './components/Header';
 import TimeBar from './components/TimeBar';
 import TrackerEditor from './components/TrackerEditor';
-import ChipConfigurator from './components/ChipConfigurator';
-import TinySynthConfigurator from './components/TinySynthConfigurator';
-import FurnaceControlDeck from './components/FurnaceControlDeck';
-import FamiStudioDeck from './components/FamiStudioDeck';
-import MixerEQ from './components/MixerEQ';
-import FileConverterUI from './components/FileConverterUI';
-import HardwareConnectionScript from './components/HardwareConnectionScript';
-import ChiptuneRevolutionsHub from './components/ChiptuneRevolutionsHub';
-import ShareApkModal from './components/ShareApkModal';
-import PianoView from './components/PianoView';
 import { EngineChoiceModalHost, requestModuleEngineChoice } from './components/EngineChoiceModal';
 import { ArchivePickerModalHost, resolveArchiveIntake } from './components/ArchivePickerModal';
+
+const ChipConfigurator = React.lazy(() => import('./components/ChipConfigurator'));
+const TinySynthConfigurator = React.lazy(() => import('./components/TinySynthConfigurator'));
+const FurnaceControlDeck = React.lazy(() => import('./components/FurnaceControlDeck'));
+const FamiStudioDeck = React.lazy(() => import('./components/FamiStudioDeck'));
+const MixerEQ = React.lazy(() => import('./components/MixerEQ'));
+const FileConverterUI = React.lazy(() => import('./components/FileConverterUI'));
+const HardwareConnectionScript = React.lazy(() => import('./components/HardwareConnectionScript'));
+const ChiptuneRevolutionsHub = React.lazy(() => import('./components/ChiptuneRevolutionsHub'));
+const ShareApkModal = React.lazy(() => import('./components/ShareApkModal'));
+const PianoView = React.lazy(() => import('./components/PianoView'));
 import { 
   playNote, 
   stopChannelSound,
@@ -2116,101 +2117,114 @@ export default function App() {
                   }}
                 />
               )}
-              {activeTab === 'piano' && (
-                <PianoView
-                  isPlaying={isPlaying}
-                  setIsPlaying={setIsPlaying}
-                  playMode={playMode}
-                  setPlayMode={handleSetPlayMode}
-                  bpm={bpm}
-                  baseSongBpm={baseSongBpm}
-                  songPatterns={songPatterns}
-                  currentPatternIndex={currentPatternIndex}
-                  activeRow={activeRow}
-                  channels={channels}
-                  setChannels={setChannels}
-                  trackTitle={trackTitle}
-                  trackChipType={trackChipType}
-                  loadedMidiBuffer={loadedMidiBuffer}
-                  loadedMidiFileName={loadedMidiFileName}
-                  loadedFurBuffer={loadedFurBuffer}
-                  loadedFtmDiverted={loadedFtmDiverted}
-                  loadedItBuffer={loadedItBuffer}
-                  loadedSidBuffer={loadedSidBuffer}
-                  loadedSidFileName={loadedSidFileName}
-                  loadedSunVoxBuffer={loadedSunVoxBuffer}
-                  loadedSunVoxFileName={loadedSunVoxFileName}
-                  liveElapsedSec={liveElapsedSec ?? 0}
-                  seekRatio={pendingSeekRatioRef.current}
-                />
-              )}
-              {activeTab === 'chips' && (
-                <ChipConfigurator 
-                  channels={channels} 
-                  setChannels={setChannels} 
-                  hardwareConnected={hardwareConnected} 
-                />
-              )}
-              {activeTab === 'tinysynth' && (
-                <TinySynthConfigurator channels={channels} />
-              )}
-              {activeTab === 'furnace' && (
-                <FurnaceControlDeck />
-              )}
-              {activeTab === 'famistudio' && (
-                <FamiStudioDeck
-                  onSyncPatterns={(syncedPatterns, _title, nextBpm) => {
-                    const keys = Object.keys(syncedPatterns).sort();
-                    const list = keys.map((k) => syncedPatterns[k]);
-                    if (list.length > 0) {
-                      setSongPatterns(list);
-                      setCurrentPatternIndex(0);
-                      setPatterns(list[0]);
-                    }
-                    if (nextBpm > 0) {
-                      setBpm(nextBpm);
-                      setBaseSongBpm(nextBpm);
-                    }
-                  }}
-                />
-              )}
-              {activeTab === 'mixer' && (
-                <MixerEQ 
-                  channels={channels} 
-                  setChannels={setChannels}
-                  isPlaying={isPlaying} 
-                  driveMode={driveMode} 
-                  channelPitches={channelPitches}
-                  bpm={bpm}
-                  oscConfig={oscConfig}
-                  setOscConfig={handleSetOscConfig}
-                />
-              )}
-              {activeTab === 'convert' && (
-                <FileConverterUI 
-                  onImportSequence={handleImportMasterSequence} 
-                />
-              )}
-              {activeTab === 'hardware' && (
-                <HardwareConnectionScript 
-                  hardwareConnected={hardwareConnected} 
-                  setHardwareConnected={setHardwareConnected} 
-                />
-              )}
-              {activeTab === 'community' && (
-                <ChiptuneRevolutionsHub />
-              )}
+              <Suspense
+                fallback={
+                  <div className="flex items-center justify-center py-16 gap-2 text-xs text-zinc-400">
+                    <RefreshCw size={14} className="animate-spin text-cyan-400" />
+                    <span>Loading view...</span>
+                  </div>
+                }
+              >
+                {activeTab === 'piano' && (
+                  <PianoView
+                    isPlaying={isPlaying}
+                    setIsPlaying={setIsPlaying}
+                    playMode={playMode}
+                    setPlayMode={handleSetPlayMode}
+                    bpm={bpm}
+                    baseSongBpm={baseSongBpm}
+                    songPatterns={songPatterns}
+                    currentPatternIndex={currentPatternIndex}
+                    activeRow={activeRow}
+                    channels={channels}
+                    setChannels={setChannels}
+                    trackTitle={trackTitle}
+                    trackChipType={trackChipType}
+                    loadedMidiBuffer={loadedMidiBuffer}
+                    loadedMidiFileName={loadedMidiFileName}
+                    loadedFurBuffer={loadedFurBuffer}
+                    loadedFtmDiverted={loadedFtmDiverted}
+                    loadedItBuffer={loadedItBuffer}
+                    loadedSidBuffer={loadedSidBuffer}
+                    loadedSidFileName={loadedSidFileName}
+                    loadedSunVoxBuffer={loadedSunVoxBuffer}
+                    loadedSunVoxFileName={loadedSunVoxFileName}
+                    liveElapsedSec={liveElapsedSec ?? 0}
+                    seekRatio={pendingSeekRatioRef.current}
+                  />
+                )}
+                {activeTab === 'chips' && (
+                  <ChipConfigurator 
+                    channels={channels} 
+                    setChannels={setChannels} 
+                    hardwareConnected={hardwareConnected} 
+                  />
+                )}
+                {activeTab === 'tinysynth' && (
+                  <TinySynthConfigurator channels={channels} />
+                )}
+                {activeTab === 'furnace' && (
+                  <FurnaceControlDeck />
+                )}
+                {activeTab === 'famistudio' && (
+                  <FamiStudioDeck
+                    onSyncPatterns={(syncedPatterns, _title, nextBpm) => {
+                      const keys = Object.keys(syncedPatterns).sort();
+                      const list = keys.map((k) => syncedPatterns[k]);
+                      if (list.length > 0) {
+                        setSongPatterns(list);
+                        setCurrentPatternIndex(0);
+                        setPatterns(list[0]);
+                      }
+                      if (nextBpm > 0) {
+                        setBpm(nextBpm);
+                        setBaseSongBpm(nextBpm);
+                      }
+                    }}
+                  />
+                )}
+                {activeTab === 'mixer' && (
+                  <MixerEQ 
+                    channels={channels} 
+                    setChannels={setChannels}
+                    isPlaying={isPlaying} 
+                    driveMode={driveMode} 
+                    channelPitches={channelPitches}
+                    bpm={bpm}
+                    oscConfig={oscConfig}
+                    setOscConfig={handleSetOscConfig}
+                  />
+                )}
+                {activeTab === 'convert' && (
+                  <FileConverterUI 
+                    onImportSequence={handleImportMasterSequence} 
+                  />
+                )}
+                {activeTab === 'hardware' && (
+                  <HardwareConnectionScript 
+                    hardwareConnected={hardwareConnected} 
+                    setHardwareConnected={setHardwareConnected} 
+                  />
+                )}
+                {activeTab === 'community' && (
+                  <ChiptuneRevolutionsHub />
+                )}
+              </Suspense>
             </>
           )}
         </main>
       </div>
 
       {/* ANDROID APK & SHARE MODAL */}
-      <ShareApkModal
-        isOpen={isShareApkOpen}
-        onClose={() => setIsShareApkOpen(false)}
-        trackTitle={trackTitle}
-      />
+      {isShareApkOpen && (
+        <Suspense fallback={null}>
+          <ShareApkModal
+            isOpen={isShareApkOpen}
+            onClose={() => setIsShareApkOpen(false)}
+            trackTitle={trackTitle}
+          />
+        </Suspense>
+      )}
 
       {/* PACKAGED EXE/APK AUTOMATIC OTA UPDATE TOAST */}
       {packageUpdate.isPackaged &&

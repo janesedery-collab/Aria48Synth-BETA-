@@ -122,8 +122,9 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
       if (ctx) FamiStudioBridge.setHostAudioContext(ctx);
       const buf = await file.arrayBuffer();
       const loaded = await FamiStudioBridge.loadFromBuffer(buf, file.name);
-      const patterns = famiStudioSongToAriaPatterns(loaded, 0);
-      const firstSong = loaded.songs[0];
+      const activeIdx = Math.max(0, Math.min(loaded.songs.length - 1, FamiStudioBridge.getState().songIndex || 0));
+      const patterns = famiStudioSongToAriaPatterns(loaded, activeIdx);
+      const firstSong = loaded.songs[activeIdx] || loaded.songs[0];
       if (onSyncPatterns && firstSong) {
         onSyncPatterns(patterns, loaded.name, firstSong.bpm);
       }
@@ -410,7 +411,16 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
               <span className="text-[10px] uppercase tracking-wider text-zinc-400">Active Song</span>
               <select
                 value={snap.songIndex}
-                onChange={(e) => FamiStudioBridge.setSongIndex(Number(e.target.value))}
+                onChange={(e) => {
+                  const nextIdx = Number(e.target.value);
+                  FamiStudioBridge.setSongIndex(nextIdx);
+                  const nextProj = FamiStudioBridge.getProject();
+                  const nextSong = nextProj.songs[nextIdx];
+                  if (onSyncPatterns && nextSong) {
+                    const nextPatterns = famiStudioSongToAriaPatterns(nextProj, nextIdx);
+                    onSyncPatterns(nextPatterns, `${nextProj.name} - ${nextSong.name}`, nextSong.bpm);
+                  }
+                }}
                 className="bg-zinc-900 border border-zinc-700 rounded-lg px-2 py-1.5 text-zinc-100 text-xs focus:outline-none"
               >
                 {project.songs.map((s, i) => (

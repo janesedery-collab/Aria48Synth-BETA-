@@ -8,6 +8,7 @@
 import { EMPTY_TRACKER_CELL, PatternCellData } from '../types';
 import { BasicMIDI } from 'spessasynth_core';
 import { parseFamiTrackerBinary } from '../lib/chips/nes/famitrackerParser';
+import { analyzeNsfTimeline } from './nsfPlayer';
 
 export type FamiStudioExpansion =
   | 'VRC6'
@@ -759,7 +760,7 @@ export function famiStudioSongToAriaPatterns(
 
   const patLen = Math.max(16, Math.min(128, song.patternLength || 32));
   const numBars = Math.max(1, Math.min(64, song.length || 1));
-  const totalRows = Math.min(512, numBars * patLen);
+  const totalRows = Math.min(2048, numBars * patLen);
   const grid: PatternCellData[][] = Array.from({ length: totalRows }, () =>
     Array.from({ length: 48 }, () => ({ ...EMPTY_TRACKER_CELL }))
   );
@@ -1116,13 +1117,85 @@ export function parseMidiToFamiStudioProject(
   return project;
 }
 
+function getNsfTimelineSlot(ch: FamiStudioChannel, fallbackIdx: number): number {
+  if (ch.type === 'Square1') return 0;
+  if (ch.type === 'Square2') return 1;
+  if (ch.type === 'Triangle') return 2;
+  if (ch.type === 'Noise') return 3;
+  if (ch.type === 'DPCM') return 4;
+  if (ch.expansion === 'VRC6') return 5;
+  if (ch.expansion === 'VRC7') return 6;
+  if (ch.expansion === 'FDS') return 7;
+  if (ch.expansion === 'MMC5') return 8;
+  if (ch.expansion === 'N163') return 9;
+  if (ch.expansion === 'S5B') return 10;
+  if (ch.expansion === 'EPSM') return 11;
+  return Math.min(11, Math.max(0, fallbackIdx));
+}
+
 /**
- * Limited NSF / NSFE importer extracting header metadata, song count, NTSC/PAL flag,
- * and expansion audio flags into a FamiStudioProject.
+ * Analyzes an NSF sub-song using headless 6502 + APU emulation and populates
+ * the FamiStudioSong's patterns, frame order matrix, loop point, and tempo.
+ */
+export function populateFamiStudioNsfSong(
+  buffer: ArrayBuffer,
+  song: FamiStudioSong,
+  songIndex = 0
+): boolean {
+  const timeline = analyzeNsfTimeline(buffer, songIndex, 32, 64);
+  if (!timeline) return false;
+
+  song.length = timeline.frameCount;
+  song.loopPoint = timeline.loopFrame;
+  song.patternLength = timeline.patternLength;
+  song.beatLength = timeline.beatLength;
+  song.bpm = timeline.bpm;
+
+  const instNames = ['Lead Pulse 25%', 'Harmonic Pulse 50%', 'Triangle Bass', 'Crisp Noise'];
+  song.channels.forEach((ch, chIdx) => {
+    const slot = getNsfTimelineSlot(ch, chIdx);
+    const patMap = timeline.channelPatterns[slot];
+    ch.patterns = {};
+    ch.order = [];
+
+    if (patMap) {
+      for (const [patId, rawNotes] of patMap.entries()) {
+        const patName = `Pat_${patId.toString(16).toUpperCase().padStart(2, '0')}`;
+        ch.patterns[patName] = {
+          name: patName,
+          notes: rawNotes.map((n) => ({
+            time: n.time,
+            value: n.midiNote < 0 ? 'Stop' : midiToFamiStudioNote(n.midiNote),
+            midiNote: n.midiNote,
+            duration: 2,
+            instrument: n.midiNote >= 0 ? instNames[Math.min(3, slot)] : undefined,
+            volume: n.volume,
+          })),
+        };
+      }
+    }
+
+    for (let fIdx = 0; fIdx < timeline.frameCount; fIdx++) {
+      const patId = timeline.orderMatrix[fIdx]?.[slot] ?? 0;
+      const patName = `Pat_${patId.toString(16).toUpperCase().padStart(2, '0')}`;
+      if (!ch.patterns[patName]) {
+        ch.patterns[patName] = { name: patName, notes: [] };
+      }
+      ch.order.push({ time: fIdx, pattern: patName });
+    }
+  });
+
+  return true;
+}
+
+/**
+ * NSF / NSFE importer extracting header metadata, song count, NTSC/PAL flag,
+ * expansion audio flags, and real 6502-emulated Frame Order Matrix & patterns.
  */
 export function parseNsfToFamiStudioProject(
   buffer: ArrayBuffer,
-  fileName = 'track.nsf'
+  fileName = 'track.nsf',
+  initialSongIndex?: number
 ): FamiStudioProject {
   const isNsfe = fileName.toLowerCase().endsWith('.nsfe');
   const project = createDefaultFamiStudioProject(fileName.replace(/\.(nsf|nsfe)$/i, ''));
@@ -1135,6 +1208,12 @@ export function parseNsfToFamiStudioProject(
 
   if (!isNsfe && bytes.length >= 128 && readCString(0, 4) === 'NESM') {
     const totalSongs = Math.max(1, Math.min(64, bytes[6] || 1));
+    const startingSongIdx = Math.max(0, Math.min(totalSongs - 1, (bytes[7] || 1) - 1));
+    const targetSongIdx =
+      typeof initialSongIndex === 'number'
+        ? Math.max(0, Math.min(totalSongs - 1, initialSongIndex))
+        : startingSongIdx;
+
     const title = readCString(0x0e, 32);
     const author = readCString(0x2e, 32);
     const copyright = readCString(0x4e, 32);
@@ -1156,18 +1235,23 @@ export function parseNsfToFamiStudioProject(
     if (expByte & 0x40) exps.push('EPSM');
     project.expansions = exps;
 
-    const baseSong = project.songs[0];
-    if (exps.length > 0) {
-      const chTypes = buildExpansionChannels(exps, project.numN163Channels);
-      baseSong.channels = chTypes.map((t) => makeChannel(t));
-    }
-    if (totalSongs > 1) {
-      project.songs = Array.from({ length: totalSongs }, (_, i) => ({
-        ...baseSong,
-        name: `Track ${i + 1}`,
-        channels: baseSong.channels.map((c) => ({ ...c })),
-      }));
-    }
+    const chTypes: FamiStudioChannelType[] =
+      exps.length > 0
+        ? buildExpansionChannels(exps, project.numN163Channels)
+        : ['Square1', 'Square2', 'Triangle', 'Noise', 'DPCM'];
+
+    project.songs = Array.from({ length: totalSongs }, (_, i) => ({
+      name: totalSongs > 1 ? `Track ${i + 1}` : title || 'Track 1',
+      length: 1,
+      loopPoint: 0,
+      patternLength: 32,
+      beatLength: 4,
+      noteLength: 6,
+      bpm: 150,
+      channels: chTypes.map((t) => makeChannel(t)),
+    }));
+
+    populateFamiStudioNsfSong(buffer, project.songs[targetSongIdx], targetSongIdx);
   } else if (isNsfe && bytes.length >= 16) {
     const strs = extractPrintableStrings(bytes.subarray(0, Math.min(bytes.length, 4096)), 3);
     if (strs[1]) project.name = strs[1];

@@ -274,6 +274,7 @@ export default defineConfig(() => {
         workbox: {
           maximumFileSizeToCacheInBytes: 24 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,wasm,woff,woff2}'],
+          navigateFallbackDenylist: [/^\/privacy\.html$/, /^\/terms\.html$/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/cdn\.jsdelivr\.net\/.*/i,
@@ -292,7 +293,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),
@@ -302,12 +303,27 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'lucide-react',
+        'fflate',
+        'firebase/app',
+        'firebase/auth',
+        'firebase/firestore',
+      ],
+    },
     build: {
       target: ['es2022', 'chrome120', 'edge120', 'firefox120', 'safari17.4'],
       cssTarget: ['chrome120', 'edge120', 'firefox120', 'safari17.4'],
       rollupOptions: {
         output: {
-          inlineDynamicImports: true,
+          manualChunks: {
+            react: ['react', 'react-dom'],
+            firebase: ['firebase/app', 'firebase/auth', 'firebase/firestore'],
+            icons: ['lucide-react'],
+          },
         },
       },
     },

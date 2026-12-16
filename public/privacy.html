@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy Policy — Aria48 Tracker</title>
+    <meta
+      name="description"
+      content="Privacy Policy for Aria48 Tracker, including how local audio files, Firebase sign-in, and optional Google Workspace integrations (Gmail, Google Drive, and Google Chat) are handled."
+    />
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+        background-color: #09090b;
+        color: #d4d4d8;
+        line-height: 1.65;
+      }
+      main {
+        max-width: 780px;
+        margin: 0 auto;
+        padding: 48px 20px 72px;
+      }
+      header {
+        border-bottom: 1px solid #27272a;
+        padding-bottom: 20px;
+        margin-bottom: 32px;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 1.9rem;
+        color: #f4f4f5;
+        letter-spacing: -0.02em;
+      }
+      .meta {
+        font-size: 0.9rem;
+        color: #a1a1aa;
+      }
+      h2 {
+        margin: 32px 0 10px;
+        font-size: 1.2rem;
+        color: #f4f4f5;
+      }
+      p,
+      li {
+        color: #d4d4d8;
+        font-size: 0.96rem;
+      }
+      ul {
+        padding-left: 20px;
+      }
+      a {
+        color: #22d3ee;
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      .card {
+        background: #18181b;
+        border: 1px solid #27272a;
+        border-radius: 10px;
+        padding: 16px 18px;
+        margin: 18px 0;
+      }
+      footer {
+        margin-top: 48px;
+        padding-top: 20px;
+        border-top: 1px solid #27272a;
+        font-size: 0.88rem;
+        color: #a1a1aa;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Privacy Policy</h1>
+        <div class="meta">Aria48 Tracker · Effective Date: December 15, 2026</div>
+      </header>
+
+      <p>
+        Aria48 Tracker is a browser-based chiptune, MIDI, SoundFont, and tracker workstation. This
+        Privacy Policy explains what information the app accesses, how it is used, and the choices
+        you have when using optional sign-in and Google Workspace features.
+      </p>
+
+      <h2>1. Local Audio &amp; Tracker Data</h2>
+      <p>
+        Core tracker features—composing, playback, MIDI/NSF/FTM/0CC import, SoundFont handling, and
+        exports—run locally in your browser without requiring an account. Custom DPCM drum samples
+        you choose to save may be stored locally in your browser (using cookies or
+        <code>localStorage</code>) so they remain available between sessions on your device.
+      </p>
+
+      <h2>2. Optional Google Sign-In &amp; Cloud Storage</h2>
+      <p>
+        If you choose to sign in with Google to use cloud song syncing or the Chiptune Revolutions
+        (CR) Community Hub, Aria48 Tracker uses Firebase Authentication and Cloud Firestore to:
+      </p>
+      <ul>
+        <li>Identify your account using your Google display name, email address, and profile photo.</li>
+        <li>Store and retrieve cloud songs and community questions/replies that you submit.</li>
+      </ul>
+
+      <h2>3. Optional Google Workspace Integrations (Gmail, Drive &amp; Chat)</h2>
+      <p>
+        Only if you explicitly connect your Google account inside the CR Community Hub, Aria48
+        Tracker requests permission to access the following Google services strictly for user-initiated
+        actions:
+      </p>
+      <ul>
+        <li>
+          <strong>Gmail:</strong> Read messages related to the Chiptune Revolutions Google Group
+          (<code>chiptune-revolutions-cr@googlegroups.com</code>) and send or reply to messages only
+          after you review and confirm the action.
+        </li>
+        <li>
+          <strong>Google Drive:</strong> List files inside the shared community music folders and
+          upload files you explicitly select and confirm.
+        </li>
+        <li>
+          <strong>Google Chat:</strong> List spaces and read messages, and post messages only after
+          you review and confirm sending.
+        </li>
+      </ul>
+
+      <div class="card">
+        <strong>Token Handling &amp; Security:</strong> Google Workspace OAuth access tokens are
+        kept <strong>strictly in browser memory</strong> for your active session. They are never
+        saved to <code>localStorage</code>, <code>sessionStorage</code>, cookies, or any backend
+        database, and they are cleared when you sign out or close the tab.
+      </div>
+
+      <h2>4. Google API Services User Data Policy</h2>
+      <p>
+        Aria48 Tracker's use and transfer to any other app of information received from Google APIs
+        will adhere to the
+        <a
+          href="https://developers.google.com/terms/api-services-user-data-policy"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Google API Services User Data Policy</a
+        >, including the Limited Use requirements.
+      </p>
+
+      <h2>5. Data Sharing, Advertising &amp; Retention</h2>
+      <ul>
+        <li>We do <strong>not</strong> sell, rent, or trade your personal information or Google data.</li>
+        <li>We do <strong>not</strong> use Google Workspace data for advertising, profiling, or training AI models.</li>
+        <li>Cloud songs and community posts remain stored in Firestore until you delete them or request deletion.</li>
+      </ul>
+
+      <h2>6. Revoking Access &amp; Deletion Requests</h2>
+      <p>
+        You can revoke Aria48 Tracker's access to your Google account at any time from your
+        <a
+          href="https://myaccount.google.com/permissions"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Google Account Permissions</a
+        >
+        page. You can also clear local browser data at any time through your browser settings. To
+        request deletion of any cloud-stored data associated with your account, contact us at
+        <a href="mailto:janesedery@gmail.com">janesedery@gmail.com</a>.
+      </p>
+
+      <h2>7. Changes to This Policy</h2>
+      <p>
+        We may update this Privacy Policy as features evolve. Updates will be posted on this page
+        with a revised effective date.
+      </p>
+
+      <footer>
+        <p>
+          Contact: <a href="mailto:janesedery@gmail.com">janesedery@gmail.com</a> ·
+          <a href="/">Return to Aria48 Tracker</a>
+        </p>
+      </footer>
+    </main>
+  </body>
+</html>

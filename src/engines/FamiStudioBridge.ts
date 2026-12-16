@@ -29,6 +29,7 @@ import {
   parseFamiTrackerInstrumentFile,
   parseMidiToFamiStudioProject,
   parseNsfToFamiStudioProject,
+  populateFamiStudioNsfSong,
   isFamiStudioTextContent,
   isFamiTrackerTextContent,
 } from './famistudioParser';
@@ -218,6 +219,7 @@ class FamiStudioBridgeEngine {
   private dutyWaves: PeriodicWave[] = [];
   private triWave: PeriodicWave | null = null;
   private nsfPlayer = new NsfPlayer();
+  private nsfRawBuffer: ArrayBuffer | null = null;
   private nsfPollTimer: ReturnType<typeof setInterval> | null = null;
   private savedUserDpcm: Array<{ name: string; data: Uint8Array }> = [];
   private listeners = new Set<(snap: FamiStudioStateSnapshot) => void>();
@@ -379,6 +381,7 @@ class FamiStudioBridgeEngine {
   public clearLoadedSong() {
     this.stop();
     this.nsfPlayer.clear();
+    this.nsfRawBuffer = null;
     this.isLoaded = false;
     this.currentRow = 0;
     this.activeNotesByCh = [];
@@ -388,6 +391,7 @@ class FamiStudioBridgeEngine {
   public loadProject(project: FamiStudioProject) {
     this.stop();
     this.nsfPlayer.clear();
+    this.nsfRawBuffer = null;
     this.project = project;
     this.mergeSavedUserDpcmIntoProject();
     this.songIndex = 0;
@@ -412,15 +416,17 @@ class FamiStudioBridgeEngine {
     } else if (lower.endsWith('.mid') || lower.endsWith('.midi')) {
       project = parseMidiToFamiStudioProject(buffer, fileName);
     } else if (lower.endsWith('.nsf') || lower.endsWith('.nsfe')) {
-      project = parseNsfToFamiStudioProject(buffer, fileName);
+      const hdr = lower.endsWith('.nsf') ? parseNsfHeader(buffer) : null;
+      const startIdx = hdr?.valid ? Math.max(0, hdr.startingSong - 1) : 0;
+      project = parseNsfToFamiStudioProject(buffer, fileName, startIdx);
       this.loadProject(project);
-      if (lower.endsWith('.nsf') && parseNsfHeader(buffer).valid) {
-        const loadedOk = this.nsfPlayer.load(buffer.slice(0));
+      if (hdr?.valid) {
+        this.nsfRawBuffer = buffer.slice(0);
+        const loadedOk = this.nsfPlayer.load(buffer.slice(0), startIdx);
         if (loadedOk) {
-          const hdr = this.nsfPlayer.getHeader();
-          if (hdr) {
-            this.songIndex = Math.max(0, Math.min(project.songs.length - 1, hdr.startingSong - 1));
-          }
+          this.songIndex = Math.max(0, Math.min(project.songs.length - 1, startIdx));
+          this.baseBpm = Math.max(40, this.getActiveSong()?.bpm || 150);
+          this.nsfPlayer.setTempoScale(1.0);
           if (this.ctx && this.masterGain) {
             this.nsfPlayer.attachAudio(this.ctx, this.masterGain);
           }
@@ -515,11 +521,20 @@ class FamiStudioBridgeEngine {
     const wasPlaying = this.isPlaying;
     this.stop();
     this.songIndex = idx;
+    const song = this.project.songs[idx];
+    if (this.nsfPlayer.isActive()) {
+      if (this.nsfRawBuffer && song && song.channels.every((c) => c.order.length === 0)) {
+        populateFamiStudioNsfSong(this.nsfRawBuffer, song, idx);
+      }
+      this.baseBpm = Math.max(40, song?.bpm || 150);
+      this.nsfPlayer.setTempoScale(1.0);
+      this.nsfPlayer.setSongIndex(idx);
+      this.syncNsfChannels();
+    } else {
+      this.baseBpm = Math.max(40, song?.bpm || 140);
+    }
     this.currentRow = 0;
     this.activeNotesByCh = new Array(this.getActiveSong()?.channels.length || 5).fill(-1);
-    if (this.nsfPlayer.isActive()) {
-      this.nsfPlayer.setSongIndex(idx);
-    }
     this.notify();
     if (wasPlaying) this.play();
   }
@@ -563,7 +578,7 @@ class FamiStudioBridgeEngine {
     const patLen = Math.max(1, song?.patternLength || 32);
     const totalRows = this.getTotalRows();
     const rowsPerSec = (bpm / 60) * beatLen;
-    const totalSeconds = Math.max(1, this.nsfPlayer.isActive() ? 180 : totalRows / Math.max(0.1, rowsPerSec));
+    const totalSeconds = Math.max(1, totalRows / Math.max(0.1, rowsPerSec));
     const elapsedSeconds = this.nsfPlayer.isActive()
       ? this.nsfPlayer.getState().elapsedSec
       : this.currentRow / Math.max(0.1, rowsPerSec);
@@ -1115,10 +1130,20 @@ class FamiStudioBridgeEngine {
 
   public seekRatio(ratio0to1: number) {
     const clamped = Math.max(0, Math.min(1, ratio0to1));
+    const song = this.getActiveSong();
     const total = this.getTotalRows();
     this.currentRow = Math.max(0, Math.min(total - 1, Math.floor(clamped * total)));
     if (this.nsfPlayer.isActive()) {
-      this.nsfPlayer.seekSeconds(clamped * 180);
+      const bpm = Math.max(40, song?.bpm || 140);
+      const beatLen = Math.max(1, song?.beatLength || 4);
+      const rowsPerSec = (bpm / 60) * beatLen;
+      const totalSeconds = Math.max(1, total / Math.max(0.1, rowsPerSec));
+      this.nsfPlayer.seekSeconds(clamped * totalSeconds);
+      const st = this.nsfPlayer.getState();
+      this.activeNotesByCh = (song?.channels || []).map((ch, idx) => {
+        const slot = this.getNsfChannelSlot(ch, idx);
+        return st.activeNotes[slot] ?? -1;
+      });
     }
     this.notify();
   }
@@ -1135,6 +1160,11 @@ class FamiStudioBridgeEngine {
       const beatLen = Math.max(1, song?.beatLength || 4);
       const rowsPerSec = (bpm / 60) * beatLen;
       this.nsfPlayer.seekSeconds(targetRow / Math.max(0.1, rowsPerSec));
+      const st = this.nsfPlayer.getState();
+      this.activeNotesByCh = (song?.channels || []).map((ch, idx) => {
+        const slot = this.getNsfChannelSlot(ch, idx);
+        return st.activeNotes[slot] ?? -1;
+      });
     }
     this.notify();
   }

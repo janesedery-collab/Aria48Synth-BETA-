@@ -10,8 +10,8 @@ import {
 } from 'firebase/firestore';
 import { 
   auth, 
-  googleAuthProvider, 
-  signInWithPopup, 
+  signInWithGoogleAdaptive,
+  clearGmailAccessToken,
   signOut, 
   onAuthStateChanged, 
   db, 
@@ -40,11 +40,11 @@ export interface CloudSong {
   updatedAt?: any;
 }
 
-// Google Sign-In with popup
-export async function signInWithGoogle(): Promise<User> {
+// Adaptive Google Sign-In (popup in browsers, redirect in EXE/APK WebViews)
+export async function signInWithGoogle(): Promise<User | null> {
   try {
-    const result = await signInWithPopup(auth, googleAuthProvider);
-    return result.user;
+    const res = await signInWithGoogleAdaptive();
+    return res.user;
   } catch (err: any) {
     console.error("Google sign-in error:", err);
     throw err;
@@ -53,6 +53,7 @@ export async function signInWithGoogle(): Promise<User> {
 
 // Sign-Out
 export async function signOutUser(): Promise<void> {
+  clearGmailAccessToken();
   await signOut(auth);
 }
 

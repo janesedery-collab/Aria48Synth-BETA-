@@ -50,6 +50,26 @@ export interface NsfPlaybackState {
   error: string | null;
 }
 
+export interface NsfAnalyzedChannelNote {
+  time: number;
+  midiNote: number;
+  volume: number;
+}
+
+export interface NsfAnalyzedTimeline {
+  songIndex: number;
+  framesPerRow: number;
+  bpm: number;
+  beatLength: number;
+  patternLength: number;
+  frameCount: number;
+  totalSeconds: number;
+  loopFrame: number;
+  channelNotes: NsfAnalyzedChannelNote[][];
+  orderMatrix: number[][];
+  channelPatterns: Map<number, NsfAnalyzedChannelNote[]>[];
+}
+
 const DUTY_TABLE: number[][] = [
   [0, 1, 0, 0, 0, 0, 0, 0], // 12.5%
   [0, 1, 1, 0, 0, 0, 0, 0], // 25%
@@ -669,6 +689,33 @@ export class NsfPlayer {
     };
   }
 
+  public getChannelNoteVolumes(): Array<{ midiNote: number; volume: number }> {
+    const cpuHz = this.pal ? PAL_CPU_HZ : NTSC_CPU_HZ;
+    const p1Note = this.pulse1.getMidiNote(cpuHz);
+    const p1Vol = p1Note >= 0 ? Math.max(1, this.pulse1.constVol ? this.pulse1.volOrPeriod : this.pulse1.envDecay) : 0;
+    const p2Note = this.pulse2.getMidiNote(cpuHz);
+    const p2Vol = p2Note >= 0 ? Math.max(1, this.pulse2.constVol ? this.pulse2.volOrPeriod : this.pulse2.envDecay) : 0;
+    const triNote = this.triangle.getMidiNote(cpuHz);
+    const noiActive = this.noise.getActive();
+    const noiNote = noiActive ? 36 + (15 - this.noise.periodIdx) : -1;
+    const noiVol = noiActive ? Math.max(1, this.noise.constVol ? this.noise.volOrPeriod : this.noise.envDecay) : 0;
+    const dmcActive = this.dmc.enabled && this.dmc.bytesRemaining > 0;
+    const dmcNote = dmcActive ? 36 + ((this.dmc.sampleAddr >> 6) & 0x0f) : -1;
+
+    const out: Array<{ midiNote: number; volume: number }> = [
+      { midiNote: p1Note, volume: p1Vol },
+      { midiNote: p2Note, volume: p2Vol },
+      { midiNote: triNote, volume: triNote >= 0 ? 15 : 0 },
+      { midiNote: noiNote, volume: noiVol },
+      { midiNote: dmcNote, volume: dmcActive ? 15 : 0 },
+    ];
+    for (let e = 0; e < 7; e++) {
+      const hasExp = Math.abs(this.expansions.lastOutputs[e]) > 0.008;
+      out.push({ midiNote: hasExp ? 60 + e * 2 : -1, volume: hasExp ? 12 : 0 });
+    }
+    return out;
+  }
+
   public getDpcmSlots(): NsfDpcmSlotInfo[] {
     return this.dmc.getSlots(this.pal);
   }
@@ -740,13 +787,52 @@ export class NsfPlayer {
     this.tempoScale = Math.max(0.25, Math.min(4.0, Number.isFinite(scale) ? scale : 1.0));
   }
 
+  public stepSingleFrameHeadless(): number {
+    if (!this.active || !this.header) return 0;
+    const cpuHz = this.pal ? PAL_CPU_HZ : NTSC_CPU_HZ;
+    const speedUs = this.pal ? this.header.palSpeedUs : this.header.ntscSpeedUs;
+    const frameDurationSec = (speedUs / 1_000_000) / this.tempoScale;
+    const baseCycles = Math.max(1000, Math.round(cpuHz * (speedUs / 1_000_000)));
+    const apuCycles = Math.max(256, Math.round(baseCycles / this.tempoScale));
+
+    this.runSubroutine(this.header.playAddr, baseCycles);
+    const subSteps = 4;
+    const chunkCycles = Math.max(1, Math.floor(apuCycles / subSteps));
+    for (let s = 0; s < subSteps; s++) {
+      this.stepApu(chunkCycles);
+      this.expansions.mixSample(chunkCycles, cpuHz, 4000);
+    }
+    this.elapsedSec += frameDurationSec;
+    return frameDurationSec;
+  }
+
   public seekSeconds(targetSec: number) {
-    if (!this.active) return;
+    if (!this.active || !this.header) return;
     const clamped = Math.max(0, targetSec);
-    if (clamped < this.elapsedSec * 0.9 || clamped === 0) {
+    if (clamped <= 0.002) {
+      this.initSong(this.songIndex);
+      this.hpPrevIn = 0;
+      this.hpPrevOut = 0;
+      this.lpPrev = 0;
+      return;
+    }
+
+    if (clamped < this.elapsedSec - 0.01) {
       this.initSong(this.songIndex);
     }
+
+    const speedUs = this.pal ? this.header.palSpeedUs : this.header.ntscSpeedUs;
+    const frameDurationSec = (speedUs / 1_000_000) / this.tempoScale;
+    let guard = 0;
+    const maxStepFrames = 18000;
+    while (this.elapsedSec + frameDurationSec * 0.5 < clamped && guard < maxStepFrames) {
+      this.stepSingleFrameHeadless();
+      guard++;
+    }
     this.elapsedSec = clamped;
+    this.hpPrevIn = 0;
+    this.hpPrevOut = 0;
+    this.lpPrev = 0;
   }
 
   public setSongIndex(idx: number) {
@@ -1414,3 +1500,251 @@ export class NsfPlayer {
     return true;
   }
 }
+
+/**
+ * Runs a fast, headless 6502 + APU scan of an NSF track to extract:
+ * - Estimated tracker speed (frames per row) & synchronized BPM
+ * - Per-channel note events across frames
+ * - Deduplicated pattern IDs per channel per frame (for FrameOrderMatrix)
+ */
+export function analyzeNsfTimeline(
+  buffer: ArrayBuffer,
+  songIndex = 0,
+  patternLength = 32,
+  maxFrames = 64
+): NsfAnalyzedTimeline | null {
+  const player = new NsfPlayer();
+  if (!player.load(buffer.slice(0), songIndex)) return null;
+  const header = player.getHeader();
+  if (!header) return null;
+
+  const safePatLen = Math.max(16, Math.min(64, patternLength));
+  const safeMaxFrames = Math.max(1, Math.min(96, maxFrames));
+  const speedUs = header.pal ? header.palSpeedUs : header.ntscSpeedUs;
+  const frameRateHz = 1_000_000 / Math.max(1000, speedUs);
+
+  // 1. Sample first ~480 CPU frames (~8s) to detect natural tracker row cadence
+  const probeCount = 480;
+  const probeSnapshots: Array<Array<{ midiNote: number; volume: number }>> = [];
+  const transitionFrames: number[] = [];
+  let prevNotes = new Array<number>(12).fill(-1);
+  let prevVols = new Array<number>(12).fill(0);
+
+  for (let f = 0; f < probeCount; f++) {
+    const snap = player.getChannelNoteVolumes();
+    probeSnapshots.push(snap);
+    let hasTransition = false;
+    for (let ch = 0; ch < 5; ch++) {
+      const curNote = snap[ch]?.midiNote ?? -1;
+      const curVol = snap[ch]?.volume ?? 0;
+      if (curNote >= 0 && (curNote !== prevNotes[ch] || curVol > prevVols[ch] + 2)) {
+        hasTransition = true;
+      }
+      prevNotes[ch] = curNote;
+      prevVols[ch] = curVol;
+    }
+    if (hasTransition) {
+      transitionFrames.push(f);
+    }
+    player.stepSingleFrameHeadless();
+  }
+
+  // Score candidate speeds (framesPerRow in 3..12) by transition alignment
+  let bestFpr = 6;
+  let bestPhase = 0;
+  if (transitionFrames.length >= 6) {
+    let bestScore = -1;
+    for (const cand of [6, 4, 5, 8, 3, 7, 9, 10, 12]) {
+      for (let phase = 0; phase < cand; phase++) {
+        let hits = 0;
+        for (const tf of transitionFrames) {
+          if ((tf - phase + cand) % cand === 0) hits++;
+        }
+        // Slight preference for classic speed 6 / 4 / 8 on ties
+        const prior = cand === 6 ? 0.35 : cand === 4 || cand === 8 ? 0.2 : 0;
+        const score = hits / transitionFrames.length + prior * 0.05;
+        if (score > bestScore) {
+          bestScore = score;
+          bestFpr = cand;
+          bestPhase = phase;
+        }
+      }
+    }
+  }
+
+  // Compute synchronized BPM & beatLength so rowsPerSec == frameRateHz / bestFpr
+  const rowsPerSec = frameRateHz / bestFpr;
+  let beatLength = 4;
+  let bpm = Math.round((rowsPerSec * 60) / beatLength);
+  if (bpm > 280) {
+    beatLength = 8;
+    bpm = Math.round((rowsPerSec * 60) / beatLength);
+  } else if (bpm < 50) {
+    beatLength = 2;
+    bpm = Math.round((rowsPerSec * 60) / beatLength);
+  }
+  bpm = Math.max(40, Math.min(300, bpm));
+
+  // 2. Scan full song rows from CPU frame 0 (reusing probeSnapshots for initial frames)
+  const maxRows = safeMaxFrames * safePatLen;
+  const totalSlots = 12;
+  const channelNotes: NsfAnalyzedChannelNote[][] = Array.from({ length: totalSlots }, () => []);
+  const rowSnapshots: Array<Array<{ midiNote: number; volume: number }>> = [];
+
+  const lastEmittedNote = new Array<number>(totalSlots).fill(-1);
+  const lastEmittedVol = new Array<number>(totalSlots).fill(0);
+  let sawAnyMusic = false;
+  let consecutiveSilentRows = 0;
+
+  for (let row = 0; row < maxRows; row++) {
+    const cpuFrame = bestPhase + row * bestFpr;
+    while (probeSnapshots.length <= cpuFrame) {
+      probeSnapshots.push(player.getChannelNoteVolumes());
+      player.stepSingleFrameHeadless();
+    }
+    const snap = probeSnapshots[cpuFrame];
+    rowSnapshots.push(snap);
+
+    let rowHasSound = false;
+    for (let ch = 0; ch < totalSlots; ch++) {
+      const curNote = snap[ch]?.midiNote ?? -1;
+      const curVol = snap[ch]?.volume ?? 0;
+      if (curNote >= 0) {
+        rowHasSound = true;
+        sawAnyMusic = true;
+      }
+      if (curNote !== lastEmittedNote[ch] || (curNote >= 0 && curVol > lastEmittedVol[ch] + 3)) {
+        channelNotes[ch].push({ time: row, midiNote: curNote, volume: curVol });
+        lastEmittedNote[ch] = curNote;
+      }
+      lastEmittedVol[ch] = curVol;
+    }
+
+    if (sawAnyMusic) {
+      if (rowHasSound) {
+        consecutiveSilentRows = 0;
+      } else {
+        consecutiveSilentRows++;
+        if (consecutiveSilentRows >= safePatLen * 2 && row >= safePatLen * 2) {
+          break;
+        }
+      }
+    }
+  }
+
+  // Determine actual frame count (trim trailing silent frames)
+  let rawFrameCount = Math.max(1, Math.ceil(rowSnapshots.length / safePatLen));
+  while (rawFrameCount > 1) {
+    const startR = (rawFrameCount - 1) * safePatLen;
+    const endR = Math.min(rowSnapshots.length, startR + safePatLen);
+    let hasSound = false;
+    for (let r = startR; r < endR && !hasSound; r++) {
+      for (let ch = 0; ch < totalSlots; ch++) {
+        if ((rowSnapshots[r]?.[ch]?.midiNote ?? -1) >= 0) {
+          hasSound = true;
+          break;
+        }
+      }
+    }
+    if (!hasSound) {
+      rawFrameCount--;
+    } else {
+      break;
+    }
+  }
+
+  // Build per-channel pattern hashes across each frame & detect natural full-song loop
+  const frameChannelKeys: string[][] = [];
+  for (let fIdx = 0; fIdx < rawFrameCount; fIdx++) {
+    const startR = fIdx * safePatLen;
+    const keys: string[] = [];
+    for (let ch = 0; ch < totalSlots; ch++) {
+      const parts: string[] = [];
+      for (let r = 0; r < safePatLen; r++) {
+        const cell = rowSnapshots[startR + r]?.[ch];
+        const n = cell ? cell.midiNote : -1;
+        if (n >= 0) parts.push(`${r}:${n}`);
+      }
+      keys.push(parts.join(','));
+    }
+    frameChannelKeys.push(keys);
+  }
+
+  // Detect natural loop if >= 4 consecutive non-empty frames repeat cleanly at frame >= 8
+  let finalFrameCount = rawFrameCount;
+  let loopFrame = 0;
+  if (rawFrameCount >= 12) {
+    const frameSigs = frameChannelKeys.map((cols) => cols.slice(0, 5).join('|'));
+    outer: for (let loopStart = 0; loopStart <= rawFrameCount - 8; loopStart++) {
+      for (let candidateEnd = Math.max(loopStart + 4, 8); candidateEnd <= rawFrameCount - 4; candidateEnd++) {
+        const span = 4;
+        let matches = true;
+        let nonEmpty = 0;
+        for (let k = 0; k < span; k++) {
+          if (frameSigs[loopStart + k] !== frameSigs[candidateEnd + k]) {
+            matches = false;
+            break;
+          }
+          if (frameSigs[loopStart + k].replace(/\|/g, '').length > 0) nonEmpty++;
+        }
+        if (matches && nonEmpty >= 3) {
+          finalFrameCount = candidateEnd;
+          loopFrame = loopStart;
+          break outer;
+        }
+      }
+    }
+  }
+
+  // Build deduplicated per-channel pattern IDs & orderMatrix
+  const channelPatterns: Map<number, NsfAnalyzedChannelNote[]>[] = Array.from(
+    { length: totalSlots },
+    () => new Map<number, NsfAnalyzedChannelNote[]>()
+  );
+  const channelKeyToId: Map<string, number>[] = Array.from(
+    { length: totalSlots },
+    () => new Map<string, number>()
+  );
+  const orderMatrix: number[][] = [];
+
+  for (let fIdx = 0; fIdx < finalFrameCount; fIdx++) {
+    const rowCols: number[] = [];
+    const startR = fIdx * safePatLen;
+    for (let ch = 0; ch < totalSlots; ch++) {
+      const key = frameChannelKeys[fIdx][ch];
+      let patId = channelKeyToId[ch].get(key);
+      if (patId === undefined) {
+        patId = channelKeyToId[ch].size;
+        channelKeyToId[ch].set(key, patId);
+        // Extract pattern note events local to [0..safePatLen-1]
+        const localNotes: NsfAnalyzedChannelNote[] = [];
+        for (const ev of channelNotes[ch]) {
+          if (ev.time >= startR && ev.time < startR + safePatLen) {
+            localNotes.push({ ...ev, time: ev.time - startR });
+          }
+        }
+        channelPatterns[ch].set(patId, localNotes);
+      }
+      rowCols.push(patId);
+    }
+    orderMatrix.push(rowCols);
+  }
+
+  const actualRowsPerSec = (bpm / 60) * beatLength;
+  const totalSeconds = (finalFrameCount * safePatLen) / Math.max(0.1, actualRowsPerSec);
+
+  return {
+    songIndex,
+    framesPerRow: bestFpr,
+    bpm,
+    beatLength,
+    patternLength: safePatLen,
+    frameCount: finalFrameCount,
+    totalSeconds,
+    loopFrame,
+    channelNotes,
+    orderMatrix,
+    channelPatterns,
+  };
+}
+
