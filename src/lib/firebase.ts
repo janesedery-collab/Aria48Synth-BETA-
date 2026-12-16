@@ -2,6 +2,8 @@ import { initializeApp, getApps } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
+  browserLocalPersistence,
+  setPersistence,
   signInWithPopup,
   signInWithRedirect,
   getRedirectResult,
@@ -26,11 +28,13 @@ const PROVISIONED_FIRESTORE_DB_ID = 'ai-studio-e6c0dc76-fdd6-4bd7-9fe0-04c357ae8
 
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
 export const auth = getAuth(app);
+if (typeof window !== 'undefined') {
+  void setPersistence(auth, browserLocalPersistence).catch(() => {
+    // Fallback to Firebase default persistence if restricted by browser storage settings
+  });
+}
 export const googleAuthProvider = new GoogleAuthProvider();
 googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
-for (const scope of GMAIL_SCOPES) {
-  googleAuthProvider.addScope(scope);
-}
 
 export const db = getFirestore(
   app,

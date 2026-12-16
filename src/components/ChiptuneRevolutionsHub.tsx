@@ -18,7 +18,6 @@ import {
 import {
   auth,
   completeGoogleRedirectResult,
-  getGmailAccessToken,
   isEmbeddedWebView,
   onAuthStateChanged,
   signInWithGoogleAdaptive,
@@ -48,9 +47,17 @@ import {
 import CrWorkspacePanels from './CrWorkspacePanels';
 import {
   SECONDARY_OAUTH_PROJECT_ID,
+  SavedFirebaseCookieSession,
+  SavedSecondaryCookieSession,
+  clearFirebaseSessionCookie,
   clearSecondaryAccessToken,
+  clearSecondarySessionCookie,
   getSecondaryAccessToken,
+  getSecondaryUserEmail,
+  loadFirebaseSessionCookie,
+  loadSecondarySessionCookie,
   requestSecondaryWorkspaceToken,
+  saveFirebaseSessionCookie,
 } from '../utils/secondaryOAuth';
 
 const GOOGLE_GROUP_DIRECT_URL = 'https://groups.google.com/g/chiptune-revolutions-cr';
@@ -385,7 +392,7 @@ function ChiptuneRevolutionsHubInner() {
   // Google Group view, Gmail live bridge & inline frame toggle
   const [showGoogleGroup, setShowGoogleGroup] = useState(true);
   const [tryInlineGroupFrame, setTryInlineGroupFrame] = useState(false);
-  const [gmailToken, setGmailToken] = useState<string | null>(() => getGmailAccessToken());
+  const [gmailToken, setGmailToken] = useState<string | null>(() => getSecondaryAccessToken());
   const [groupMessages, setGroupMessages] = useState<GoogleGroupMessage[]>([]);
   const [groupLoading, setGroupLoading] = useState(false);
   const [groupError, setGroupError] = useState<string | null>(null);
@@ -402,6 +409,13 @@ function ChiptuneRevolutionsHubInner() {
   const [usingSecondaryOAuth, setUsingSecondaryOAuth] = useState(
     () => Boolean(getSecondaryAccessToken())
   );
+  const [savedWorkspaceCookie, setSavedWorkspaceCookie] =
+    useState<SavedSecondaryCookieSession | null>(() => loadSecondarySessionCookie());
+  const [savedFirebaseCookie, setSavedFirebaseCookie] =
+    useState<SavedFirebaseCookieSession | null>(() => loadFirebaseSessionCookie());
+  const [secondaryEmail, setSecondaryEmail] = useState<string | null>(
+    () => getSecondaryUserEmail() || loadSecondarySessionCookie()?.email || null
+  );
   const embeddedWebView = useMemo(() => isEmbeddedWebView(), []);
 
   useEffect(() => {
@@ -409,9 +423,8 @@ function ChiptuneRevolutionsHubInner() {
     void completeGoogleRedirectResult().then((res) => {
       if (!mounted || !res) return;
       setUser(res.user);
-      if (res.accessToken) {
-        setGmailToken(res.accessToken);
-      }
+      const saved = saveFirebaseSessionCookie(res.user.email || '', res.user.displayName || '');
+      setSavedFirebaseCookie(saved);
       setAuthReady(true);
     });
 
@@ -419,8 +432,16 @@ function ChiptuneRevolutionsHubInner() {
       setUser(currentUser);
       setAuthReady(true);
       if (currentUser) {
-        const memTok = getGmailAccessToken();
-        if (memTok) setGmailToken(memTok);
+        const saved = saveFirebaseSessionCookie(
+          currentUser.email || '',
+          currentUser.displayName || ''
+        );
+        setSavedFirebaseCookie(saved);
+        const secTok = getSecondaryAccessToken();
+        if (secTok) {
+          setGmailToken(secTok);
+          setUsingSecondaryOAuth(true);
+        }
       } else {
         if (!getSecondaryAccessToken()) {
           setGmailToken(null);
@@ -447,7 +468,9 @@ function ChiptuneRevolutionsHubInner() {
       setGroupMessages(items);
     } catch (err: any) {
       if (err instanceof GmailAuthError) {
+        clearSecondaryAccessToken();
         setGmailToken(null);
+        setUsingSecondaryOAuth(false);
       }
       setGroupError(err?.message || 'Could not load Google Group messages.');
     } finally {
@@ -456,10 +479,10 @@ function ChiptuneRevolutionsHubInner() {
   };
 
   useEffect(() => {
-    if (user && gmailToken && showGoogleGroup) {
+    if ((user || usingSecondaryOAuth) && gmailToken && showGoogleGroup) {
       void loadGroupMessages(gmailToken);
     }
-  }, [user, gmailToken, showGoogleGroup]);
+  }, [user, usingSecondaryOAuth, gmailToken, showGoogleGroup]);
 
   useEffect(() => {
     if (!authReady || !user) return;
@@ -486,8 +509,11 @@ function ChiptuneRevolutionsHubInner() {
     try {
       const res = await signInWithGoogleAdaptive();
       if (res.redirecting) return;
-      if (res.user) setUser(res.user);
-      if (res.accessToken) setGmailToken(res.accessToken);
+      if (res.user) {
+        setUser(res.user);
+        const saved = saveFirebaseSessionCookie(res.user.email || '', res.user.displayName || '');
+        setSavedFirebaseCookie(saved);
+      }
     } catch (err: any) {
       if (err?.code !== 'auth/popup-closed-by-user') {
         setAuthError(err?.message || 'Google Sign-In failed. Please try again.');
@@ -497,19 +523,52 @@ function ChiptuneRevolutionsHubInner() {
     }
   };
 
-  const handleConnectSecondaryWorkspace = async () => {
+  const handleConnectSecondaryWorkspace = async (options?: { hint?: string; prompt?: string }) => {
     setSecondaryConnecting(true);
     setAuthError(null);
     setGroupError(null);
     try {
-      const token = await requestSecondaryWorkspaceToken();
-      setGmailToken(token);
+      const hintEmail =
+        options?.hint ??
+        savedWorkspaceCookie?.email ??
+        user?.email ??
+        savedFirebaseCookie?.email ??
+        undefined;
+      const result = await requestSecondaryWorkspaceToken({
+        hint: hintEmail || undefined,
+        prompt: options?.prompt,
+      });
+      setGmailToken(result.accessToken);
       setUsingSecondaryOAuth(true);
-      void loadGroupMessages(token);
+      setSecondaryEmail(result.email || hintEmail || null);
+      setSavedWorkspaceCookie(loadSecondarySessionCookie());
+      void loadGroupMessages(result.accessToken);
     } catch (err: any) {
-      setAuthError(err?.message || 'Backup Google Workspace connection failed.');
+      const msg = err?.message || 'Google Workspace / Group connection failed.';
+      setAuthError(msg);
+      setGroupError(msg);
     } finally {
       setSecondaryConnecting(false);
+    }
+  };
+
+  const handleDisconnectBackupWorkspace = () => {
+    clearSecondaryAccessToken();
+    clearSecondarySessionCookie();
+    setSavedWorkspaceCookie(null);
+    setSecondaryEmail(null);
+    setUsingSecondaryOAuth(false);
+    setGmailToken(null);
+    setGroupMessages([]);
+  };
+
+  const handleForgetCookies = () => {
+    clearSecondarySessionCookie();
+    clearFirebaseSessionCookie();
+    setSavedWorkspaceCookie(null);
+    setSavedFirebaseCookie(null);
+    if (!usingSecondaryOAuth) {
+      setSecondaryEmail(null);
     }
   };
 
@@ -517,6 +576,11 @@ function ChiptuneRevolutionsHubInner() {
     setAuthError(null);
     try {
       clearSecondaryAccessToken();
+      clearSecondarySessionCookie();
+      clearFirebaseSessionCookie();
+      setSavedWorkspaceCookie(null);
+      setSavedFirebaseCookie(null);
+      setSecondaryEmail(null);
       setUsingSecondaryOAuth(false);
       await signOutUser();
       setGmailToken(null);
@@ -538,8 +602,8 @@ function ChiptuneRevolutionsHubInner() {
   const handleRequestSendGroupMessage = (e: React.FormEvent) => {
     e.preventDefault();
     if (!groupSubject.trim() || !groupBody.trim()) return;
-    if (!user || !gmailToken) {
-      setGroupError('Please sign in to both Aria48 Tracker and Google (Gmail) to post to the Google Group.');
+    if (!gmailToken) {
+      setGroupError('Please connect your Google account to post to the Google Group.');
       return;
     }
     setGroupError(null);
@@ -572,7 +636,9 @@ function ChiptuneRevolutionsHubInner() {
     } catch (err: any) {
       setConfirmSendOpen(false);
       if (err instanceof GmailAuthError) {
+        clearSecondaryAccessToken();
         setGmailToken(null);
+        setUsingSecondaryOAuth(false);
       }
       setGroupError(err?.message || 'Failed to send message to Google Group.');
     } finally {
@@ -612,10 +678,402 @@ function ChiptuneRevolutionsHubInner() {
     );
   }
 
-  // 1. FIREBASE LOGIN GATE (Hide all community features until signed in)
+  const activeWorkspaceEmail =
+    user?.email ||
+    secondaryEmail ||
+    savedWorkspaceCookie?.email ||
+    savedFirebaseCookie?.email ||
+    null;
+
+  const rememberedCookieEmail =
+    savedWorkspaceCookie?.email || savedFirebaseCookie?.email || null;
+  const hasSavedCookieSession = Boolean(
+    savedWorkspaceCookie?.signedIn || savedFirebaseCookie?.signedIn
+  );
+
+  const renderConfirmSendModal = () =>
+    confirmSendOpen ? (
+      <div
+        className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="cr-confirm-send-title"
+      >
+        <div className="w-full max-w-md bg-zinc-900 border border-zinc-700 rounded-xl p-5 flex flex-col gap-4 shadow-2xl">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 id="cr-confirm-send-title" className="text-sm font-bold text-zinc-100">
+                Confirm Sending Message to Google Group
+              </h3>
+              <p className="text-xs text-zinc-400 font-sans mt-1">
+                This will email the message from{' '}
+                <span className="text-zinc-200">
+                  {activeWorkspaceEmail || 'your connected Google account'}
+                </span>{' '}
+                to the entire CR Google Group.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setConfirmSendOpen(false)}
+              className="p-1 text-zinc-400 hover:text-white cursor-pointer"
+              aria-label="Cancel"
+            >
+              <X size={16} />
+            </button>
+          </div>
+
+          <div className="bg-zinc-950 border border-zinc-800 rounded-lg p-3 text-xs flex flex-col gap-1.5">
+            <div>
+              <span className="text-zinc-500">To: </span>
+              <span className="font-mono text-cyan-300">{CR_GOOGLE_GROUP_EMAIL}</span>
+            </div>
+            <div>
+              <span className="text-zinc-500">Subject: </span>
+              <span className="text-zinc-100 font-semibold">{groupSubject}</span>
+            </div>
+            <div className="border-t border-zinc-800 pt-1.5 mt-1 text-zinc-300 font-sans whitespace-pre-wrap max-h-36 overflow-y-auto">
+              {groupBody}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmSendOpen(false)}
+              disabled={sendingGroupMsg}
+              className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium cursor-pointer disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleConfirmSendGroupMessage()}
+              disabled={sendingGroupMsg}
+              className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {sendingGroupMsg ? <RefreshCw size={13} className="animate-spin" /> : <Send size={13} />}
+              <span>{sendingGroupMsg ? 'Sending...' : 'Confirm & Send'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    ) : null;
+
+  const renderGoogleGroupSection = () =>
+    showGoogleGroup ? (
+      <section className="bg-zinc-900/75 border border-zinc-800 rounded-xl p-5 flex flex-col gap-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <Mail size={16} className="text-cyan-400 shrink-0" />
+              <h3 className="text-sm font-semibold text-zinc-100">
+                Chiptune Revolutions (CR) Google Group Bridge
+              </h3>
+              <span className="text-[11px] font-mono text-cyan-300/90">
+                ({SECONDARY_OAUTH_PROJECT_ID})
+              </span>
+            </div>
+            <p className="text-xs text-zinc-400 font-sans mt-1 max-w-2xl">
+              Read and post messages directly to{' '}
+              <code className="text-cyan-300">{CR_GOOGLE_GROUP_EMAIL}</code> via your{' '}
+              <code className="text-zinc-300">{SECONDARY_OAUTH_PROJECT_ID}</code> Google connection.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {gmailToken && (
+              <button
+                type="button"
+                onClick={() => void loadGroupMessages(gmailToken)}
+                disabled={groupLoading}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw size={12} className={groupLoading ? 'animate-spin' : ''} />
+                <span>Sync Messages</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setTryInlineGroupFrame((v) => !v)}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 transition whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {tryInlineGroupFrame ? 'Hide Inline Frame' : 'Legacy Inline Frame'}
+            </button>
+          </div>
+        </div>
+
+        {!gmailToken ? (
+          <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-zinc-100">
+                Connect Google Group &amp; Workspace ({SECONDARY_OAUTH_PROJECT_ID})
+              </p>
+              <p className="text-xs text-zinc-400 font-sans">
+                {savedWorkspaceCookie?.signedIn
+                  ? `Saved sign-in cookie found${
+                      savedWorkspaceCookie.email ? ` for ${savedWorkspaceCookie.email}` : ''
+                    }. Click once to resume loading ${CR_GOOGLE_GROUP_EMAIL} without re-selecting your account.`
+                  : `Connect via ${SECONDARY_OAUTH_PROJECT_ID} to sync messages from ${CR_GOOGLE_GROUP_EMAIL} and send new posts or replies.`}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  void handleConnectSecondaryWorkspace(
+                    savedWorkspaceCookie?.email
+                      ? { hint: savedWorkspaceCookie.email, prompt: '' }
+                      : undefined
+                  )
+                }
+                disabled={secondaryConnecting}
+                className="px-4 py-2 bg-white hover:bg-zinc-100 text-zinc-900 rounded-lg text-xs font-semibold transition flex items-center gap-2 shadow cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                {secondaryConnecting ? (
+                  <RefreshCw size={14} className="animate-spin text-zinc-700" />
+                ) : (
+                  <Mail size={14} className="text-cyan-700" />
+                )}
+                <span>
+                  {savedWorkspaceCookie?.signedIn
+                    ? 'Resume Google Group (Cookie)'
+                    : 'Connect Google Group (Gmail)'}
+                </span>
+              </button>
+              {savedWorkspaceCookie?.signedIn && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleConnectSecondaryWorkspace({ hint: '', prompt: 'select_account' })
+                  }
+                  disabled={secondaryConnecting}
+                  className="px-3 py-2 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  Switch Account
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            {/* Incoming Google Group Messages */}
+            <div className="lg:col-span-7 flex flex-col gap-2.5">
+              <div className="flex items-center justify-between text-xs text-zinc-400">
+                <span className="font-semibold text-zinc-200">
+                  Google Group Messages ({groupMessages.length})
+                </span>
+                <span className="text-[11px] text-emerald-400">
+                  Gmail Connected ({SECONDARY_OAUTH_PROJECT_ID})
+                </span>
+              </div>
+
+              {groupError && (
+                <div className="px-3 py-2 rounded-lg bg-red-950/60 border border-red-800/60 text-xs text-red-200 flex items-center justify-between gap-2">
+                  <span className="break-words">{groupError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void loadGroupMessages(gmailToken)}
+                    className="text-xs underline text-red-200 hover:text-white shrink-0 cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
+              {groupSuccess && (
+                <div className="px-3 py-2 rounded-lg bg-emerald-950/50 border border-emerald-700/60 text-xs text-emerald-200 flex items-center gap-2">
+                  <CheckCircle2 size={14} className="shrink-0" />
+                  <span>{groupSuccess}</span>
+                </div>
+              )}
+
+              {groupLoading ? (
+                <div className="bg-zinc-950/60 border border-zinc-800 rounded-lg p-6 flex items-center justify-center gap-2 text-xs text-zinc-400">
+                  <RefreshCw size={14} className="animate-spin text-cyan-400" />
+                  <span>Fetching Google Group messages...</span>
+                </div>
+              ) : groupMessages.length === 0 ? (
+                <div className="bg-zinc-950/60 border border-zinc-800 rounded-lg p-6 text-center flex flex-col items-center gap-2">
+                  <Mail size={20} className="text-zinc-600" />
+                  <p className="text-xs font-medium text-zinc-200">
+                    No Google Group emails found in this account yet
+                  </p>
+                  <p className="text-[11px] text-zinc-400 font-sans max-w-md">
+                    Make sure this Google account is joined to the CR Google Group with email delivery enabled, or send the first topic using the composer.
+                  </p>
+                  <a
+                    href={GOOGLE_GROUP_MEMBERSHIP_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-1 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-cyan-300 inline-flex items-center gap-1.5"
+                  >
+                    <span>Check Group Membership</span>
+                    <ExternalLink size={12} />
+                  </a>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2 max-h-[380px] overflow-y-auto pr-1">
+                  {groupMessages.map((msg) => {
+                    const isExpanded = expandedGroupMsgId === msg.id;
+                    return (
+                      <article
+                        key={msg.id}
+                        className="bg-zinc-950/80 border border-zinc-800 rounded-lg p-3 flex flex-col gap-1.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedGroupMsgId(isExpanded ? null : msg.id)}
+                            className="text-left min-w-0 flex-1 cursor-pointer"
+                          >
+                            <div className="text-xs font-semibold text-zinc-100 truncate">
+                              {msg.subject}
+                            </div>
+                            <div className="text-[11px] text-zinc-400 truncate mt-0.5">
+                              {msg.from}
+                              {msg.date ? ` · ${msg.date}` : ''}
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleStartReply(msg)}
+                            className="px-2 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] text-cyan-300 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                            title="Reply to this Google Group thread"
+                          >
+                            <Reply size={11} />
+                            <span>Reply</span>
+                          </button>
+                        </div>
+                        <p
+                          className={`text-xs text-zinc-300 font-sans whitespace-pre-wrap break-words ${
+                            isExpanded ? '' : 'line-clamp-2 text-zinc-400'
+                          }`}
+                        >
+                          {isExpanded ? msg.body : msg.snippet}
+                        </p>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Send / Reply Composer */}
+            <form
+              onSubmit={handleRequestSendGroupMessage}
+              className="lg:col-span-5 bg-zinc-950/75 border border-zinc-800 rounded-xl p-4 flex flex-col gap-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-semibold text-zinc-100">
+                  {replyTarget ? 'Reply to Group Thread' : 'Send Message to Google Group'}
+                </h4>
+                {replyTarget && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReplyTarget(null);
+                      setGroupSubject('');
+                    }}
+                    className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    Cancel Reply
+                  </button>
+                )}
+              </div>
+
+              <div className="text-[11px] text-zinc-400 font-mono truncate">
+                To: <span className="text-cyan-300">{CR_GOOGLE_GROUP_EMAIL}</span>
+              </div>
+
+              <input
+                type="text"
+                required
+                value={groupSubject}
+                onChange={(e) => setGroupSubject(e.target.value)}
+                placeholder="Topic subject..."
+                className="w-full bg-zinc-900 border border-zinc-800 focus:border-cyan-500 rounded-lg px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none font-sans"
+              />
+
+              <textarea
+                required
+                rows={5}
+                value={groupBody}
+                onChange={(e) => setGroupBody(e.target.value)}
+                placeholder="Write your message for the Chiptune Revolutions Google Group..."
+                className="w-full bg-zinc-900 border border-zinc-800 focus:border-cyan-500 rounded-lg px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none font-sans resize-y"
+              />
+
+              <button
+                type="submit"
+                disabled={!groupSubject.trim() || !groupBody.trim() || sendingGroupMsg}
+                className="w-full py-2 px-4 bg-cyan-600 hover:bg-cyan-500 disabled:bg-zinc-800 disabled:text-zinc-500 text-white rounded-lg text-xs font-semibold transition flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Send size={13} />
+                <span>{replyTarget ? 'Review & Send Reply' : 'Review & Send to Group'}</span>
+              </button>
+            </form>
+          </div>
+        )}
+
+        {/* Direct Links Row */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+          <a
+            href={GOOGLE_GROUP_DIRECT_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="px-4 py-2.5 rounded-lg bg-cyan-600/15 hover:bg-cyan-600/25 border border-cyan-500/40 text-xs font-semibold text-cyan-200 transition flex items-center justify-between gap-2"
+          >
+            <span>Open Group Discussions</span>
+            <ExternalLink size={14} className="text-cyan-300 shrink-0" />
+          </a>
+
+          <a
+            href={GOOGLE_GROUP_POST_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="px-4 py-2.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 hover:border-emerald-500/50 text-xs font-semibold text-emerald-300 transition flex items-center justify-between gap-2"
+          >
+            <span>Start a New Topic</span>
+            <ExternalLink size={14} className="text-emerald-400 shrink-0" />
+          </a>
+
+          <a
+            href={GOOGLE_GROUP_MEMBERSHIP_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="px-4 py-2.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 hover:border-zinc-500 text-xs font-semibold text-zinc-200 transition flex items-center justify-between gap-2"
+          >
+            <span>Group Membership Settings</span>
+            <ExternalLink size={14} className="text-zinc-400 shrink-0" />
+          </a>
+        </div>
+
+        {tryInlineGroupFrame && (
+          <div className="flex flex-col gap-2">
+            <p className="text-[11px] text-amber-300/90 font-sans">
+              Note: Legacy inline frames are blocked inside most sandboxes, EXEs, and APKs due to Google&apos;s{' '}
+              <code className="text-amber-200">X-Frame-Options: SAMEORIGIN</code> policy. Use the live bridge above instead.
+            </p>
+            <div className="w-full overflow-hidden rounded-lg border border-zinc-800 bg-white">
+              <iframe
+                title="Chiptune Revolutions (CR) Google Group"
+                src={buildGoogleGroupEmbedUrl()}
+                allow="storage-access"
+                referrerPolicy="no-referrer-when-downgrade"
+                width="100%"
+                height="640"
+                className="w-full block border-0"
+              />
+            </div>
+          </div>
+        )}
+      </section>
+    ) : null;
+
+  // 1. FIREBASE LOGIN GATE (Allow Backup Workspace + Google Group access directly when connected)
   if (!user) {
     return (
-      <div className="max-w-2xl mx-auto my-12 bg-zinc-900/80 border border-zinc-800 rounded-xl p-8 flex flex-col items-center text-center gap-5">
+      <div className="max-w-5xl mx-auto my-8 bg-zinc-900/80 border border-zinc-800 rounded-xl p-6 sm:p-8 flex flex-col items-center text-center gap-5">
         <div className="w-12 h-12 rounded-xl bg-zinc-950 border border-zinc-800 flex items-center justify-center text-cyan-400">
           <Users size={24} />
         </div>
@@ -632,6 +1090,43 @@ function ChiptuneRevolutionsHubInner() {
         {embeddedWebView && (
           <div className="w-full max-w-md px-4 py-2.5 rounded-lg bg-cyan-950/40 border border-cyan-700/50 text-xs text-cyan-200 text-left font-sans">
             Desktop / Android app detected: sign-in automatically uses full-window redirect instead of blocked pop-ups or embedded frames.
+          </div>
+        )}
+
+        {hasSavedCookieSession && !gmailToken && (
+          <div className="w-full max-w-xl px-4 py-3 rounded-xl bg-cyan-950/30 border border-cyan-700/50 text-xs text-cyan-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-left">
+            <div className="space-y-0.5 min-w-0">
+              <div className="font-semibold text-cyan-200">
+                Sign-in remembered in browser cookie
+              </div>
+              <div className="text-[11px] text-zinc-300 truncate">
+                {rememberedCookieEmail
+                  ? `Account: ${rememberedCookieEmail} (${SECONDARY_OAUTH_PROJECT_ID})`
+                  : `Saved Workspace session (${SECONDARY_OAUTH_PROJECT_ID})`}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  void handleConnectSecondaryWorkspace({
+                    hint: rememberedCookieEmail || undefined,
+                    prompt: '',
+                  })
+                }
+                disabled={secondaryConnecting}
+                className="px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              >
+                {secondaryConnecting ? 'Resuming...' : 'One-Click Resume'}
+              </button>
+              <button
+                type="button"
+                onClick={handleForgetCookies}
+                className="px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 text-xs cursor-pointer whitespace-nowrap"
+              >
+                Forget
+              </button>
+            </div>
           </div>
         )}
 
@@ -678,7 +1173,7 @@ function ChiptuneRevolutionsHubInner() {
           <button
             id="cr-secondary-oauth-btn"
             type="button"
-            onClick={handleConnectSecondaryWorkspace}
+            onClick={() => void handleConnectSecondaryWorkspace()}
             disabled={isSigningIn || secondaryConnecting}
             className="px-4 py-2.5 bg-zinc-950 hover:bg-zinc-800 border border-cyan-700/60 text-cyan-200 rounded-lg text-xs font-semibold transition flex items-center gap-2 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
           >
@@ -698,19 +1193,16 @@ function ChiptuneRevolutionsHubInner() {
         </div>
 
         {usingSecondaryOAuth && gmailToken && (
-          <div className="w-full max-w-4xl text-left flex flex-col gap-3 pt-4 border-t border-zinc-800">
+          <div className="w-full text-left flex flex-col gap-5 pt-5 border-t border-zinc-800">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-300">
               <span>
-                Connected to Google Workspace via <span className="font-mono">{SECONDARY_OAUTH_PROJECT_ID}</span>
+                Connected to Google Group &amp; Workspace via{' '}
+                <span className="font-mono">{SECONDARY_OAUTH_PROJECT_ID}</span>
+                {secondaryEmail ? ` (${secondaryEmail})` : ''}
               </span>
               <button
                 type="button"
-                onClick={() => {
-                  clearSecondaryAccessToken();
-                  setUsingSecondaryOAuth(false);
-                  setGmailToken(null);
-                  setGroupMessages([]);
-                }}
+                onClick={handleDisconnectBackupWorkspace}
                 className="px-3 py-1 rounded-lg border border-zinc-700 bg-zinc-950 hover:bg-zinc-800 text-zinc-300 cursor-pointer"
               >
                 Disconnect Backup Link
@@ -718,10 +1210,13 @@ function ChiptuneRevolutionsHubInner() {
             </div>
             <CrWorkspacePanels
               accessToken={gmailToken}
-              onRequireReconnect={handleConnectSecondaryWorkspace}
+              onRequireReconnect={() => void handleConnectSecondaryWorkspace()}
             />
+            {renderGoogleGroupSection()}
           </div>
         )}
+
+        {renderConfirmSendModal()}
       </div>
     );
   }
@@ -771,9 +1266,9 @@ function ChiptuneRevolutionsHubInner() {
           <button
             id="cr-header-secondary-oauth-btn"
             type="button"
-            onClick={handleConnectSecondaryWorkspace}
+            onClick={() => void handleConnectSecondaryWorkspace()}
             disabled={secondaryConnecting}
-            title={`Connect Gmail, Drive, and Chat via ${SECONDARY_OAUTH_PROJECT_ID}`}
+            title={`Connect Google Group, Drive, and Chat via ${SECONDARY_OAUTH_PROJECT_ID}`}
             className={`px-3.5 py-2 rounded-lg text-xs font-medium border transition whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5 ${
               usingSecondaryOAuth
                 ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
@@ -836,348 +1331,14 @@ function ChiptuneRevolutionsHubInner() {
       {/* Google Drive Browser & Uploader + Google Chat Spaces */}
       <CrWorkspacePanels
         accessToken={gmailToken}
-        onRequireReconnect={() => setGmailToken(null)}
+        onRequireReconnect={() => void handleConnectSecondaryWorkspace()}
       />
 
       {/* 3. Chiptune Revolutions Google Group Live Bridge */}
-      {showGoogleGroup && (
-        <section className="bg-zinc-900/75 border border-zinc-800 rounded-xl p-5 flex flex-col gap-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <Mail size={16} className="text-cyan-400 shrink-0" />
-                <h3 className="text-sm font-semibold text-zinc-100">
-                  Chiptune Revolutions (CR) Google Group Bridge
-                </h3>
-              </div>
-              <p className="text-xs text-zinc-400 font-sans mt-1 max-w-2xl">
-                Read and post messages directly to{' '}
-                <code className="text-cyan-300">{CR_GOOGLE_GROUP_EMAIL}</code>. Posting requires being signed in to both Aria48 Tracker and your Google account, and being a member of the Google Group.
-              </p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0 flex-wrap">
-              {gmailToken && (
-                <button
-                  type="button"
-                  onClick={() => void loadGroupMessages(gmailToken)}
-                  disabled={groupLoading}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <RefreshCw size={12} className={groupLoading ? 'animate-spin' : ''} />
-                  <span>Sync Messages</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setTryInlineGroupFrame((v) => !v)}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 transition whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {tryInlineGroupFrame ? 'Hide Inline Frame' : 'Legacy Inline Frame'}
-              </button>
-            </div>
-          </div>
-
-          {!gmailToken ? (
-            <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-              <div className="space-y-1">
-                <p className="text-xs font-semibold text-zinc-100">
-                  Connect Google to sync &amp; post group messages
-                </p>
-                <p className="text-xs text-zinc-400 font-sans">
-                  You are signed in to Aria48 Tracker. Re-connect Gmail to load messages from {CR_GOOGLE_GROUP_EMAIL} and send new posts or replies.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={handleSignIn}
-                disabled={isSigningIn}
-                className="px-4 py-2 bg-white hover:bg-zinc-100 text-zinc-900 rounded-lg text-xs font-semibold transition flex items-center gap-2 shadow cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
-              >
-                {isSigningIn ? (
-                  <RefreshCw size={14} className="animate-spin text-zinc-700" />
-                ) : (
-                  <Mail size={14} className="text-cyan-700" />
-                )}
-                <span>Connect Google Group (Gmail)</span>
-              </button>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-              {/* Incoming Google Group Messages */}
-              <div className="lg:col-span-7 flex flex-col gap-2.5">
-                <div className="flex items-center justify-between text-xs text-zinc-400">
-                  <span className="font-semibold text-zinc-200">
-                    Google Group Messages ({groupMessages.length})
-                  </span>
-                  <span className="text-[11px] text-emerald-400">Gmail Connected</span>
-                </div>
-
-                {groupError && (
-                  <div className="px-3 py-2 rounded-lg bg-red-950/60 border border-red-800/60 text-xs text-red-200 flex items-center justify-between gap-2">
-                    <span className="break-words">{groupError}</span>
-                    <button
-                      type="button"
-                      onClick={() => void loadGroupMessages(gmailToken)}
-                      className="text-xs underline text-red-200 hover:text-white shrink-0 cursor-pointer"
-                    >
-                      Retry
-                    </button>
-                  </div>
-                )}
-
-                {groupSuccess && (
-                  <div className="px-3 py-2 rounded-lg bg-emerald-950/50 border border-emerald-700/60 text-xs text-emerald-200 flex items-center gap-2">
-                    <CheckCircle2 size={14} className="shrink-0" />
-                    <span>{groupSuccess}</span>
-                  </div>
-                )}
-
-                {groupLoading ? (
-                  <div className="bg-zinc-950/60 border border-zinc-800 rounded-lg p-6 flex items-center justify-center gap-2 text-xs text-zinc-400">
-                    <RefreshCw size={14} className="animate-spin text-cyan-400" />
-                    <span>Fetching Google Group messages...</span>
-                  </div>
-                ) : groupMessages.length === 0 ? (
-                  <div className="bg-zinc-950/60 border border-zinc-800 rounded-lg p-6 text-center flex flex-col items-center gap-2">
-                    <Mail size={20} className="text-zinc-600" />
-                    <p className="text-xs font-medium text-zinc-200">
-                      No Google Group emails found in this account yet
-                    </p>
-                    <p className="text-[11px] text-zinc-400 font-sans max-w-md">
-                      Make sure this Google account is joined to the CR Google Group with email delivery enabled, or send the first topic using the composer.
-                    </p>
-                    <a
-                      href={GOOGLE_GROUP_MEMBERSHIP_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="mt-1 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-cyan-300 inline-flex items-center gap-1.5"
-                    >
-                      <span>Check Group Membership</span>
-                      <ExternalLink size={12} />
-                    </a>
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-2 max-h-[380px] overflow-y-auto pr-1">
-                    {groupMessages.map((msg) => {
-                      const isExpanded = expandedGroupMsgId === msg.id;
-                      return (
-                        <article
-                          key={msg.id}
-                          className="bg-zinc-950/80 border border-zinc-800 rounded-lg p-3 flex flex-col gap-1.5"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setExpandedGroupMsgId(isExpanded ? null : msg.id)}
-                              className="text-left min-w-0 flex-1 cursor-pointer"
-                            >
-                              <div className="text-xs font-semibold text-zinc-100 truncate">
-                                {msg.subject}
-                              </div>
-                              <div className="text-[11px] text-zinc-400 truncate mt-0.5">
-                                {msg.from}
-                                {msg.date ? ` · ${msg.date}` : ''}
-                              </div>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleStartReply(msg)}
-                              className="px-2 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] text-cyan-300 inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                              title="Reply to this Google Group thread"
-                            >
-                              <Reply size={11} />
-                              <span>Reply</span>
-                            </button>
-                          </div>
-                          <p
-                            className={`text-xs text-zinc-300 font-sans whitespace-pre-wrap break-words ${
-                              isExpanded ? '' : 'line-clamp-2 text-zinc-400'
-                            }`}
-                          >
-                            {isExpanded ? msg.body : msg.snippet}
-                          </p>
-                        </article>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Send / Reply Composer */}
-              <form
-                onSubmit={handleRequestSendGroupMessage}
-                className="lg:col-span-5 bg-zinc-950/75 border border-zinc-800 rounded-xl p-4 flex flex-col gap-3"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <h4 className="text-xs font-semibold text-zinc-100">
-                    {replyTarget ? 'Reply to Group Thread' : 'Send Message to Google Group'}
-                  </h4>
-                  {replyTarget && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setReplyTarget(null);
-                        setGroupSubject('');
-                      }}
-                      className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
-                    >
-                      Cancel Reply
-                    </button>
-                  )}
-                </div>
-
-                <div className="text-[11px] text-zinc-400 font-mono truncate">
-                  To: <span className="text-cyan-300">{CR_GOOGLE_GROUP_EMAIL}</span>
-                </div>
-
-                <input
-                  type="text"
-                  required
-                  value={groupSubject}
-                  onChange={(e) => setGroupSubject(e.target.value)}
-                  placeholder="Topic subject..."
-                  className="w-full bg-zinc-900 border border-zinc-800 focus:border-cyan-500 rounded-lg px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none font-sans"
-                />
-
-                <textarea
-                  required
-                  rows={5}
-                  value={groupBody}
-                  onChange={(e) => setGroupBody(e.target.value)}
-                  placeholder="Write your message for the Chiptune Revolutions Google Group..."
-                  className="w-full bg-zinc-900 border border-zinc-800 focus:border-cyan-500 rounded-lg px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none font-sans resize-y"
-                />
-
-                <button
-                  type="submit"
-                  disabled={!groupSubject.trim() || !groupBody.trim() || sendingGroupMsg}
-                  className="w-full py-2 px-4 bg-cyan-600 hover:bg-cyan-500 disabled:bg-zinc-800 disabled:text-zinc-500 text-white rounded-lg text-xs font-semibold transition flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <Send size={13} />
-                  <span>{replyTarget ? 'Review & Send Reply' : 'Review & Send to Group'}</span>
-                </button>
-              </form>
-            </div>
-          )}
-
-          {/* Direct Links Row */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-            <a
-              href={GOOGLE_GROUP_DIRECT_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="px-4 py-2.5 rounded-lg bg-cyan-600/15 hover:bg-cyan-600/25 border border-cyan-500/40 text-xs font-semibold text-cyan-200 transition flex items-center justify-between gap-2"
-            >
-              <span>Open Group Discussions</span>
-              <ExternalLink size={14} className="text-cyan-300 shrink-0" />
-            </a>
-
-            <a
-              href={GOOGLE_GROUP_POST_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="px-4 py-2.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 hover:border-emerald-500/50 text-xs font-semibold text-emerald-300 transition flex items-center justify-between gap-2"
-            >
-              <span>Start a New Topic</span>
-              <ExternalLink size={14} className="text-emerald-400 shrink-0" />
-            </a>
-
-            <a
-              href={GOOGLE_GROUP_MEMBERSHIP_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="px-4 py-2.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 hover:border-zinc-500 text-xs font-semibold text-zinc-200 transition flex items-center justify-between gap-2"
-            >
-              <span>Group Membership Settings</span>
-              <ExternalLink size={14} className="text-zinc-400 shrink-0" />
-            </a>
-          </div>
-
-          {tryInlineGroupFrame && (
-            <div className="flex flex-col gap-2">
-              <p className="text-[11px] text-amber-300/90 font-sans">
-                Note: Legacy inline frames are blocked inside most sandboxes, EXEs, and APKs due to Google's <code className="text-amber-200">X-Frame-Options: SAMEORIGIN</code> policy. Use the live bridge above instead.
-              </p>
-              <div className="w-full overflow-hidden rounded-lg border border-zinc-800 bg-white">
-                <iframe
-                  title="Chiptune Revolutions (CR) Google Group"
-                  src={buildGoogleGroupEmbedUrl()}
-                  allow="storage-access"
-                  referrerPolicy="no-referrer-when-downgrade"
-                  width="100%"
-                  height="640"
-                  className="w-full block border-0"
-                />
-              </div>
-            </div>
-          )}
-        </section>
-      )}
+      {renderGoogleGroupSection()}
 
       {/* Mandatory Confirmation Dialog for Sending a Message to the Google Group */}
-      {confirmSendOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="cr-confirm-send-title"
-        >
-          <div className="w-full max-w-md bg-zinc-900 border border-zinc-700 rounded-xl p-5 flex flex-col gap-4 shadow-2xl">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 id="cr-confirm-send-title" className="text-sm font-bold text-zinc-100">
-                  Confirm Sending Message to Google Group
-                </h3>
-                <p className="text-xs text-zinc-400 font-sans mt-1">
-                  This will email the message from <span className="text-zinc-200">{user.email}</span> to the entire CR Google Group.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setConfirmSendOpen(false)}
-                className="p-1 text-zinc-400 hover:text-white cursor-pointer"
-                aria-label="Cancel"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="bg-zinc-950 border border-zinc-800 rounded-lg p-3 text-xs flex flex-col gap-1.5">
-              <div>
-                <span className="text-zinc-500">To: </span>
-                <span className="font-mono text-cyan-300">{CR_GOOGLE_GROUP_EMAIL}</span>
-              </div>
-              <div>
-                <span className="text-zinc-500">Subject: </span>
-                <span className="text-zinc-100 font-semibold">{groupSubject}</span>
-              </div>
-              <div className="border-t border-zinc-800 pt-1.5 mt-1 text-zinc-300 font-sans whitespace-pre-wrap max-h-36 overflow-y-auto">
-                {groupBody}
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setConfirmSendOpen(false)}
-                disabled={sendingGroupMsg}
-                className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium cursor-pointer disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleConfirmSendGroupMessage()}
-                disabled={sendingGroupMsg}
-                className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              >
-                {sendingGroupMsg ? <RefreshCw size={13} className="animate-spin" /> : <Send size={13} />}
-                <span>{sendingGroupMsg ? 'Sending...' : 'Confirm & Send'}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {renderConfirmSendModal()}
 
       {/* Firestore Error Alert */}
       {firestoreError && (
