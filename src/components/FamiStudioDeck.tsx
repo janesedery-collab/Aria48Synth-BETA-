@@ -14,6 +14,7 @@ import {
   Radio,
   CheckCircle2,
   Trash2,
+  Lock,
 } from 'lucide-react';
 import FrameOrderMatrix from './FrameOrderMatrix';
 import {
@@ -69,6 +70,8 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dpcmInputRef = useRef<HTMLInputElement>(null);
+  const dpcmSlotInputRef = useRef<HTMLInputElement>(null);
+  const targetDpcmAddrRef = useRef<number | null>(null);
 
   useEffect(() => {
     const ctx = unlockAudioContextSync();
@@ -140,6 +143,25 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
       setTimeout(() => setStatusMsg(null), 4000);
     } catch (err: any) {
       setStatusMsg(`DPCM import failed: ${err?.message || 'Unsupported sample'}`);
+    }
+  };
+
+  const handleImportDpcmForSlot = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const targetAddr = targetDpcmAddrRef.current;
+    e.target.value = '';
+    targetDpcmAddrRef.current = null;
+    if (!file || targetAddr === null) return;
+    try {
+      const ctx = unlockAudioContextSync();
+      if (ctx) FamiStudioBridge.setHostAudioContext(ctx);
+      const buf = await file.arrayBuffer();
+      const res = await FamiStudioBridge.importAndOverrideNsfDpcmSlot(targetAddr, buf, file.name);
+      const hex = `$${targetAddr.toString(16).toUpperCase().padStart(4, '0')}`;
+      setStatusMsg(`Swapped NSF DPCM slot ${hex} → "${res.name}" (${res.bytes} B).`);
+      setTimeout(() => setStatusMsg(null), 4000);
+    } catch (err: any) {
+      setStatusMsg(`DPCM swap failed: ${err?.message || 'Unsupported sample'}`);
     }
   };
 
@@ -236,6 +258,13 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
         type="file"
         accept=".dmc,.bin,.wav,.mp3,.ogg,.flac"
         onChange={(e) => void handleImportDpcm(e)}
+        className="hidden"
+      />
+      <input
+        ref={dpcmSlotInputRef}
+        type="file"
+        accept=".dmc,.bin,.wav,.mp3,.ogg,.flac"
+        onChange={(e) => void handleImportDpcmForSlot(e)}
         className="hidden"
       />
 
@@ -547,19 +576,142 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
                     >
                       {s.name} ({s.data.byteLength} B)
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => FamiStudioBridge.removeDpcmSample(idx)}
-                      className="px-1.5 py-1 border-l border-zinc-700 text-zinc-500 hover:text-rose-400 hover:bg-zinc-800 cursor-pointer"
-                      title="Remove DPCM sample"
-                    >
-                      <Trash2 size={10} />
-                    </button>
+                    {s.locked ? (
+                      <span
+                        className="px-1.5 py-1 border-l border-zinc-700 text-zinc-500 flex items-center"
+                        title="Preinstalled DPCM sample (protected)"
+                      >
+                        <Lock size={10} />
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => FamiStudioBridge.removeDpcmSample(idx)}
+                        className="px-1.5 py-1 border-l border-zinc-700 text-zinc-500 hover:text-rose-400 hover:bg-zinc-800 cursor-pointer"
+                        title="Remove DPCM sample"
+                      >
+                        <Trash2 size={10} />
+                      </button>
+                    )}
                   </div>
                 ))
               )}
             </div>
           </div>
+
+          {/* Live NSF DPCM Drums Monitor & Swapper */}
+          {(snap.nsfActive || snap.nsfDpcmSlots.length > 0) && (
+            <div className="pt-2 border-t border-zinc-800/70 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-zinc-400">
+                  <Radio size={12} className="text-cyan-400" />
+                  <span>NSF DPCM Drums Used ({snap.nsfDpcmSlots.length})</span>
+                </div>
+                {snap.nsfDpcmSlots.some((s) => s.overrideName) && (
+                  <button
+                    type="button"
+                    onClick={() => FamiStudioBridge.clearAllNsfDpcmOverrides()}
+                    className="px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[9px] text-zinc-300 font-bold cursor-pointer"
+                  >
+                    Reset All
+                  </button>
+                )}
+              </div>
+
+              {snap.nsfDpcmSlots.length === 0 ? (
+                <span className="text-[10px] text-zinc-500">
+                  Play the NSF to detect which DPCM drum addresses ($C000+) it triggers.
+                </span>
+              ) : (
+                <div className="flex flex-col gap-1.5 max-h-[168px] overflow-y-auto pr-0.5">
+                  {snap.nsfDpcmSlots.map((slot) => {
+                    const hexAddr = `$${slot.addr.toString(16).toUpperCase().padStart(4, '0')}`;
+                    const selectedIdx = slot.overrideName
+                      ? project.dpcmSamples.findIndex((s) => s.name === slot.overrideName)
+                      : -1;
+                    return (
+                      <div
+                        key={slot.addr}
+                        className={`flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border transition ${
+                          slot.active
+                            ? 'bg-rose-950/40 border-rose-500/70 shadow-[0_0_10px_rgba(244,63,94,0.2)]'
+                            : slot.overrideName
+                              ? 'bg-cyan-950/25 border-cyan-700/50'
+                              : 'bg-zinc-900/60 border-zinc-800'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              slot.active
+                                ? 'bg-rose-400 shadow-[0_0_6px_rgba(251,113,133,0.9)]'
+                                : 'bg-zinc-600'
+                            }`}
+                          />
+                          <div className="min-w-0">
+                            <div className="text-[10.5px] font-bold text-zinc-100 tabular-nums flex items-center gap-1.5">
+                              <span className="text-cyan-300">{hexAddr}</span>
+                              <span className="text-zinc-500 font-normal">
+                                {slot.length}B · {(slot.hz / 1000).toFixed(1)}kHz
+                                {slot.loop ? ' · LOOP' : ''}
+                              </span>
+                            </div>
+                            <div className="text-[9px] text-zinc-400 tabular-nums">
+                              {slot.hits} hit{slot.hits === 1 ? '' : 's'}
+                              {slot.overrideName ? ` · Swapped: ${slot.overrideName}` : ' · Original NSF sample'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <select
+                            value={selectedIdx >= 0 ? String(selectedIdx) : 'orig'}
+                            onChange={(e) => {
+                              if (e.target.value === 'orig') {
+                                FamiStudioBridge.clearNsfDpcmOverride(slot.addr);
+                              } else {
+                                FamiStudioBridge.overrideNsfDpcmSlot(slot.addr, Number(e.target.value));
+                              }
+                            }}
+                            className="bg-zinc-950 border border-zinc-700 rounded px-1.5 py-1 text-[10px] text-zinc-200 max-w-[130px] focus:outline-none cursor-pointer"
+                            title={`Choose DPCM drum sample for ${hexAddr}`}
+                          >
+                            <option value="orig">Original NSF</option>
+                            {project.dpcmSamples.map((s, idx) => (
+                              <option key={idx} value={String(idx)}>
+                                {s.name}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              targetDpcmAddrRef.current = slot.addr;
+                              dpcmSlotInputRef.current?.click();
+                            }}
+                            className="px-1.5 py-1 rounded bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-cyan-300 text-[9.5px] font-bold cursor-pointer"
+                            title={`Upload custom .dmc or .wav to replace ${hexAddr}`}
+                          >
+                            Swap File
+                          </button>
+                          {slot.overrideName && (
+                            <button
+                              type="button"
+                              onClick={() => FamiStudioBridge.clearNsfDpcmOverride(slot.addr)}
+                              className="px-1.5 py-1 rounded bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-rose-300 text-[9.5px] cursor-pointer"
+                              title={`Revert ${hexAddr} back to original NSF sample`}
+                            >
+                              Orig
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
         </section>
       </div>
 

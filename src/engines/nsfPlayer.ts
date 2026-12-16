@@ -27,6 +27,18 @@ export interface NsfHeaderInfo {
   usesBankswitch: boolean;
 }
 
+export interface NsfDpcmSlotInfo {
+  addr: number;
+  length: number;
+  rateIdx: number;
+  hz: number;
+  loop: boolean;
+  hits: number;
+  active: boolean;
+  lastHitTime: number;
+  overrideName: string | null;
+}
+
 export interface NsfPlaybackState {
   active: boolean;
   playing: boolean;
@@ -34,6 +46,7 @@ export interface NsfPlaybackState {
   totalSongs: number;
   elapsedSec: number;
   activeNotes: number[]; // [pulse1, pulse2, tri, noise, dmcm] MIDI notes or -1
+  dpcmSlots: NsfDpcmSlotInfo[];
   error: string | null;
 }
 
@@ -389,6 +402,20 @@ class NesNoise {
   }
 }
 
+interface DpcmOverrideEntry {
+  name: string;
+  data: Uint8Array;
+}
+
+interface DpcmDetectedEntry {
+  addr: number;
+  length: number;
+  rateIdx: number;
+  loop: boolean;
+  hits: number;
+  lastHitTime: number;
+}
+
 class NesDmc {
   enabled = false;
   loop = false;
@@ -401,6 +428,46 @@ class NesDmc {
   shiftReg = 0;
   bitsRemaining = 0;
   timerCounter = 0;
+  private activeOverride: DpcmOverrideEntry | null = null;
+  private overrideOffset = 0;
+  private activeAddr = 0xc000;
+  private overrideMap = new Map<number, DpcmOverrideEntry>();
+  private detected = new Map<number, DpcmDetectedEntry>();
+
+  constructor(
+    sharedOverrides?: Map<number, DpcmOverrideEntry>,
+    sharedDetected?: Map<number, DpcmDetectedEntry>
+  ) {
+    if (sharedOverrides) this.overrideMap = sharedOverrides;
+    if (sharedDetected) this.detected = sharedDetected;
+  }
+
+  private startSample() {
+    this.activeAddr = this.sampleAddr;
+    this.curAddr = this.sampleAddr;
+    const now = performance.now();
+    const existing = this.detected.get(this.sampleAddr);
+    if (existing) {
+      existing.length = this.sampleLen;
+      existing.rateIdx = this.rateIdx;
+      existing.loop = this.loop;
+      existing.hits += 1;
+      existing.lastHitTime = now;
+    } else {
+      this.detected.set(this.sampleAddr, {
+        addr: this.sampleAddr,
+        length: this.sampleLen,
+        rateIdx: this.rateIdx,
+        loop: this.loop,
+        hits: 1,
+        lastHitTime: now,
+      });
+    }
+    const ov = this.overrideMap.get(this.sampleAddr) || null;
+    this.activeOverride = ov;
+    this.overrideOffset = 0;
+    this.bytesRemaining = ov ? ov.data.byteLength : this.sampleLen;
+  }
 
   write(reg: number, val: number) {
     if (reg === 0) {
@@ -419,9 +486,9 @@ class NesDmc {
     this.enabled = on;
     if (!on) {
       this.bytesRemaining = 0;
+      this.activeOverride = null;
     } else if (this.bytesRemaining === 0) {
-      this.curAddr = this.sampleAddr;
-      this.bytesRemaining = this.sampleLen;
+      this.startSample();
     }
   }
 
@@ -432,13 +499,16 @@ class NesDmc {
       this.timerCounter += period;
       if (this.bitsRemaining === 0) {
         if (this.bytesRemaining > 0) {
-          this.shiftReg = readMem(this.curAddr);
+          if (this.activeOverride && this.overrideOffset < this.activeOverride.data.byteLength) {
+            this.shiftReg = this.activeOverride.data[this.overrideOffset++];
+          } else {
+            this.shiftReg = readMem(this.curAddr);
+          }
           this.curAddr = this.curAddr === 0xffff ? 0x8000 : (this.curAddr + 1) & 0xffff;
           this.bytesRemaining--;
           this.bitsRemaining = 8;
           if (this.bytesRemaining === 0 && this.loop) {
-            this.curAddr = this.sampleAddr;
-            this.bytesRemaining = this.sampleLen;
+            this.startSample();
           }
         }
       }
@@ -453,6 +523,29 @@ class NesDmc {
         }
       }
     }
+  }
+
+  getSlots(pal: boolean): NsfDpcmSlotInfo[] {
+    const cpuHz = pal ? PAL_CPU_HZ : NTSC_CPU_HZ;
+    const table = pal ? DMC_PERIOD_PAL : DMC_PERIOD_NTSC;
+    const isPlayingDmc = this.enabled && this.bytesRemaining > 0;
+    return Array.from(this.detected.values())
+      .sort((a, b) => a.addr - b.addr)
+      .map((entry) => {
+        const period = table[entry.rateIdx] || 428;
+        const ov = this.overrideMap.get(entry.addr);
+        return {
+          addr: entry.addr,
+          length: entry.length,
+          rateIdx: entry.rateIdx,
+          hz: Math.round(cpuHz / period),
+          loop: entry.loop,
+          hits: entry.hits,
+          active: isPlayingDmc && this.activeAddr === entry.addr,
+          lastHitTime: entry.lastHitTime,
+          overrideName: ov ? ov.name : null,
+        };
+      });
   }
 
   output(): number {
@@ -486,7 +579,9 @@ export class NsfPlayer {
   private pulse2 = new NesPulse(false);
   private triangle = new NesTriangle();
   private noise = new NesNoise();
-  private dmc = new NesDmc();
+  private dpcmOverrides = new Map<number, DpcmOverrideEntry>();
+  private dpcmDetected = new Map<number, DpcmDetectedEntry>();
+  private dmc = new NesDmc(this.dpcmOverrides, this.dpcmDetected);
   private expansions = new NsfExpansionChips();
   private frameCounterMode = 0; // 0 = 4-step, 1 = 5-step
   private frameCycleAccum = 0;
@@ -569,8 +664,29 @@ export class NsfPlayer {
       totalSongs: this.header?.totalSongs || 1,
       elapsedSec: this.elapsedSec,
       activeNotes: notes,
+      dpcmSlots: this.dmc.getSlots(this.pal),
       error: this.error,
     };
+  }
+
+  public getDpcmSlots(): NsfDpcmSlotInfo[] {
+    return this.dmc.getSlots(this.pal);
+  }
+
+  public setDpcmOverride(addr: number, name: string, data: Uint8Array) {
+    this.dpcmOverrides.set(addr & 0xffff, { name, data: new Uint8Array(data) });
+  }
+
+  public clearDpcmOverride(addr: number) {
+    this.dpcmOverrides.delete(addr & 0xffff);
+  }
+
+  public clearAllDpcmOverrides() {
+    this.dpcmOverrides.clear();
+  }
+
+  public clearDetectedDpcmSlots() {
+    this.dpcmDetected.clear();
   }
 
   public load(buffer: ArrayBuffer, songIndex?: number): boolean {
@@ -584,6 +700,8 @@ export class NsfPlayer {
     this.pal = header.pal;
     this.useBankswitch = header.usesBankswitch;
     this.error = null;
+    this.dpcmDetected.clear();
+    this.dpcmOverrides.clear();
 
     const raw = new Uint8Array(buffer, 128);
     if (this.useBankswitch) {
@@ -714,7 +832,7 @@ export class NsfPlayer {
     this.pulse2 = new NesPulse(false);
     this.triangle = new NesTriangle();
     this.noise = new NesNoise();
-    this.dmc = new NesDmc();
+    this.dmc = new NesDmc(this.dpcmOverrides, this.dpcmDetected);
     this.expansions.reset(this.header.expansionByte);
     this.frameCycleAccum = 0;
     this.frameStep = 0;

@@ -7,7 +7,7 @@
 
 import { Channel } from '../types';
 import { MasterAudioRouter } from './MasterAudioRouter';
-import { NsfPlayer, parseNsfHeader } from './nsfPlayer';
+import { NsfPlayer, NsfDpcmSlotInfo, parseNsfHeader } from './nsfPlayer';
 import {
   FamiStudioChannel,
   FamiStudioChannelType,
@@ -65,6 +65,8 @@ export interface FamiStudioStateSnapshot {
   totalRows: number;
   progressRatio: number;
   activeNotes: number[];
+  nsfActive: boolean;
+  nsfDpcmSlots: NsfDpcmSlotInfo[];
 }
 
 function midiToHz(midi: number): number {
@@ -215,6 +217,8 @@ class FamiStudioBridgeEngine {
       totalRows,
       progressRatio: totalRows > 0 ? Math.max(0, Math.min(1, this.currentRow / totalRows)) : 0,
       activeNotes: [...this.activeNotesByCh],
+      nsfActive: this.nsfPlayer.isActive(),
+      nsfDpcmSlots: this.nsfPlayer.getDpcmSlots(),
     };
   }
 
@@ -594,7 +598,53 @@ class FamiStudioBridgeEngine {
 
   public removeDpcmSample(sampleIndex: number) {
     if (sampleIndex < 0 || sampleIndex >= this.project.dpcmSamples.length) return;
+    const removed = this.project.dpcmSamples[sampleIndex];
+    if (removed?.locked) return;
     this.project.dpcmSamples = this.project.dpcmSamples.filter((_, idx) => idx !== sampleIndex);
+    if (removed) {
+      for (const slot of this.nsfPlayer.getDpcmSlots()) {
+        if (slot.overrideName === removed.name) {
+          this.nsfPlayer.clearDpcmOverride(slot.addr);
+        }
+      }
+    }
+    this.notify();
+  }
+
+  public getNsfDpcmSlots(): NsfDpcmSlotInfo[] {
+    return this.nsfPlayer.getDpcmSlots();
+  }
+
+  public overrideNsfDpcmSlot(addr: number, sampleIndex: number) {
+    const sample = this.project.dpcmSamples[sampleIndex];
+    if (!sample) {
+      this.nsfPlayer.clearDpcmOverride(addr);
+    } else {
+      this.nsfPlayer.setDpcmOverride(addr, sample.name, sample.data);
+    }
+    this.notify();
+  }
+
+  public async importAndOverrideNsfDpcmSlot(
+    addr: number,
+    buffer: ArrayBuffer,
+    fileName: string
+  ): Promise<{ name: string; bytes: number }> {
+    const res = await this.importDpcmSample(buffer, fileName);
+    const sampleIndex = this.project.dpcmSamples.length - 1;
+    if (sampleIndex >= 0) {
+      this.overrideNsfDpcmSlot(addr, sampleIndex);
+    }
+    return res;
+  }
+
+  public clearNsfDpcmOverride(addr: number) {
+    this.nsfPlayer.clearDpcmOverride(addr);
+    this.notify();
+  }
+
+  public clearAllNsfDpcmOverrides() {
+    this.nsfPlayer.clearAllDpcmOverrides();
     this.notify();
   }
 

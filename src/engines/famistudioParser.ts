@@ -75,6 +75,7 @@ export interface FamiStudioDpcmSample {
   name: string;
   data: Uint8Array;
   pitch?: number;
+  locked?: boolean;
 }
 
 export interface FamiStudioNoteEvent {
@@ -377,8 +378,8 @@ export function createDefaultFamiStudioProject(name = 'FamiStudio NES Demo'): Fa
     numN163Channels: 1,
     instruments,
     dpcmSamples: [
-      { name: 'NES Kick', data: new Uint8Array([0xaa, 0x55, 0xfe, 0x01, 0xcc, 0x33]) },
-      { name: 'NES Snare', data: new Uint8Array([0x92, 0x49, 0xb6, 0x6d, 0xdb, 0x24]) },
+      { name: 'NES Kick', data: new Uint8Array([0xaa, 0x55, 0xfe, 0x01, 0xcc, 0x33]), locked: true },
+      { name: 'NES Snare', data: new Uint8Array([0x92, 0x49, 0xb6, 0x6d, 0xdb, 0x24]), locked: true },
     ],
     songs: [
       {
