@@ -1,8 +1,16 @@
 node_modules/
 build/
 dist/
+dev-dist/
 coverage/
 .DS_Store
 *.log
 .env*
 !.env.example
+firebase-applet-config.json
+firebase-applet-config.xml
+firebase-blueprint.json
+.private/
+*.secret.json
+*firebase-adminsdk*.json
+*serviceAccount*.json

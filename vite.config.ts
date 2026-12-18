@@ -53,6 +53,8 @@ function collectOfflineDistFiles(distDir: string): string[] {
         relPath === 'assets/aistudio' ||
         relPath.startsWith('assets/aistudio/') ||
         relPath === 'offline-apk-manifest.json' ||
+        relPath === 'firebase-applet-config.json' ||
+        relPath === 'firebase-blueprint.json' ||
         relPath === 'sw.js' ||
         relPath === 'registerSW.js' ||
         relPath.startsWith('workbox-')
@@ -221,11 +223,119 @@ function aria48OfflineApkBundlePlugin(rootDir: string): Plugin {
   };
 }
 
+function isBlockedConfigRequest(
+  rawUrl: string | undefined,
+  headers: Record<string, string | string[] | undefined>,
+  isDevServer: boolean
+): boolean {
+  const url = rawUrl || '/';
+  const pathname = url.split('?')[0].toLowerCase();
+
+  // Always block sensitive repo/config/rule files over HTTP
+  if (
+    pathname === '/.env' ||
+    pathname.startsWith('/.env.') ||
+    pathname === '/.git' ||
+    pathname.startsWith('/.git/') ||
+    pathname === '/.private' ||
+    pathname.startsWith('/.private/') ||
+    pathname === '/firestore.rules' ||
+    pathname === '/firebase-blueprint.json' ||
+    pathname === '/firebase-applet-config.xml' ||
+    pathname === '/metadata.json' ||
+    pathname === '/package.json' ||
+    pathname === '/package-lock.json' ||
+    pathname === '/tsconfig.json' ||
+    pathname.endsWith('.secret.json') ||
+    pathname.includes('firebase-adminsdk') ||
+    pathname.includes('serviceaccount')
+  ) {
+    return true;
+  }
+
+  // Block direct downloads of firebase-applet-config.json;
+  // in dev mode, only allow Vite's internal ESM module import requests.
+  if (pathname === '/firebase-applet-config.json' || pathname.endsWith('/firebase-applet-config.json')) {
+    if (!isDevServer) return true;
+    const secFetchDest = String(headers['sec-fetch-dest'] || '').toLowerCase();
+    const isViteEsmImport = secFetchDest === 'script' || url.includes('?import') || url.includes('&import');
+    return !isViteEsmImport;
+  }
+
+  return false;
+}
+
+function aria48ConfigGuardPlugin(rootDir: string): Plugin {
+  const VIRTUAL_FIREBASE_CFG_ID = '\0aria48:firebase-config';
+  const privateConfigPath = path.join(rootDir, '.private', 'firebase-applet-config.json');
+  const rootConfigPath = path.join(rootDir, 'firebase-applet-config.json');
+
+  return {
+    name: 'aria48-config-guard',
+    resolveId(source) {
+      if (
+        source === '../../firebase-applet-config.json' ||
+        source === './firebase-applet-config.json' ||
+        source === '/firebase-applet-config.json'
+      ) {
+        if (fs.existsSync(privateConfigPath)) {
+          return privateConfigPath;
+        }
+        if (fs.existsSync(rootConfigPath)) {
+          return null; // Use standard resolution to root firebase-applet-config.json
+        }
+        // GitHub/CI fallback when firebase-applet-config.json is excluded by .gitignore
+        return VIRTUAL_FIREBASE_CFG_ID;
+      }
+      return null;
+    },
+    load(id) {
+      if (id !== VIRTUAL_FIREBASE_CFG_ID) return null;
+      const fallbackConfig = {
+        projectId: process.env.VITE_FIREBASE_PROJECT_ID || '',
+        appId: process.env.VITE_FIREBASE_APP_ID || '',
+        apiKey: process.env.VITE_FIREBASE_API_KEY || '',
+        authDomain: process.env.VITE_FIREBASE_AUTH_DOMAIN || '',
+        firestoreDatabaseId: process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || '',
+        storageBucket: process.env.VITE_FIREBASE_STORAGE_BUCKET || '',
+        messagingSenderId: process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
+        measurementId: '',
+        oAuthClientId: process.env.VITE_FIREBASE_OAUTH_CLIENT_ID || '',
+        recaptchaSiteKey: '',
+      };
+      return `export default ${JSON.stringify(fallbackConfig)};`;
+    },
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        if (isBlockedConfigRequest(req.url, req.headers, true)) {
+          res.statusCode = 403;
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.end('403 Forbidden');
+          return;
+        }
+        next();
+      });
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use((req, res, next) => {
+        if (isBlockedConfigRequest(req.url, req.headers, false)) {
+          res.statusCode = 403;
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.end('403 Forbidden');
+          return;
+        }
+        next();
+      });
+    },
+  };
+}
+
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      aria48ConfigGuardPlugin(__dirname),
       aria48OfflineApkBundlePlugin(__dirname),
       VitePWA({
         registerType: 'autoUpdate',
@@ -273,8 +383,11 @@ export default defineConfig(() => {
         },
         workbox: {
           cleanupOutdatedCaches: true,
+          skipWaiting: true,
+          clientsClaim: true,
           maximumFileSizeToCacheInBytes: 24 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,wasm,woff,woff2}'],
+          globIgnores: ['**/assets/aistudio/**', '**/offline-apk-manifest.json'],
           navigateFallbackDenylist: [/^\/privacy\.html$/, /^\/terms\.html$/],
           runtimeCaching: [
             {
@@ -310,6 +423,11 @@ export default defineConfig(() => {
         'react-dom',
         'lucide-react',
         'fflate',
+        'three',
+        'motion/react',
+        'spessasynth_core',
+        'spessasynth_lib',
+        'webaudio-tinysynth',
         'firebase/app',
         'firebase/auth',
         'firebase/firestore',
@@ -318,12 +436,18 @@ export default defineConfig(() => {
     build: {
       target: ['es2022', 'chrome120', 'edge120', 'firefox120', 'safari17.4'],
       cssTarget: ['chrome120', 'edge120', 'firefox120', 'safari17.4'],
+      sourcemap: false,
+      reportCompressedSize: false,
+      chunkSizeWarningLimit: 1200,
       rollupOptions: {
         output: {
           manualChunks: {
             react: ['react', 'react-dom'],
             firebase: ['firebase/app', 'firebase/auth', 'firebase/firestore'],
             icons: ['lucide-react'],
+            synth: ['spessasynth_core', 'spessasynth_lib', 'webaudio-tinysynth'],
+            three: ['three'],
+            motion: ['motion/react'],
           },
         },
       },

@@ -3,6 +3,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  limit,
   onSnapshot,
   orderBy,
   query,
@@ -76,7 +77,7 @@ export function subscribeCrQuestions(
   onError: (err: Error) => void
 ): () => void {
   const colRef = collection(db, 'cr_questions');
-  const q = query(colRef, orderBy('createdAt', 'desc'));
+  const q = query(colRef, orderBy('createdAt', 'desc'), limit(40));
 
   return onSnapshot(
     q,
@@ -116,7 +117,7 @@ export function subscribeCrReplies(
 ): () => void {
   const path = `cr_questions/${questionId}/replies`;
   const repliesRef = collection(db, 'cr_questions', questionId, 'replies');
-  const q = query(repliesRef, orderBy('createdAt', 'asc'));
+  const q = query(repliesRef, orderBy('createdAt', 'asc'), limit(50));
 
   return onSnapshot(
     q,

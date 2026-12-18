@@ -77,6 +77,34 @@ function extractPlainTextBody(payload: any): string {
   return '';
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRateLimitBody(status: number, bodyText: string): boolean {
+  if (status === 429) return true;
+  if (status === 403) {
+    return /rateLimitExceeded|userRateLimitExceeded|quotaExceeded|rate\s*exceeded|too\s*many\s*requests/i.test(
+      bodyText
+    );
+  }
+  return false;
+}
+
+async function fetchGmailWithBackoff(url: string, init: RequestInit, retries = 1): Promise<Response> {
+  let attempt = 0;
+  while (true) {
+    const res = await fetch(url, init);
+    if (res.status !== 429 || attempt >= retries) {
+      return res;
+    }
+    const retryAfterSec = Number(res.headers.get('retry-after') || '0');
+    const waitMs = retryAfterSec > 0 ? Math.min(5000, retryAfterSec * 1000) : 750 * (attempt + 1);
+    await sleep(waitMs);
+    attempt++;
+  }
+}
+
 export async function fetchGoogleGroupMessages(
   accessToken: string,
   maxResults = 15
@@ -88,17 +116,24 @@ export async function fetchGoogleGroupMessages(
   const query = encodeURIComponent(
     `(to:${CR_GOOGLE_GROUP_EMAIL} OR from:${CR_GOOGLE_GROUP_EMAIL} OR list:${CR_GOOGLE_GROUP_SLUG}.googlegroups.com)`
   );
-  const listRes = await fetch(
+  const listRes = await fetchGmailWithBackoff(
     `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${query}&maxResults=${maxResults}`,
     {
       headers: { Authorization: `Bearer ${accessToken}` },
     }
   );
 
-  if (listRes.status === 401 || listRes.status === 403) {
-    throw new GmailAuthError('Your Gmail session expired or lacks permission. Please sign in again.', listRes.status);
+  if (listRes.status === 401) {
+    throw new GmailAuthError('Your Gmail session expired. Please reconnect your Google account.', 401);
   }
   if (!listRes.ok) {
+    const errText = await listRes.text().catch(() => '');
+    if (isRateLimitBody(listRes.status, errText)) {
+      throw new Error('Gmail API rate limit reached. Please wait a few seconds before syncing again.');
+    }
+    if (listRes.status === 403) {
+      throw new GmailAuthError('Your Gmail session lacks permission. Please sign in again.', 403);
+    }
     throw new Error(`Failed to load Google Group messages (${listRes.status}).`);
   }
 
@@ -109,34 +144,42 @@ export async function fetchGoogleGroupMessages(
 
   if (refs.length === 0) return [];
 
-  const details = await Promise.all(
-    refs.map(async (ref): Promise<GoogleGroupMessage | null> => {
-      try {
-        const res = await fetch(
-          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(ref.id)}?format=full`,
-          {
-            headers: { Authorization: `Bearer ${accessToken}` },
-          }
-        );
-        if (!res.ok) return null;
-        const msg = await res.json();
-        const headers = msg?.payload?.headers as Array<{ name: string; value: string }> | undefined;
-        const bodyText = extractPlainTextBody(msg?.payload).trim();
-        return {
-          id: msg.id,
-          threadId: msg.threadId,
-          subject: getHeader(headers, 'Subject') || '(No Subject)',
-          from: getHeader(headers, 'From') || 'CR Member',
-          date: getHeader(headers, 'Date') || '',
-          snippet: msg.snippet || '',
-          body: bodyText || msg.snippet || '',
-          messageIdHeader: getHeader(headers, 'Message-ID') || getHeader(headers, 'Message-Id') || undefined,
-        };
-      } catch {
-        return null;
-      }
-    })
-  );
+  // Fetch message details in small throttled batches (3 at a time) to avoid Gmail per-second rate limits
+  const details: Array<GoogleGroupMessage | null> = [];
+  const BATCH_SIZE = 3;
+  for (let i = 0; i < refs.length; i += BATCH_SIZE) {
+    if (i > 0) await sleep(80);
+    const batch = refs.slice(i, i + BATCH_SIZE);
+    const batchResults = await Promise.all(
+      batch.map(async (ref): Promise<GoogleGroupMessage | null> => {
+        try {
+          const res = await fetchGmailWithBackoff(
+            `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(ref.id)}?format=full`,
+            {
+              headers: { Authorization: `Bearer ${accessToken}` },
+            }
+          );
+          if (!res.ok) return null;
+          const msg = await res.json();
+          const headers = msg?.payload?.headers as Array<{ name: string; value: string }> | undefined;
+          const bodyText = extractPlainTextBody(msg?.payload).trim();
+          return {
+            id: msg.id,
+            threadId: msg.threadId,
+            subject: getHeader(headers, 'Subject') || '(No Subject)',
+            from: getHeader(headers, 'From') || 'CR Member',
+            date: getHeader(headers, 'Date') || '',
+            snippet: msg.snippet || '',
+            body: bodyText || msg.snippet || '',
+            messageIdHeader: getHeader(headers, 'Message-ID') || getHeader(headers, 'Message-Id') || undefined,
+          };
+        } catch {
+          return null;
+        }
+      })
+    );
+    details.push(...batchResults);
+  }
 
   return details.filter((m): m is GoogleGroupMessage => Boolean(m));
 }
@@ -189,11 +232,17 @@ export async function sendGoogleGroupMessage(
     body: JSON.stringify(payload),
   });
 
-  if (res.status === 401 || res.status === 403) {
-    throw new GmailAuthError('Your Gmail session expired or lacks send permission. Please sign in again.', res.status);
+  if (res.status === 401) {
+    throw new GmailAuthError('Your Gmail session expired. Please reconnect your Google account.', 401);
   }
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    if (isRateLimitBody(res.status, errText)) {
+      throw new Error('Gmail rate limit reached. Please wait a moment and try sending again.');
+    }
+    if (res.status === 403) {
+      throw new GmailAuthError('Your Gmail session lacks send permission. Please sign in again.', 403);
+    }
     throw new Error(`Failed to send message to Google Group (${res.status}). ${errText}`);
   }
 

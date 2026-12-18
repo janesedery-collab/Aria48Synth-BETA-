@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -133,21 +133,29 @@ interface QuestionThreadProps {
   onActionError: (msg: string) => void;
 }
 
-function QuestionThread({ question, currentUserId, onActionError }: QuestionThreadProps) {
+function QuestionThread({
+  question,
+  currentUserId,
+  onActionError,
+}: QuestionThreadProps) {
+  const [repliesExpanded, setRepliesExpanded] = useState(false);
   const [replies, setReplies] = useState<CrReply[]>([]);
-  const [repliesLoading, setRepliesLoading] = useState(true);
+  const [repliesLoading, setRepliesLoading] = useState(false);
+  const [repliesLoadedOnce, setRepliesLoadedOnce] = useState(false);
   const [replyText, setReplyText] = useState('');
   const [submittingReply, setSubmittingReply] = useState(false);
   const [togglingStatus, setTogglingStatus] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
+    if (!repliesExpanded) return;
     setRepliesLoading(true);
     const unsub = subscribeCrReplies(
       question.id,
       (items) => {
         setReplies(items);
         setRepliesLoading(false);
+        setRepliesLoadedOnce(true);
       },
       (err) => {
         setRepliesLoading(false);
@@ -155,7 +163,7 @@ function QuestionThread({ question, currentUserId, onActionError }: QuestionThre
       }
     );
     return () => unsub();
-  }, [question.id, onActionError]);
+  }, [question.id, repliesExpanded, onActionError]);
 
   const handleToggleStatus = async () => {
     setTogglingStatus(true);
@@ -176,6 +184,7 @@ function QuestionThread({ question, currentUserId, onActionError }: QuestionThre
     try {
       await createCrReply(question.id, trimmed);
       setReplyText('');
+      setRepliesExpanded(true);
     } catch (err: any) {
       onActionError(err?.message || 'Unable to post reply.');
     } finally {
@@ -264,15 +273,25 @@ function QuestionThread({ question, currentUserId, onActionError }: QuestionThre
       {/* Replies Section separated by hairline divider (no nested cards) */}
       <div className="border-t border-zinc-800/80 pt-3 pl-12 flex flex-col gap-3">
         <div className="flex items-center justify-between text-xs text-zinc-400">
-          <span className="font-medium text-zinc-300 flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setRepliesExpanded((prev) => !prev)}
+            className="font-medium text-zinc-300 hover:text-cyan-300 flex items-center gap-1.5 cursor-pointer transition"
+          >
             <MessageSquare size={13} className="text-zinc-500" />
             <span className="tabular-nums">
-              {repliesLoading ? 'Loading replies...' : `${replies.length} ${replies.length === 1 ? 'Reply' : 'Replies'}`}
+              {repliesExpanded
+                ? repliesLoading
+                  ? 'Loading replies...'
+                  : `Hide Replies (${replies.length})`
+                : repliesLoadedOnce
+                  ? `Show Replies (${replies.length})`
+                  : 'View Replies'}
             </span>
-          </span>
+          </button>
         </div>
 
-        {replies.length > 0 && (
+        {repliesExpanded && replies.length > 0 && (
           <div className="flex flex-col divide-y divide-zinc-800/60">
             {replies.map((reply) => (
               <div key={reply.id} className="py-2.5 first:pt-0 last:pb-0 flex items-start gap-2.5">
@@ -416,7 +435,19 @@ function ChiptuneRevolutionsHubInner() {
   const [secondaryEmail, setSecondaryEmail] = useState<string | null>(
     () => getSecondaryUserEmail() || loadSecondarySessionCookie()?.email || null
   );
+  const groupFetchInFlightRef = useRef<string | null>(null);
+  const lastFetchedGroupTokenRef = useRef<string | null>(null);
   const embeddedWebView = useMemo(() => isEmbeddedWebView(), []);
+  const formatFirestoreAlert = useCallback((rawMsg: string) => {
+    if (/quota\s*exceeded|resource-exhausted|rate\s*exceeded|too\s*many\s*requests/i.test(rawMsg)) {
+      return 'Firestore daily quota or rate limit exceeded (resets midnight Pacific). Manage quota at https://console.firebase.google.com/project/hypnagogic-smoke-ppp0d/firestore/databases/ai-studio-e6c0dc76-fdd6-4bd7-9fe0-04c357ae8248/data?openUpgradeDialog=true';
+    }
+    return rawMsg;
+  }, []);
+  const handleActionError = useCallback(
+    (msg: string) => setFirestoreError(formatFirestoreAlert(msg)),
+    [formatFirestoreAlert]
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -458,34 +489,49 @@ function ChiptuneRevolutionsHubInner() {
     };
   }, []);
 
-  const loadGroupMessages = async (tokenOverride?: string | null) => {
-    const tok = tokenOverride ?? gmailToken;
-    if (!tok) return;
-    setGroupLoading(true);
-    setGroupError(null);
-    try {
-      const items = await fetchGoogleGroupMessages(tok, 15);
-      setGroupMessages(items);
-    } catch (err: any) {
-      if (err instanceof GmailAuthError) {
-        clearSecondaryAccessToken();
-        setGmailToken(null);
-        setUsingSecondaryOAuth(false);
+  const loadGroupMessages = useCallback(
+    async (tokenOverride?: string | null, force = false) => {
+      const tok = tokenOverride ?? gmailToken;
+      if (!tok) return;
+      if (!force && (groupFetchInFlightRef.current === tok || lastFetchedGroupTokenRef.current === tok)) {
+        return;
       }
-      setGroupError(err?.message || 'Could not load Google Group messages.');
-    } finally {
-      setGroupLoading(false);
-    }
-  };
+      groupFetchInFlightRef.current = tok;
+      setGroupLoading(true);
+      setGroupError(null);
+      try {
+        const items = await fetchGoogleGroupMessages(tok, 10);
+        lastFetchedGroupTokenRef.current = tok;
+        setGroupMessages(items);
+      } catch (err: any) {
+        if (err instanceof GmailAuthError) {
+          clearSecondaryAccessToken();
+          lastFetchedGroupTokenRef.current = null;
+          setGmailToken(null);
+          setUsingSecondaryOAuth(false);
+        }
+        setGroupError(err?.message || 'Could not load Google Group messages.');
+      } finally {
+        if (groupFetchInFlightRef.current === tok) {
+          groupFetchInFlightRef.current = null;
+        }
+        setGroupLoading(false);
+      }
+    },
+    [gmailToken]
+  );
+
+  const hasActiveAuth = Boolean(user);
+  const currentUserUid = user?.uid || '';
 
   useEffect(() => {
-    if ((user || usingSecondaryOAuth) && gmailToken && showGoogleGroup) {
+    if ((hasActiveAuth || usingSecondaryOAuth) && gmailToken && showGoogleGroup) {
       void loadGroupMessages(gmailToken);
     }
-  }, [user, usingSecondaryOAuth, gmailToken, showGoogleGroup]);
+  }, [hasActiveAuth, usingSecondaryOAuth, gmailToken, showGoogleGroup, loadGroupMessages]);
 
   useEffect(() => {
-    if (!authReady || !user) return;
+    if (!authReady || !currentUserUid) return;
     setQuestionsLoading(true);
     setFirestoreError(null);
 
@@ -496,12 +542,12 @@ function ChiptuneRevolutionsHubInner() {
       },
       (err) => {
         setQuestionsLoading(false);
-        setFirestoreError(err.message);
+        setFirestoreError(formatFirestoreAlert(err.message));
       }
     );
 
     return () => unsub();
-  }, [authReady, user]);
+  }, [authReady, currentUserUid, formatFirestoreAlert]);
 
   const handleSignIn = async () => {
     setIsSigningIn(true);
@@ -542,7 +588,6 @@ function ChiptuneRevolutionsHubInner() {
       setUsingSecondaryOAuth(true);
       setSecondaryEmail(result.email || hintEmail || null);
       setSavedWorkspaceCookie(loadSecondarySessionCookie());
-      void loadGroupMessages(result.accessToken);
     } catch (err: any) {
       const msg = err?.message || 'Google Workspace / Group connection failed.';
       setAuthError(msg);
@@ -555,6 +600,7 @@ function ChiptuneRevolutionsHubInner() {
   const handleDisconnectBackupWorkspace = () => {
     clearSecondaryAccessToken();
     clearSecondarySessionCookie();
+    lastFetchedGroupTokenRef.current = null;
     setSavedWorkspaceCookie(null);
     setSecondaryEmail(null);
     setUsingSecondaryOAuth(false);
@@ -578,6 +624,7 @@ function ChiptuneRevolutionsHubInner() {
       clearSecondaryAccessToken();
       clearSecondarySessionCookie();
       clearFirebaseSessionCookie();
+      lastFetchedGroupTokenRef.current = null;
       setSavedWorkspaceCookie(null);
       setSavedFirebaseCookie(null);
       setSecondaryEmail(null);
@@ -632,11 +679,12 @@ function ChiptuneRevolutionsHubInner() {
       setReplyTarget(null);
       setGroupSuccess(`Sent to ${CR_GOOGLE_GROUP_EMAIL}.`);
       setTimeout(() => setGroupSuccess(null), 5000);
-      setTimeout(() => void loadGroupMessages(gmailToken), 2000);
+      setTimeout(() => void loadGroupMessages(gmailToken, true), 2000);
     } catch (err: any) {
       setConfirmSendOpen(false);
       if (err instanceof GmailAuthError) {
         clearSecondaryAccessToken();
+        lastFetchedGroupTokenRef.current = null;
         setGmailToken(null);
         setUsingSecondaryOAuth(false);
       }
@@ -651,7 +699,7 @@ function ChiptuneRevolutionsHubInner() {
     setFirestoreError(null);
     setSubmittingQuestion(true);
     try {
-      await createCrQuestion({ subject, details, category });
+      await createCrQuestion({ subject, details: details.trim(), category });
       setSubject('');
       setDetails('');
     } catch (err: any) {
@@ -784,7 +832,7 @@ function ChiptuneRevolutionsHubInner() {
             {gmailToken && (
               <button
                 type="button"
-                onClick={() => void loadGroupMessages(gmailToken)}
+                onClick={() => void loadGroupMessages(gmailToken, true)}
                 disabled={groupLoading}
                 className="px-3 py-1.5 rounded-lg text-xs font-medium bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
@@ -872,7 +920,7 @@ function ChiptuneRevolutionsHubInner() {
                   <span className="break-words">{groupError}</span>
                   <button
                     type="button"
-                    onClick={() => void loadGroupMessages(gmailToken)}
+                    onClick={() => void loadGroupMessages(gmailToken, true)}
                     className="text-xs underline text-red-200 hover:text-white shrink-0 cursor-pointer"
                   >
                     Retry
@@ -1508,7 +1556,7 @@ function ChiptuneRevolutionsHubInner() {
                   <QuestionThread
                     question={q}
                     currentUserId={user.uid}
-                    onActionError={(msg) => setFirestoreError(msg)}
+                    onActionError={handleActionError}
                   />
                 </div>
               ))}

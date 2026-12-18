@@ -9,15 +9,23 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import {
+import type {
   ArchiveMusicCategory,
   ArchiveMusicEntry,
   ArchiveScanResult,
-  extractEntryFromArchive,
-  formatEntryBytes,
-  isArchiveFileName,
-  scanArchiveFile,
 } from '../utils/archiveScanner';
+
+function isArchiveFileName(fileName: string): boolean {
+  const lower = (fileName || '').trim().toLowerCase();
+  return lower.endsWith('.zip') || lower.endsWith('.rar');
+}
+
+function formatEntryBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 export interface ArchiveSelectionResult {
   fileName: string;
@@ -83,6 +91,7 @@ export async function requestArchiveMusicSelection(
   archiveName: string,
   buffer: ArrayBuffer
 ): Promise<ArchiveSelectionResult | null> {
+  const { scanArchiveFile, extractEntryFromArchive } = await import('../utils/archiveScanner');
   const scanResult = await scanArchiveFile(archiveName, buffer);
 
   // Fast-path: single unencrypted music/tracker file inside archive -> extract right away
@@ -223,6 +232,7 @@ export const ArchivePickerModalHost: React.FC = () => {
     setRescanning(true);
     setExtractError(null);
     try {
+      const { scanArchiveFile } = await import('../utils/archiveScanner');
       const nextScan = await scanArchiveFile(request.archiveName, request.rawBuffer, {
         password,
       });
@@ -248,6 +258,7 @@ export const ArchivePickerModalHost: React.FC = () => {
     setExtractingPath(entry.archivePath);
     setExtractError(null);
     try {
+      const { extractEntryFromArchive } = await import('../utils/archiveScanner');
       const buffer = await extractEntryFromArchive(
         request.archiveName,
         request.rawBuffer,

@@ -45,6 +45,27 @@ export class WorkspaceApiError extends Error {
   }
 }
 
+function isWorkspaceRateLimit(status: number, bodyText: string): boolean {
+  if (status === 429) return true;
+  if (status === 403) {
+    return /rateLimitExceeded|userRateLimitExceeded|quotaExceeded|rate\s*exceeded|too\s*many\s*requests/i.test(
+      bodyText
+    );
+  }
+  return false;
+}
+
+async function fetchWorkspaceWithBackoff(url: string, init: RequestInit): Promise<Response> {
+  const res = await fetch(url, init);
+  if (res.status === 429) {
+    const retryAfterSec = Number(res.headers.get('retry-after') || '0');
+    const waitMs = retryAfterSec > 0 ? Math.min(4000, retryAfterSec * 1000) : 750;
+    await new Promise((r) => setTimeout(r, waitMs));
+    return fetch(url, init);
+  }
+  return res;
+}
+
 export async function listDriveFolderFiles(
   accessToken: string,
   folderId: string,
@@ -55,20 +76,32 @@ export async function listDriveFolderFiles(
   }
   const q = encodeURIComponent(`'${folderId}' in parents and trashed = false`);
   const fields = encodeURIComponent('files(id,name,mimeType,size,modifiedTime,webViewLink)');
-  const res = await fetch(
+  const res = await fetchWorkspaceWithBackoff(
     `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=${pageSize}&orderBy=modifiedTime%20desc&fields=${fields}&supportsAllDrives=true&includeItemsFromAllDrives=true`,
     {
       headers: { Authorization: `Bearer ${accessToken}` },
     }
   );
-  if (res.status === 401 || res.status === 403) {
+  if (res.status === 401) {
     throw new WorkspaceApiError(
-      'Your Google session expired or lacks Drive permission. Please reconnect Google.',
-      res.status
+      'Your Google session expired. Please reconnect Google.',
+      401
     );
   }
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    if (isWorkspaceRateLimit(res.status, errText)) {
+      throw new WorkspaceApiError(
+        'Google Drive rate limit reached. Please wait a few seconds before refreshing.',
+        429
+      );
+    }
+    if (res.status === 403) {
+      throw new WorkspaceApiError(
+        'Your Google session lacks Drive permission. Please reconnect Google.',
+        403
+      );
+    }
     throw new WorkspaceApiError(`Google Drive error (${res.status}). ${errText}`, res.status);
   }
   const data = await res.json();
@@ -99,14 +132,23 @@ export async function uploadFileToDriveFolder(
       body: form,
     }
   );
-  if (res.status === 401 || res.status === 403) {
+  if (res.status === 401) {
     throw new WorkspaceApiError(
-      'Your Google session expired or lacks Drive upload permission. Please reconnect Google.',
-      res.status
+      'Your Google session expired. Please reconnect Google.',
+      401
     );
   }
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    if (isWorkspaceRateLimit(res.status, errText)) {
+      throw new WorkspaceApiError('Google Drive upload rate limit reached. Please wait a moment and try again.', 429);
+    }
+    if (res.status === 403) {
+      throw new WorkspaceApiError(
+        'Your Google session lacks Drive upload permission. Please reconnect Google.',
+        403
+      );
+    }
     throw new WorkspaceApiError(`Google Drive upload failed (${res.status}). ${errText}`, res.status);
   }
   return res.json();
@@ -116,7 +158,7 @@ export async function listChatSpaces(accessToken: string): Promise<ChatSpaceItem
   if (!accessToken) {
     throw new WorkspaceApiError('Please connect your Google account to access Google Chat.', 401);
   }
-  const res = await fetch('https://chat.googleapis.com/v1/spaces?pageSize=25', {
+  const res = await fetchWorkspaceWithBackoff('https://chat.googleapis.com/v1/spaces?pageSize=25', {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (res.status === 404) {
@@ -127,14 +169,20 @@ export async function listChatSpaces(accessToken: string): Promise<ChatSpaceItem
       true
     );
   }
-  if (res.status === 401 || res.status === 403) {
-    throw new WorkspaceApiError(
-      'Google Chat requires a Business or Enterprise Google Workspace account with permission enabled.',
-      res.status
-    );
+  if (res.status === 401) {
+    throw new WorkspaceApiError('Your Google session expired. Please reconnect Google.', 401);
   }
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    if (isWorkspaceRateLimit(res.status, errText)) {
+      throw new WorkspaceApiError('Google Chat rate limit reached. Please wait a few seconds and retry.', 429);
+    }
+    if (res.status === 403) {
+      throw new WorkspaceApiError(
+        'Google Chat requires a Business or Enterprise Google Workspace account with permission enabled.',
+        403
+      );
+    }
     throw new WorkspaceApiError(`Google Chat error (${res.status}). ${errText}`, res.status);
   }
   const data = await res.json();
@@ -149,7 +197,7 @@ export async function listChatMessages(
   if (!accessToken) {
     throw new WorkspaceApiError('Please connect your Google account to read Google Chat messages.', 401);
   }
-  const res = await fetch(
+  const res = await fetchWorkspaceWithBackoff(
     `https://chat.googleapis.com/v1/${spaceName}/messages?pageSize=${pageSize}&orderBy=createTime%20desc`,
     {
       headers: { Authorization: `Bearer ${accessToken}` },
@@ -164,6 +212,10 @@ export async function listChatMessages(
     );
   }
   if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    if (isWorkspaceRateLimit(res.status, errText)) {
+      throw new WorkspaceApiError('Google Chat rate limit reached. Please wait a few seconds and retry.', 429);
+    }
     throw new WorkspaceApiError(`Failed to load Google Chat messages (${res.status}).`, res.status);
   }
   const data = await res.json();

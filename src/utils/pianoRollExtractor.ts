@@ -22,6 +22,7 @@ export interface PianoChannelSummary {
   channel: number;
   name: string;
   isDrum: boolean;
+  gmProgram?: number;
   noteCount: number;
   hasSlides: boolean;
 }
@@ -310,6 +311,7 @@ export function extractPianoTimelineFromBasicMidi(
           channel: ch,
           name,
           isDrum: Boolean(isDrumCh[ch]),
+          gmProgram: prog,
           noteCount: noteCounts[ch],
           hasSlides: Boolean(chHasSlides[ch])
         });

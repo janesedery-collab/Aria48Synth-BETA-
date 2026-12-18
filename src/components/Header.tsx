@@ -1,14 +1,14 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { Suspense, useState, useEffect, useRef } from 'react';
 import { Play, Square, Radio, Car, ShieldAlert, Cable, Upload, Download, Sliders, History, Disc3, Share2, CheckCircle2, Minus, Plus, Cloud } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { parseChiptuneFileAsync } from '../utils/chiptuneParsers';
 import { Channel } from '../types';
-import ExportStudioModal from './ExportStudioModal';
-import MidiControllerModal from './MidiControllerModal';
-import RecentSongsModal from './RecentSongsModal';
-import ShareApkModal from './ShareApkModal';
-import CloudSongsModal from './CloudSongsModal';
 import { addRecentSong, loadRecentSongById, RecentSong } from '../utils/recentSongsManager';
+
+const ExportStudioModal = React.lazy(() => import('./ExportStudioModal'));
+const MidiControllerModal = React.lazy(() => import('./MidiControllerModal'));
+const RecentSongsModal = React.lazy(() => import('./RecentSongsModal'));
+const ShareApkModal = React.lazy(() => import('./ShareApkModal'));
+const CloudSongsModal = React.lazy(() => import('./CloudSongsModal'));
 import { getAvailableSoundFontInstruments } from '../utils/soundFontEngine';
 import { isSoundFontFileName, loadSoundFontIntoCoreAndLib, SOUNDFONT_ACCEPT_ATTR, unlockAudioContextSync } from './AudioEngine';
 import { onAuthUserChanged, User } from '../utils/cloudSongsService';
@@ -452,6 +452,7 @@ export default function Header({
                            inputEl.value = '';
                            return;
                          }
+                         const { parseChiptuneFileAsync } = await import('../utils/chiptuneParsers');
                          const result = await parseChiptuneFileAsync(targetName, buffer, engineChoice);
                          onImportSequence?.(
                            result.patterns, 
@@ -735,65 +736,85 @@ export default function Header({
       </AnimatePresence>
 
       {/* RECENT SONGS MODAL */}
-      <RecentSongsModal
-        isOpen={isRecentSongsOpen}
-        onClose={() => setIsRecentSongsOpen(false)}
-        onSelectSong={handleSelectRecentSong}
-      />
+      {isRecentSongsOpen && (
+        <Suspense fallback={null}>
+          <RecentSongsModal
+            isOpen={isRecentSongsOpen}
+            onClose={() => setIsRecentSongsOpen(false)}
+            onSelectSong={handleSelectRecentSong}
+          />
+        </Suspense>
+      )}
 
       {/* SPESSASYNTH MIDI CONTROLLER MODAL */}
-      <MidiControllerModal
-        isOpen={isMidiModalOpen}
-        onClose={() => setIsMidiModalOpen(false)}
-        onChannelMuteSync={(chIdx0, isMuted) => {
-          setChannels?.(prev =>
-            prev.map(c => (c.id === chIdx0 + 1 ? { ...c, mute: isMuted } : c))
-          );
-        }}
-      />
+      {isMidiModalOpen && (
+        <Suspense fallback={null}>
+          <MidiControllerModal
+            isOpen={isMidiModalOpen}
+            onClose={() => setIsMidiModalOpen(false)}
+            onChannelMuteSync={(chIdx0, isMuted) => {
+              setChannels?.(prev =>
+                prev.map(c => (c.id === chIdx0 + 1 ? { ...c, mute: isMuted } : c))
+              );
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* EXPORT STUDIO MODAL */}
-      <ExportStudioModal
-        isOpen={isExportModalOpen}
-        onClose={() => setIsExportModalOpen(false)}
-        songPatterns={songPatterns && songPatterns.length > 0 ? songPatterns : (patterns ? [patterns] : [])}
-        channels={channels}
-        bpm={bpm}
-        trackTitle={trackTitle}
-        trackDuration={trackDuration}
-        onSwitchChiptuneMode={onSwitchChiptuneMode}
-        currentMode={currentChiptuneMode || 'mod'}
-        isPlaying={isPlaying}
-        onTriggerPlay={() => setIsPlaying(true)}
-        onOpenCloudModal={() => {
-          setIsExportModalOpen(false);
-          setIsCloudModalOpen(true);
-        }}
-      />
+      {isExportModalOpen && (
+        <Suspense fallback={null}>
+          <ExportStudioModal
+            isOpen={isExportModalOpen}
+            onClose={() => setIsExportModalOpen(false)}
+            songPatterns={songPatterns && songPatterns.length > 0 ? songPatterns : (patterns ? [patterns] : [])}
+            channels={channels}
+            bpm={bpm}
+            trackTitle={trackTitle}
+            trackDuration={trackDuration}
+            onSwitchChiptuneMode={onSwitchChiptuneMode}
+            currentMode={currentChiptuneMode || 'mod'}
+            isPlaying={isPlaying}
+            onTriggerPlay={() => setIsPlaying(true)}
+            onOpenCloudModal={() => {
+              setIsExportModalOpen(false);
+              setIsCloudModalOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* ANDROID APK & SHARE MODAL */}
-      <ShareApkModal
-        isOpen={isShareModalOpen}
-        onClose={() => setIsShareModalOpen(false)}
-        trackTitle={trackTitle}
-      />
+      {isShareModalOpen && (
+        <Suspense fallback={null}>
+          <ShareApkModal
+            isOpen={isShareModalOpen}
+            onClose={() => setIsShareModalOpen(false)}
+            trackTitle={trackTitle}
+          />
+        </Suspense>
+      )}
 
       {/* GOOGLE CLOUD SONGS MODAL */}
-      <CloudSongsModal
-        isOpen={isCloudModalOpen}
-        onClose={() => setIsCloudModalOpen(false)}
-        patterns={patterns || []}
-        allPatterns={songPatterns}
-        channels={channels}
-        bpm={bpm}
-        trackTitle={trackTitle}
-        trackDuration={trackDuration}
-        trackChipType={trackChipType}
-        onImportSong={(p, b, d, t, c, o, cc, ap, ab, cs) => {
-          onImportSequence?.(p, b, d, t, c, o, cc, ap, ab, cs);
-          setIsPlaying(true);
-        }}
-      />
+      {isCloudModalOpen && (
+        <Suspense fallback={null}>
+          <CloudSongsModal
+            isOpen={isCloudModalOpen}
+            onClose={() => setIsCloudModalOpen(false)}
+            patterns={patterns || []}
+            allPatterns={songPatterns}
+            channels={channels}
+            bpm={bpm}
+            trackTitle={trackTitle}
+            trackDuration={trackDuration}
+            trackChipType={trackChipType}
+            onImportSong={(p, b, d, t, c, o, cc, ap, ab, cs) => {
+              onImportSequence?.(p, b, d, t, c, o, cc, ap, ab, cs);
+              setIsPlaying(true);
+            }}
+          />
+        </Suspense>
+      )}
     </>
   );
 }

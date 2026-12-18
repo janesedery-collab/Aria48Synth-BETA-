@@ -61,14 +61,23 @@ export default function CrWorkspacePanels({
   const [sendingChat, setSendingChat] = useState(false);
   const [chatSuccess, setChatSuccess] = useState<string | null>(null);
 
-  const loadDriveFiles = async (folderId = selectedFolderId) => {
+  // Deduplicate rapid effect triggers for identical token+folder/space
+  const lastLoadedDriveKeyRef = useRef<string>('');
+  const lastLoadedSpacesTokenRef = useRef<string>('');
+  const lastLoadedChatKeyRef = useRef<string>('');
+
+  const loadDriveFiles = async (folderId = selectedFolderId, force = false) => {
     if (!accessToken) return;
+    const key = `${accessToken}:${folderId}`;
+    if (!force && lastLoadedDriveKeyRef.current === key) return;
+    lastLoadedDriveKeyRef.current = key;
     setDriveLoading(true);
     setDriveError(null);
     try {
       const files = await listDriveFolderFiles(accessToken, folderId, 20);
       setDriveFiles(files);
     } catch (err: any) {
+      lastLoadedDriveKeyRef.current = '';
       if (err instanceof WorkspaceApiError && err.status === 401) {
         onRequireReconnect();
       }
@@ -78,8 +87,10 @@ export default function CrWorkspacePanels({
     }
   };
 
-  const loadChatSpaces = async () => {
+  const loadChatSpaces = async (force = false) => {
     if (!accessToken) return;
+    if (!force && lastLoadedSpacesTokenRef.current === accessToken) return;
+    lastLoadedSpacesTokenRef.current = accessToken;
     setChatLoading(true);
     setChatError(null);
     setChatNeedsConfig(false);
@@ -90,6 +101,7 @@ export default function CrWorkspacePanels({
         setSelectedSpace(spaces[0].name);
       }
     } catch (err: any) {
+      lastLoadedSpacesTokenRef.current = '';
       if (err instanceof WorkspaceApiError) {
         if (err.status === 401) onRequireReconnect();
         if (err.needsChatAppConfig) setChatNeedsConfig(true);
@@ -100,14 +112,18 @@ export default function CrWorkspacePanels({
     }
   };
 
-  const loadChatMessages = async (spaceName: string) => {
+  const loadChatMessages = async (spaceName: string, force = false) => {
     if (!accessToken || !spaceName) return;
+    const key = `${accessToken}:${spaceName}`;
+    if (!force && lastLoadedChatKeyRef.current === key) return;
+    lastLoadedChatKeyRef.current = key;
     setChatLoading(true);
     setChatError(null);
     try {
       const msgs = await listChatMessages(accessToken, spaceName, 25);
       setChatMessages(msgs);
     } catch (err: any) {
+      lastLoadedChatKeyRef.current = '';
       if (err instanceof WorkspaceApiError && err.needsChatAppConfig) {
         setChatNeedsConfig(true);
       }
@@ -142,7 +158,7 @@ export default function CrWorkspacePanels({
       setDriveSuccess(`Uploaded "${uploaded.name}" to Google Drive.`);
       setPendingUploadFile(null);
       setTimeout(() => setDriveSuccess(null), 4000);
-      await loadDriveFiles(selectedFolderId);
+      await loadDriveFiles(selectedFolderId, true);
     } catch (err: any) {
       setPendingUploadFile(null);
       setDriveError(err?.message || 'Drive upload failed.');
@@ -162,7 +178,7 @@ export default function CrWorkspacePanels({
       setChatDraft('');
       setChatSuccess('Message sent to Google Chat space.');
       setTimeout(() => setChatSuccess(null), 4000);
-      await loadChatMessages(selectedSpace);
+      await loadChatMessages(selectedSpace, true);
     } catch (err: any) {
       setConfirmChatSend(false);
       if (err instanceof WorkspaceApiError && err.needsChatAppConfig) {
@@ -214,9 +230,9 @@ export default function CrWorkspacePanels({
         <button
           type="button"
           onClick={() => {
-            if (activeTab === 'drive') void loadDriveFiles(selectedFolderId);
-            else if (selectedSpace) void loadChatMessages(selectedSpace);
-            else void loadChatSpaces();
+            if (activeTab === 'drive') void loadDriveFiles(selectedFolderId, true);
+            else if (selectedSpace) void loadChatMessages(selectedSpace, true);
+            else void loadChatSpaces(true);
           }}
           disabled={driveLoading || chatLoading}
           className="px-3 py-1.5 rounded-lg text-xs font-medium bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
@@ -391,7 +407,7 @@ export default function CrWorkspacePanels({
                         </span>
                         <span className="tabular-nums">{msg.createTime?.slice(0, 16).replace('T', ' ') || ''}</span>
                       </div>
-                      <p className="text-zinc-200 whitespace-pre-wrap break-words font-sans">
+                      <p className="whitespace-pre-wrap break-words font-sans text-zinc-200">
                         {msg.text || '(No text content)'}
                       </p>
                     </div>

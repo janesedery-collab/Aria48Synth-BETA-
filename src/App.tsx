@@ -2,7 +2,7 @@ import React, { Suspense, useState, useEffect, useRef, useMemo } from 'react';
 import { 
   Play, Square, Settings, Cpu, AlertTriangle, 
   Download, Upload, Music, Radio, Monitor, Cable, Activity,
-  Save, FileAudio, Car, Share2, Users, Sliders, RefreshCw, X
+  Save, FileAudio, Car, Share2, Users, Sliders, RefreshCw, X, Box
 } from 'lucide-react';
 
 import { Channel, MAX_CHANNELS, OscilloscopeConfig } from './types';
@@ -128,6 +128,7 @@ const HardwareConnectionScript = lazyWithRetry(() => import('./components/Hardwa
 const ChiptuneRevolutionsHub = lazyWithRetry(() => import('./components/ChiptuneRevolutionsHub'));
 const ShareApkModal = lazyWithRetry(() => import('./components/ShareApkModal'));
 const PianoView = lazyWithRetry(() => import('./components/PianoView'));
+const InstrumentViewer3D = lazyWithRetry(() => import('./components/InstrumentViewer3D'));
 import { 
   playNote, 
   stopChannelSound,
@@ -172,9 +173,8 @@ import {
 } from './components/AudioEngine';
 import { getSavedSelectedSoundFont } from './utils/recentSongsManager';
 import { getSavedAmplifier, saveAmplifier, getSavedSampleSize, saveSampleSize, getSavedOscConfig, saveOscConfig } from './utils/cookieStorage';
-import { VideoRecorder } from './utils/videoRecorder';
+import { setLiveTrackerState, setLivePlayhead } from './utils/liveRecorderState';
 import { WorkletSynthBridge } from './engines/workletSynthBridge';
-import { formatDuration, parseChiptuneFileAsync } from './utils/chiptuneParsers';
 import { SidHeaderMetadata } from './utils/hvscManager';
 import { isFamiTrackerFileName, parseFamiTrackerBinary } from './lib/chips/nes/famitrackerParser';
 import type { FamiTrackerModule } from './lib/chips/nes/types';
@@ -189,6 +189,13 @@ import {
   subscribePackageUpdate,
 } from './utils/packageAutoUpdater';
 import { registerGamepadController } from './utils/gamepadController';
+
+function formatDuration(seconds: number): string {
+  const rounded = Math.round(seconds);
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
 
 function parseDurationStringSec(dur?: string | null): number | null {
   if (!dur) return null;
@@ -264,7 +271,7 @@ export default function App() {
       freqHigh: 0,
       mute: false,
       solo: false,
-      soundFontPreset: i === 0 ? 'gm_piano' : i === 1 ? 'gm_epiano' : i === 2 ? 'gm_strings' : undefined
+      soundFontPreset: i === 0 ? 'gm_piano' : i === 1 ? 'gm_epiano' : undefined
     }))
   );
 
@@ -464,11 +471,17 @@ export default function App() {
         soundFontPreset: undefined
       })));
     } else if (mode === 'mid') {
+      const midiFallbackPresets = [
+        'gm_piano', 'gm_epiano', 'gm_bass', 'gm_guitar',
+        'gm_strings', 'gm_brass', 'gm_flute', 'gm_lead',
+        'gm_warm_pad', 'gm_drums', 'gm_cello', 'gm_organ',
+        'gm_alto_sax', 'gm_vibraphone', 'gm_synth_bass1', 'gm_crystal'
+      ];
       setChannels(prev => prev.map((ch, idx) => ({
         ...ch,
         enabled: idx < 16,
         chip: 'General MIDI (SoundFont)',
-        soundFontPreset: idx === 9 ? 'gm_drums' : idx === 0 ? 'gm_piano' : idx === 1 ? 'gm_epiano' : 'gm_strings'
+        soundFontPreset: idx === 9 ? 'gm_drums' : midiFallbackPresets[idx % midiFallbackPresets.length]
       })));
     } else if (mode === 'it') {
       setChannels(prev => prev.map((ch, idx) => ({
@@ -722,7 +735,7 @@ export default function App() {
     },
     onCycleTab: (direction: 1 | -1) => {
       if (driveMode) return;
-      const tabs = ['tracker', 'piano', 'mixer', 'chips', 'tinysynth', 'furnace', 'famistudio', 'convert', 'hardware', 'community'];
+      const tabs = ['tracker', 'instruments', 'piano', 'mixer', 'chips', 'tinysynth', 'furnace', 'famistudio', 'convert', 'hardware', 'community'];
       setActiveTab((prev) => {
         const idx = tabs.indexOf(prev);
         const curIdx = idx >= 0 ? idx : 0;
@@ -805,7 +818,7 @@ export default function App() {
       knownDurationSeconds = parseDurationStringSec(trackDuration);
     }
 
-    VideoRecorder.setLiveTrackerState({
+    setLiveTrackerState({
       songPatterns,
       currentPatternIndex: livePlayheadRef.current.currentPatternIndex,
       activeRow: livePlayheadRef.current.activeRow,
@@ -866,7 +879,7 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    VideoRecorder.setLivePlayhead(currentPatternIndex, activeRow, isPlaying);
+    setLivePlayhead(currentPatternIndex, activeRow, isPlaying);
   }, [currentPatternIndex, activeRow, isPlaying]);
 
   // Synchronous Audio Playback Lifecycle (only triggers on play/pause or buffer swap)
@@ -1767,6 +1780,9 @@ export default function App() {
           } else if (chipType.includes('NES') || chipType.includes('RP2A03')) {
             assignedChip = 'RP2A03 (NES APU)';
             assignedPreset = undefined;
+            if (isEnabled && idx < 5) {
+              assignedLabel = ['Pulse 1', 'Pulse 2', 'Triangle', 'Noise', 'DPCM'][idx];
+            }
           } else if (chipType.includes('Game Boy') || chipType.includes('DMG')) {
             assignedChip = 'DMG-01 (Game Boy)';
             assignedPreset = undefined;
@@ -1774,8 +1790,14 @@ export default function App() {
             assignedChip = 'SPC700 (SNES DSP)';
             assignedPreset = undefined;
           } else if (chipType.includes('MIDI') || chipType.includes('SoundFont')) {
+            const midiFallbackPresets = [
+              'gm_piano', 'gm_epiano', 'gm_bass', 'gm_guitar',
+              'gm_strings', 'gm_brass', 'gm_flute', 'gm_lead',
+              'gm_warm_pad', 'gm_drums', 'gm_cello', 'gm_organ',
+              'gm_alto_sax', 'gm_vibraphone', 'gm_synth_bass1', 'gm_crystal'
+            ];
             assignedChip = 'General MIDI (SoundFont)';
-            assignedPreset = idx === 9 ? 'gm_drums' : idx === 0 ? 'gm_piano' : idx === 1 ? 'gm_epiano' : 'gm_strings';
+            assignedPreset = idx === 9 ? 'gm_drums' : midiFallbackPresets[idx % midiFallbackPresets.length];
           } else if (chipType.includes('OPL3') || chipType.includes('YMF262')) {
             assignedChip = 'YMF262 (OPL3 FM)';
             assignedPreset = undefined;
@@ -1858,6 +1880,7 @@ export default function App() {
       try {
         const engineChoice = await requestModuleEngineChoice(targetName);
         if (engineChoice === null) return;
+        const { parseChiptuneFileAsync } = await import('./utils/chiptuneParsers');
         const res = await parseChiptuneFileAsync(targetName, buf, engineChoice);
         handleImportMasterSequence(
           res.patterns,
@@ -2054,6 +2077,14 @@ export default function App() {
               disabled={driveMode} 
             />
             <NavBtn 
+              icon={<Box />} 
+              tab="instruments" 
+              active={activeTab} 
+              setTab={setActiveTab} 
+              label="Instrument Viewer" 
+              disabled={driveMode} 
+            />
+            <NavBtn 
               icon={<PianoIcon />} 
               tab="piano" 
               active={activeTab} 
@@ -2232,6 +2263,30 @@ export default function App() {
                     </div>
                   }
                 >
+                  {activeTab === 'instruments' && (
+                    <InstrumentViewer3D
+                      isPlaying={isPlaying}
+                      setIsPlaying={setIsPlaying}
+                      bpm={bpm}
+                      baseSongBpm={baseSongBpm}
+                      songPatterns={songPatterns}
+                      currentPatternIndex={currentPatternIndex}
+                      activeRow={activeRow}
+                      channels={channels}
+                      channelPitches={channelPitches}
+                      trackTitle={trackTitle}
+                      loadedMidiBuffer={loadedMidiBuffer}
+                      loadedMidiFileName={loadedMidiFileName}
+                      loadedFurBuffer={loadedFurBuffer}
+                      loadedFtmDiverted={loadedFtmDiverted}
+                      loadedItBuffer={loadedItBuffer}
+                      loadedSidBuffer={loadedSidBuffer}
+                      loadedSidFileName={loadedSidFileName}
+                      loadedSunVoxBuffer={loadedSunVoxBuffer}
+                      liveElapsedSec={liveElapsedSec ?? 0}
+                      seekRatio={pendingSeekRatioRef.current}
+                    />
+                  )}
                   {activeTab === 'piano' && (
                     <PianoView
                       isPlaying={isPlaying}
@@ -2490,10 +2545,12 @@ function NavBtn({ icon, tab, active, setTab, label, disabled = false, glow = fal
     >
       {React.cloneElement(icon as React.ReactElement<{ size?: number }>, { size: 16 })}
       <span
-        className={`uppercase font-semibold whitespace-nowrap text-center leading-tight ${
-          label.length > 8
-            ? 'text-[7px] tracking-tight max-w-[54px]'
-            : 'text-[8px] tracking-wider truncate max-w-[50px]'
+        className={`uppercase font-semibold text-center ${
+          label.length > 12
+            ? 'text-[6.5px] tracking-tight max-w-[54px] leading-[1.08] whitespace-normal'
+            : label.length > 8
+              ? 'text-[7px] tracking-tight max-w-[54px] leading-tight whitespace-nowrap'
+              : 'text-[8px] tracking-wider truncate max-w-[50px] leading-tight whitespace-nowrap'
         }`}
       >
         {label}

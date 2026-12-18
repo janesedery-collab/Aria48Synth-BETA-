@@ -147,10 +147,34 @@ export const PRESET_GM_PROGRAM_MAP: Record<string, number> = {
   gm_electronic_drums: 0
 };
 
+const GM_PROGRAM_TO_PRESET_ID: Record<number, string> = {};
+for (const [presetId, prog] of Object.entries(PRESET_GM_PROGRAM_MAP)) {
+  if (presetId === 'gm_drums' || presetId === 'gm_electronic_drums' || presetId === 'gm_square_lead') continue;
+  if (GM_PROGRAM_TO_PRESET_ID[prog] === undefined) {
+    GM_PROGRAM_TO_PRESET_ID[prog] = presetId;
+  }
+}
+
+export function getPresetIdForGmProgram(program: number, isDrums = false): string {
+  const clamped = Math.max(0, Math.min(127, Math.round(program)));
+  if (isDrums) {
+    return clamped > 0 ? `gm_drumkit_${clamped}` : 'gm_drums';
+  }
+  return GM_PROGRAM_TO_PRESET_ID[clamped] || `gm_prog_${clamped}`;
+}
+
 export function getGmProgramForPreset(presetId?: string): number {
   if (!presetId) return 0;
   if (PRESET_GM_PROGRAM_MAP[presetId] !== undefined) {
     return PRESET_GM_PROGRAM_MAP[presetId];
+  }
+  if (presetId.startsWith('gm_prog_')) {
+    const parsed = parseInt(presetId.slice(8), 10);
+    if (!Number.isNaN(parsed)) return Math.max(0, Math.min(127, parsed));
+  }
+  if (presetId.startsWith('gm_drumkit_')) {
+    const parsed = parseInt(presetId.slice(11), 10);
+    if (!Number.isNaN(parsed)) return Math.max(0, Math.min(127, parsed));
   }
   const found = registeredPresets.get(presetId);
   if (found) return found.program;
@@ -1458,8 +1482,31 @@ export function playSoundFontNote(
   try {
     initBuiltInSoundFont(ctx);
 
-    // Find preset by ID or fallback to standard GM piano
+    // Find preset by ID, exact/nearest GM program, or fallback to standard GM piano
     let preset = registeredPresets.get(instrumentId);
+    if (!preset && instrumentId.startsWith('gm_drumkit_')) {
+      const kitProg = parseInt(instrumentId.slice(11), 10);
+      preset = registeredPresets.get(kitProg === 24 || kitProg === 25 ? 'gm_electronic_drums' : 'gm_drums');
+    }
+    if (!preset && instrumentId.startsWith('gm_prog_')) {
+      const targetProg = parseInt(instrumentId.slice(8), 10);
+      if (!Number.isNaN(targetProg)) {
+        const mappedId = GM_PROGRAM_TO_PRESET_ID[targetProg];
+        if (mappedId) preset = registeredPresets.get(mappedId);
+        if (!preset) {
+          let bestDist = 9999;
+          for (const candidate of registeredPresets.values()) {
+            if (!candidate.isCustom && candidate.bank === 0) {
+              const dist = Math.abs(candidate.program - targetProg);
+              if (dist < bestDist) {
+                bestDist = dist;
+                preset = candidate;
+              }
+            }
+          }
+        }
+      }
+    }
     if (!preset) {
       preset = Array.from(registeredPresets.values()).find(p => p.id.includes(instrumentId)) ||
                registeredPresets.get("gm_piano");

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { Suspense, useState, useEffect, useRef, useMemo } from 'react';
 import { Monitor, Music2, Edit3, HelpCircle, Volume2, Upload, Download, CheckCircle2, AlertCircle, Layers, Disc3, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Repeat, PlayCircle, Cpu, Activity, Star, Trash2, Check, Sliders, Zap } from 'lucide-react';
 import { Channel, EMPTY_TRACKER_CELL, SoundFontInstrument, SoundEnginesConfig, SoundFontInterpolationMode } from '../types';
 import {
@@ -32,16 +32,17 @@ import {
   setInterpolationMode,
   onInterpolationModeChange
 } from '../engines/soundFontInterpolation';
-import { parseChiptuneFileAsync } from '../utils/chiptuneParsers';
+import { getGmInstrumentByProgram } from '../utils/gmInstrumentsCatalog';
+import { getGmProgramForPreset } from '../utils/soundFontEngine';
 import { getAvailableSoundFontInstruments } from '../utils/soundFontEngine';
 import {
   FURNACE_EFFECT_SPECS,
   describeFurnaceEffect,
   normalizeEffectToken
 } from '../engines/FurnaceEffectTable';
-import ExportStudioModal from './ExportStudioModal';
-import SpessaMidiMixerPanel from './SpessaMidiMixerPanel';
-import WasmEngineManagerModal from './WasmEngineManagerModal';
+const ExportStudioModal = React.lazy(() => import('./ExportStudioModal'));
+const SpessaMidiMixerPanel = React.lazy(() => import('./SpessaMidiMixerPanel'));
+const WasmEngineManagerModal = React.lazy(() => import('./WasmEngineManagerModal'));
 import { SequenceMetadataStrip } from './WebMidiDeckPanel';
 import { addRecentSong } from '../utils/recentSongsManager';
 import { requestModuleEngineChoice } from './EngineChoiceModal';
@@ -352,6 +353,7 @@ export default function TrackerEditor({
 
           const engineChoice = await requestModuleEngineChoice(targetName);
           if (engineChoice === null) return;
+          const { parseChiptuneFileAsync } = await import('../utils/chiptuneParsers');
           const result = await parseChiptuneFileAsync(targetName, targetBuf, engineChoice);
 
           if (result.allPatterns && setSongPatterns) {
@@ -1490,14 +1492,16 @@ export default function TrackerEditor({
             </button>
           </div>
 
-          <SpessaMidiMixerPanel
-            compact={true}
-            onChannelMuteSync={(chIdx0, isMuted) => {
-              setChannels?.(prev =>
-                prev.map(c => (c.id === chIdx0 + 1 ? { ...c, mute: isMuted } : c))
-              );
-            }}
-          />
+          <Suspense fallback={null}>
+            <SpessaMidiMixerPanel
+              compact={true}
+              onChannelMuteSync={(chIdx0, isMuted) => {
+                setChannels?.(prev =>
+                  prev.map(c => (c.id === chIdx0 + 1 ? { ...c, mute: isMuted } : c))
+                );
+              }}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -1619,7 +1623,10 @@ export default function TrackerEditor({
                 : ch.label
                   ? ch.label
                   : ch.soundFontPreset
-                    ? (soundFontInstruments.find(i => i.id === ch.soundFontPreset)?.name.replace(/^\d+:\s*/, '') || ch.chip)
+                    ? (soundFontInstruments.find(i => i.id === ch.soundFontPreset)?.name.replace(/^\d+:\s*/, '') ||
+                        (ch.soundFontPreset.startsWith('gm_prog_') || ch.soundFontPreset.startsWith('gm_drumkit_')
+                          ? getGmInstrumentByProgram(getGmProgramForPreset(ch.soundFontPreset), ch.soundFontPreset.startsWith('gm_drumkit_')).name
+                          : ch.chip))
                     : ch.chip;
               return (
                 <div 
@@ -2099,24 +2106,32 @@ export default function TrackerEditor({
       )}
 
       {/* EXPORT STUDIO MODAL */}
-      <ExportStudioModal
-        isOpen={isExportModalOpen}
-        onClose={() => setIsExportModalOpen(false)}
-        songPatterns={songPatterns || [patterns]}
-        channels={channels}
-        bpm={bpm || 125}
-        trackTitle={trackTitle}
-        onSwitchChiptuneMode={onSwitchChiptuneMode}
-        currentMode={currentChiptuneMode || 'mod'}
-        isPlaying={isPlaying}
-        onTriggerPlay={() => setIsPlaying?.(true)}
-      />
+      {isExportModalOpen && (
+        <Suspense fallback={null}>
+          <ExportStudioModal
+            isOpen={isExportModalOpen}
+            onClose={() => setIsExportModalOpen(false)}
+            songPatterns={songPatterns || [patterns]}
+            channels={channels}
+            bpm={bpm || 125}
+            trackTitle={trackTitle}
+            onSwitchChiptuneMode={onSwitchChiptuneMode}
+            currentMode={currentChiptuneMode || 'mod'}
+            isPlaying={isPlaying}
+            onTriggerPlay={() => setIsPlaying?.(true)}
+          />
+        </Suspense>
+      )}
 
       {/* WASM ENGINE MANAGER MODAL */}
-      <WasmEngineManagerModal
-        isOpen={isWasmManagerOpen}
-        onClose={() => setIsWasmManagerOpen(false)}
-      />
+      {isWasmManagerOpen && (
+        <Suspense fallback={null}>
+          <WasmEngineManagerModal
+            isOpen={isWasmManagerOpen}
+            onClose={() => setIsWasmManagerOpen(false)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

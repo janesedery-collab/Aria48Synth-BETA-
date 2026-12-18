@@ -36,6 +36,15 @@ import {
   estimateSnapshotDurationSeconds,
   renderSongSnapshotOffline
 } from './audioExport';
+import {
+  LiveTrackerChannelSummary,
+  LiveTrackerRecorderState,
+  getLiveTrackerState,
+  setLivePlayhead as setSharedLivePlayhead,
+  setLiveTrackerState as setSharedLiveTrackerState,
+} from './liveRecorderState';
+
+export type { LiveTrackerChannelSummary, LiveTrackerRecorderState };
 
 export type VideoRecordMode = 'oscilloscope' | 'tracker' | 'both';
 export type VideoContainerFormat = 'mp4' | 'webm';
@@ -52,46 +61,6 @@ export const VIDEO_QUALITY_PRESETS: Record<
   '4k': { label: '2160p 4K UHD', shortLabel: '4K', width: 3840, height: 2160, bitrateMbps: 38 },
   '8k': { label: '4320p 8K UHD', shortLabel: '8K', width: 7680, height: 4320, bitrateMbps: 75 }
 };
-
-export interface LiveTrackerChannelSummary {
-  id: number;
-  chip?: string;
-  soundFontPreset?: string;
-  enabled?: boolean;
-  mute?: boolean;
-  volume?: number;
-  pan?: number;
-}
-
-export interface LiveTrackerRecorderState {
-  songPatterns: any[][];
-  currentPatternIndex: number;
-  activeRow: number;
-  channels: LiveTrackerChannelSummary[];
-  bpm: number;
-  baseSongBpm?: number;
-  trackTitle?: string | null;
-  knownDurationSeconds?: number | null;
-  isPlaying: boolean;
-  loadedAudioBuffer?: AudioBuffer | null;
-  loadedMidiBuffer?: ArrayBuffer | null;
-  loadedFurBuffer?: ArrayBuffer | null;
-  loadedFurFileName?: string | null;
-  loadedFtmDiverted?: boolean;
-  loadedItBuffer?: ArrayBuffer | null;
-  loadedItFileName?: string | null;
-  loadedSidBuffer?: ArrayBuffer | null;
-  loadedSidFileName?: string | null;
-  sidSubtune?: number;
-  sidChipOverride?: 'auto' | '6581' | '8580';
-  sidClockOverride?: 'auto' | 'pal' | 'ntsc';
-  loadedSunVoxBuffer?: ArrayBuffer | null;
-  loadedSunVoxFileName?: string | null;
-  loadedFamiStudioBuffer?: ArrayBuffer | null;
-  loadedFamiStudioFileName?: string | null;
-  oscPreset?: WebScopePreset;
-  oscAmplifier?: number;
-}
 
 export interface VideoRecorderStatus {
   isRecording: boolean;
@@ -191,27 +160,16 @@ class VideoRecorderService {
   private onAutoStopCallback?: () => void;
   private onStatusChangeCallbacks: ((status: VideoRecorderStatus) => void)[] = [];
 
-  private liveState: LiveTrackerRecorderState = {
-    songPatterns: [],
-    currentPatternIndex: 0,
-    activeRow: 0,
-    channels: [],
-    bpm: 125,
-    baseSongBpm: 125,
-    trackTitle: null,
-    isPlaying: false,
-    loadedAudioBuffer: null,
-    loadedMidiBuffer: null
-  };
+  private get liveState(): LiveTrackerRecorderState {
+    return getLiveTrackerState() as LiveTrackerRecorderState;
+  }
 
   public setLiveTrackerState(state: LiveTrackerRecorderState) {
-    this.liveState = state;
+    setSharedLiveTrackerState(state);
   }
 
   public setLivePlayhead(currentPatternIndex: number, activeRow: number, isPlaying: boolean) {
-    this.liveState.currentPatternIndex = currentPatternIndex;
-    this.liveState.activeRow = activeRow;
-    this.liveState.isPlaying = isPlaying;
+    setSharedLivePlayhead(currentPatternIndex, activeRow, isPlaying);
   }
 
   public getCurrentSongSnapshot(): OfflineSongSnapshot {
@@ -844,7 +802,7 @@ class VideoRecorderService {
     if (this.isRecordingInternal || this.isProcessingInternal || this.isBackgroundJobInternal) return false;
 
     if (options.liveState) {
-      this.liveState = options.liveState;
+      setSharedLiveTrackerState(options.liveState);
     }
 
     try {

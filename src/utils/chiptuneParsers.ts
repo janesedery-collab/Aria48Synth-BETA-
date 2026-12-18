@@ -29,6 +29,7 @@ import {
   famiStudioSongToAriaPatterns,
 } from '../engines/famistudioParser';
 import { FamiStudioBridge } from '../engines/FamiStudioBridge';
+import { getPresetIdForGmProgram } from './soundFontEngine';
 
 // Exact ProTracker Period Table (Octaves 2 through 6)
 const AMIGA_PERIOD_TABLE: { p: number; n: string }[] = [
@@ -661,18 +662,7 @@ function parseBasicMidiSequence(
   }
 
   function getGmPresetId(prog: number, isDrums = false): string {
-    if (isDrums) return 'gm_drums';
-    if (prog <= 7) return 'gm_piano';
-    if (prog <= 15) return 'gm_epiano';
-    if (prog <= 23) return 'gm_organ';
-    if (prog <= 31) return 'gm_guitar';
-    if (prog <= 39) return 'gm_bass';
-    if (prog <= 55) return 'gm_strings';
-    if (prog <= 63) return 'gm_brass';
-    if (prog <= 79) return 'gm_flute';
-    if (prog <= 95) return 'gm_lead';
-    if (prog <= 103) return 'gm_chiptune';
-    return 'gm_piano';
+    return getPresetIdForGmProgram(prog, isDrums);
   }
 
   const channelSoundFonts: { [ch: number]: string } = {};
@@ -688,7 +678,7 @@ function parseBasicMidiSequence(
         : (ev.channel % 16) + 1;
       if (targetCh < 1) targetCh = 1;
 
-      const isDrums = ev.channel === 9 || targetCh === 10;
+      const isDrums = ev.channel === 9 || (!useTrackAsChannel && targetCh === 10);
       const presetId = metadata.hasEmbeddedSoundBank
         ? `embedded_${ev.instrument.toString().padStart(3, '0')}`
         : getGmPresetId(ev.instrument, isDrums);
