@@ -9,9 +9,9 @@ const MidiControllerModal = React.lazy(() => import('./MidiControllerModal'));
 const RecentSongsModal = React.lazy(() => import('./RecentSongsModal'));
 const ShareApkModal = React.lazy(() => import('./ShareApkModal'));
 const CloudSongsModal = React.lazy(() => import('./CloudSongsModal'));
-import { getAvailableSoundFontInstruments } from '../utils/soundFontEngine';
+import { getAvailableSoundFontInstruments, remapPresetIdAcrossSoundFont } from '../utils/soundFontEngine';
 import { isSoundFontFileName, loadSoundFontIntoCoreAndLib, SOUNDFONT_ACCEPT_ATTR, unlockAudioContextSync } from './AudioEngine';
-import { onAuthUserChanged, User } from '../utils/cloudSongsService';
+import type { User } from '../utils/cloudSongsService';
 import { WorkletSynthBridge } from '../engines/workletSynthBridge';
 import { SidHeaderMetadata } from '../utils/hvscManager';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -101,13 +101,39 @@ export default function Header({
   const [loadedSeqFormat, setLoadedSeqFormat] = useState<string>(() => WorkletSynthBridge.getSequenceMetadata()?.format || '');
 
   useEffect(() => {
-    const unsub = onAuthUserChanged(setAuthUser);
+    let cancelled = false;
+    let unsubAuth: (() => void) | null = null;
+    let idleId: number | null = null;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    const loadAuthListener = () => {
+      void import('../utils/cloudSongsService')
+        .then(({ onAuthUserChanged }) => {
+          if (cancelled) return;
+          unsubAuth = onAuthUserChanged(setAuthUser);
+        })
+        .catch(() => {});
+    };
+
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      idleId = (window as any).requestIdleCallback(loadAuthListener, { timeout: 2500 });
+    } else {
+      timerId = globalThis.setTimeout(loadAuthListener, 1200);
+    }
+
     const unsubBridge = WorkletSynthBridge.subscribe(() => {
       setHasExportableMidi(Boolean(WorkletSynthBridge.getCurrentBasicMIDI()));
       setLoadedSeqFormat(WorkletSynthBridge.getSequenceMetadata()?.format || '');
     });
     return () => {
-      unsub();
+      cancelled = true;
+      if (idleId !== null && typeof window !== 'undefined' && 'cancelIdleCallback' in window) {
+        (window as any).cancelIdleCallback(idleId);
+      }
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+      unsubAuth?.();
       unsubBridge();
     };
   }, []);
@@ -166,22 +192,23 @@ export default function Header({
         const buffer = event.target?.result as ArrayBuffer;
         if (buffer) {
           try {
+            const prevInstruments = getAvailableSoundFontInstruments();
             // Feed directly into spressasynth_core-master.zip and link into spressasynth_lib-master.zip
             const { soundFont: spessaSf } = await loadSoundFontIntoCoreAndLib(buffer, file.name);
 
-            // Map decoded SoundFont instruments onto song channels
+            // Preserve every channel's chip and instrument; only remap removed core_sf_* IDs by bank/program
             if (setChannels && channels) {
               const sfInstruments = getAvailableSoundFontInstruments();
-              if (sfInstruments.length > 0) {
-                setChannels(prev => prev.map((ch, idx) => {
-                  const inst = sfInstruments[idx % sfInstruments.length];
-                  return {
-                    ...ch,
-                    chip: 'General MIDI (SoundFont)',
-                    soundFontPreset: inst ? inst.id : ch.soundFontPreset
-                  };
-                }));
-              }
+              setChannels(prev => {
+                let changed = false;
+                const next = prev.map(ch => {
+                  const mappedPreset = remapPresetIdAcrossSoundFont(ch.soundFontPreset, prevInstruments, sfInstruments);
+                  if (mappedPreset === ch.soundFontPreset) return ch;
+                  changed = true;
+                  return { ...ch, soundFontPreset: mappedPreset };
+                });
+                return changed ? next : prev;
+              });
             }
 
             setSfBannerMessage(`SoundFont "${spessaSf.name}" (${spessaSf.format || 'SoundBank'}, ${spessaSf.instrumentCount} Presets) decoded by spressasynth_core-master.zip into spressasynth_lib!`);

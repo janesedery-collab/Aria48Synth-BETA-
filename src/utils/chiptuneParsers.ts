@@ -693,7 +693,9 @@ function parseBasicMidiSequence(
           const altCell = allPatternsList[patIdx][rowIdx][altCh];
           if (!altCell || altCell.note === "---") {
             targetCh = altCh;
-            if (!metadata.hasEmbeddedSoundBank) channelSoundFonts[targetCh] = presetId;
+            if (!metadata.hasEmbeddedSoundBank && !channelSoundFonts[targetCh]) {
+              channelSoundFonts[targetCh] = presetId;
+            }
             placed = true;
             break;
           }
@@ -703,7 +705,9 @@ function parseBasicMidiSequence(
             const checkCell = allPatternsList[patIdx][rowIdx][c];
             if (!checkCell || checkCell.note === "---") {
               targetCh = c;
-              if (!metadata.hasEmbeddedSoundBank) channelSoundFonts[targetCh] = presetId;
+              if (!metadata.hasEmbeddedSoundBank && !channelSoundFonts[targetCh]) {
+                channelSoundFonts[targetCh] = presetId;
+              }
               break;
             }
           }

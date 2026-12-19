@@ -47,24 +47,19 @@ interface FamiStudioDeckProps {
   onSyncPatterns?: (patterns: Record<string, PatternCellData[][]>, title: string, bpm: number) => void;
 }
 
-const AUDITION_KEYS = [
-  { note: 48, label: 'C3', sharp: false },
-  { note: 50, label: 'D3', sharp: false },
-  { note: 52, label: 'E3', sharp: false },
-  { note: 53, label: 'F3', sharp: false },
-  { note: 55, label: 'G3', sharp: false },
-  { note: 57, label: 'A3', sharp: false },
-  { note: 59, label: 'B3', sharp: false },
-  { note: 60, label: 'C4', sharp: false },
-  { note: 61, label: 'C#', sharp: true },
-  { note: 62, label: 'D4', sharp: false },
-  { note: 63, label: 'D#', sharp: true },
-  { note: 64, label: 'E4', sharp: false },
-  { note: 65, label: 'F4', sharp: false },
-  { note: 67, label: 'G4', sharp: false },
-  { note: 69, label: 'A4', sharp: false },
-  { note: 72, label: 'C5', sharp: false },
-];
+const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+const BLACK_PITCH_CLASSES = new Set([1, 3, 6, 8, 10]);
+
+const AUDITION_KEYS = Array.from({ length: 88 }, (_, idx) => {
+  const note = 21 + idx; // A0 (21) through C8 (108)
+  const pc = note % 12;
+  const octave = Math.floor(note / 12) - 1;
+  return {
+    note,
+    label: `${NOTE_NAMES[pc]}${octave}`,
+    sharp: BLACK_PITCH_CLASSES.has(pc),
+  };
+});
 
 const DUTY_LABELS = ['12.5%', '25%', '50%', '75%'];
 
@@ -83,6 +78,7 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
   const dpcmInputRef = useRef<HTMLInputElement>(null);
   const dpcmSlotInputRef = useRef<HTMLInputElement>(null);
   const dpcmNoteInputRef = useRef<HTMLInputElement>(null);
+  const keyboardScrollRef = useRef<HTMLDivElement>(null);
   const targetDpcmAddrRef = useRef<number | null>(null);
   const targetProjDpcmIdxRef = useRef<number | null>(null);
   const targetNoteMidiRef = useRef<number | null>(null);
@@ -305,11 +301,24 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
     setTimeout(() => setStatusMsg(null), 3000);
   };
 
-  const handleAudition = (midiNote: number) => {
+  const ensureAudioReady = () => {
     const ctx = unlockAudioContextSync();
     if (ctx) FamiStudioBridge.setHostAudioContext(ctx);
+  };
+
+  const handleAudition = (midiNote: number) => {
+    ensureAudioReady();
     FamiStudioBridge.auditionNote(selectedCh, midiNote, 0.28, selectedInst);
   };
+
+  useEffect(() => {
+    const el = keyboardScrollRef.current;
+    if (!el) return;
+    // Scroll near middle C (C4) on mount
+    const whiteKeyW = 30;
+    const c4WhiteIndex = 23; // A0, B0, then 3*7 = 21 white keys to C4
+    el.scrollLeft = Math.max(0, c4WhiteIndex * whiteKeyW - el.clientWidth * 0.35);
+  }, []);
 
   return (
     <div className="h-full w-full flex flex-col gap-4 overflow-y-auto font-mono text-zinc-200 pb-6">
@@ -701,7 +710,10 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
                         <>
                           <button
                             type="button"
-                            onClick={() => FamiStudioBridge.auditionDpcmSample(idx)}
+                            onClick={() => {
+                              ensureAudioReady();
+                              FamiStudioBridge.auditionDpcmSample(idx);
+                            }}
                             className="px-2.5 py-1 hover:bg-rose-950/50 text-[10px] text-zinc-200 cursor-pointer"
                             title="Click to audition real 1-bit DPCM sample"
                           >
@@ -887,7 +899,10 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
                       <div className="min-w-0">
                         <button
                           type="button"
-                          onClick={() => FamiStudioBridge.auditionDpcmSample(idx)}
+                          onClick={() => {
+                            ensureAudioReady();
+                            FamiStudioBridge.auditionDpcmSample(idx);
+                          }}
                           className="text-[10.5px] font-bold text-zinc-100 hover:text-amber-300 cursor-pointer text-left"
                           title="Click to audition this FTM/0CC DPCM sample"
                         >
@@ -1088,7 +1103,10 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
                         <div className="flex items-center gap-1.5 min-w-0">
                           <button
                             type="button"
-                            onClick={() => FamiStudioBridge.auditionDpcmForNote(row.midiNote)}
+                            onClick={() => {
+                              ensureAudioReady();
+                              FamiStudioBridge.auditionDpcmForNote(row.midiNote);
+                            }}
                             className="px-1.5 py-0.5 rounded bg-zinc-950 hover:bg-emerald-950/60 border border-zinc-700 text-emerald-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
                             title={`Audition DPCM sample for ${row.label}`}
                           >
@@ -1363,27 +1381,57 @@ export default function FamiStudioDeck({ onSyncPatterns }: FamiStudioDeckProps) 
         </section>
 
         <section className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 flex flex-col gap-3">
-          <div className="flex items-center gap-2 border-b border-zinc-800/80 pb-2">
-            <Music size={14} className="text-rose-400" />
-            <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-100">
-              Audition Keyboard · {activeSong?.channels[selectedCh]?.label || 'Pulse 1'}
-            </h3>
+          <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
+            <div className="flex items-center gap-2">
+              <Music size={14} className="text-rose-400" />
+              <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-100">
+                Audition Keyboard (88 Keys) · {activeSong?.channels[selectedCh]?.label || 'Pulse 1'}
+              </h3>
+            </div>
+            <span className="text-[10px] text-zinc-500 font-mono">A0–C8</span>
           </div>
-          <div className="flex gap-1 overflow-x-auto pb-1">
-            {AUDITION_KEYS.map((k) => (
-              <button
-                key={k.note}
-                type="button"
-                onClick={() => handleAudition(k.note)}
-                className={`min-w-[36px] flex-1 h-16 rounded-lg border text-[10px] font-bold transition cursor-pointer ${
-                  k.sharp
-                    ? 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-300'
-                    : 'bg-zinc-200 hover:bg-white border-zinc-400 text-zinc-900'
-                }`}
-              >
-                {k.label}
-              </button>
-            ))}
+          <div ref={keyboardScrollRef} className="overflow-x-auto pb-1.5">
+            {(() => {
+              const whiteW = 30;
+              const blackW = 19;
+              const whiteKeys = AUDITION_KEYS.filter((k) => !k.sharp);
+              const totalW = whiteKeys.length * whiteW;
+              const whiteIndexByMidi = new Map<number, number>();
+              whiteKeys.forEach((wk, i) => whiteIndexByMidi.set(wk.note, i));
+
+              return (
+                <div className="relative h-24 select-none" style={{ width: totalW }}>
+                  {whiteKeys.map((k, idx) => (
+                    <button
+                      key={k.note}
+                      type="button"
+                      onClick={() => handleAudition(k.note)}
+                      style={{ left: idx * whiteW, width: whiteW }}
+                      className="absolute top-0 h-24 bg-zinc-200 hover:bg-white active:bg-rose-200 border border-zinc-400 rounded-b-md text-[8px] font-bold text-zinc-800 flex items-end justify-center pb-1.5 cursor-pointer transition-colors"
+                      title={`Play ${k.label}`}
+                    >
+                      {k.note % 12 === 0 || k.note === 21 ? k.label : ''}
+                    </button>
+                  ))}
+                  {AUDITION_KEYS.filter((k) => k.sharp).map((k) => {
+                    const prevWhiteIdx = whiteIndexByMidi.get(k.note - 1) ?? 0;
+                    const left = (prevWhiteIdx + 1) * whiteW - blackW * 0.5;
+                    return (
+                      <button
+                        key={k.note}
+                        type="button"
+                        onClick={() => handleAudition(k.note)}
+                        style={{ left, width: blackW }}
+                        className="absolute top-0 h-14 z-10 bg-zinc-900 hover:bg-zinc-700 active:bg-rose-600 border border-zinc-950 rounded-b-md text-[7px] font-bold text-zinc-300 flex items-end justify-center pb-1 cursor-pointer transition-colors shadow"
+                        title={`Play ${k.label}`}
+                      >
+                        {k.label.replace('#', '♯')}
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })()}
           </div>
         </section>
       </div>

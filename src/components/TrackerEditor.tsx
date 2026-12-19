@@ -33,8 +33,11 @@ import {
   onInterpolationModeChange
 } from '../engines/soundFontInterpolation';
 import { getGmInstrumentByProgram } from '../utils/gmInstrumentsCatalog';
-import { getGmProgramForPreset } from '../utils/soundFontEngine';
-import { getAvailableSoundFontInstruments } from '../utils/soundFontEngine';
+import {
+  getAvailableSoundFontInstruments,
+  getGmProgramForPreset,
+  remapPresetIdAcrossSoundFont
+} from '../utils/soundFontEngine';
 import {
   FURNACE_EFFECT_SPECS,
   describeFurnaceEffect,
@@ -461,27 +464,22 @@ export default function TrackerEditor({
       reader.onload = async (evt) => {
         if (evt.target?.result instanceof ArrayBuffer) {
           try {
+            const prevInstruments = getAvailableSoundFontInstruments();
             const { soundFont: spessaSf } = await loadSoundFontIntoCoreAndLib(evt.target.result, file.name);
             const updatedInstruments = getAvailableSoundFontInstruments();
             setSoundFontInstruments(updatedInstruments);
 
-            const customInsts = updatedInstruments.filter(i => i.id.startsWith('core_sf_'));
-            if (setChannels && channels && customInsts.length > 0) {
-              setChannels(prev => prev.map((ch, idx) => {
-                const isDrum = idx === 9 || ch.soundFontPreset === 'gm_drums' || ch.soundFontPreset === 'gm_electronic_drums';
-                const currentInst = updatedInstruments.find(i => i.id === ch.soundFontPreset);
-                const targetProg = currentInst?.program ?? (idx % 16);
-                const matched =
-                  (isDrum ? customInsts.find(i => i.bank === 128 && i.program === 0) || customInsts.find(i => i.bank === 128) : undefined) ||
-                  customInsts.find(i => i.bank !== 128 && i.program === targetProg) ||
-                  customInsts.find(i => i.bank !== 128) ||
-                  customInsts[idx % customInsts.length];
-                return {
-                  ...ch,
-                  chip: 'General MIDI (SoundFont)',
-                  soundFontPreset: matched ? matched.id : ch.soundFontPreset
-                };
-              }));
+            if (setChannels && channels) {
+              setChannels(prev => {
+                let changed = false;
+                const next = prev.map(ch => {
+                  const mappedPreset = remapPresetIdAcrossSoundFont(ch.soundFontPreset, prevInstruments, updatedInstruments);
+                  if (mappedPreset === ch.soundFontPreset) return ch;
+                  changed = true;
+                  return { ...ch, soundFontPreset: mappedPreset };
+                });
+                return changed ? next : prev;
+              });
             }
             setImportFeedback({
               success: true,

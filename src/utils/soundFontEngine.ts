@@ -163,8 +163,8 @@ export function getPresetIdForGmProgram(program: number, isDrums = false): strin
   return GM_PROGRAM_TO_PRESET_ID[clamped] || `gm_prog_${clamped}`;
 }
 
-export function getGmProgramForPreset(presetId?: string): number {
-  if (!presetId) return 0;
+export function tryGetGmProgramForPreset(presetId?: string): number | null {
+  if (!presetId) return null;
   if (PRESET_GM_PROGRAM_MAP[presetId] !== undefined) {
     return PRESET_GM_PROGRAM_MAP[presetId];
   }
@@ -177,8 +177,50 @@ export function getGmProgramForPreset(presetId?: string): number {
     if (!Number.isNaN(parsed)) return Math.max(0, Math.min(127, parsed));
   }
   const found = registeredPresets.get(presetId);
-  if (found) return found.program;
-  return 0;
+  if (found && Number.isFinite(found.program)) return found.program;
+  // Preserve GM program number from core_sf_<bank>_<program>_<slug> even after bank replacement
+  const coreMatch = /^core_sf_(\d+)_(\d+)_/.exec(presetId);
+  if (coreMatch) {
+    const parsed = parseInt(coreMatch[2], 10);
+    if (!Number.isNaN(parsed)) return Math.max(0, Math.min(127, parsed));
+  }
+  return null;
+}
+
+export function getGmProgramForPreset(presetId?: string): number {
+  return tryGetGmProgramForPreset(presetId) ?? 0;
+}
+
+/**
+ * Preserve a channel's instrument assignment when a new SoundFont replaces the active bank.
+ * Built-in GM preset IDs and non-SoundFont channels remain untouched; only removed core_sf_*
+ * IDs are remapped to the same bank/program in the new SoundFont (or matching GM fallback).
+ */
+export function remapPresetIdAcrossSoundFont(
+  currentPresetId: string | undefined,
+  prevInstruments: SoundFontInstrument[],
+  nextInstruments: SoundFontInstrument[]
+): string | undefined {
+  if (!currentPresetId || !currentPresetId.startsWith('core_sf_')) {
+    return currentPresetId;
+  }
+  if (nextInstruments.some((i) => i.id === currentPresetId)) {
+    return currentPresetId;
+  }
+  const prevInst = prevInstruments.find((i) => i.id === currentPresetId);
+  const coreMatch = /^core_sf_(\d+)_(\d+)_/.exec(currentPresetId);
+  const targetBank = prevInst?.bank ?? (coreMatch ? parseInt(coreMatch[1], 10) : 0);
+  const targetProg = prevInst?.program ?? (coreMatch ? parseInt(coreMatch[2], 10) : null);
+  if (targetProg === null || Number.isNaN(targetProg)) {
+    return currentPresetId;
+  }
+  const isDrum = targetBank === 128;
+  const customNext = nextInstruments.filter((i) => i.id.startsWith('core_sf_'));
+  const exactMatch = customNext.find((i) => i.bank === targetBank && i.program === targetProg);
+  if (exactMatch) return exactMatch.id;
+  const sameProgMatch = customNext.find((i) => (i.bank === 128) === isDrum && i.program === targetProg);
+  if (sameProgMatch) return sameProgMatch.id;
+  return getPresetIdForGmProgram(targetProg, isDrum);
 }
 
 /**

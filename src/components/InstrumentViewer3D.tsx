@@ -42,7 +42,7 @@ import {
   playNote,
   unlockAudioContextSync,
 } from './AudioEngine';
-import { getGmProgramForPreset } from '../utils/soundFontEngine';
+import { tryGetGmProgramForPreset } from '../utils/soundFontEngine';
 import { WorkletSynthBridge } from '../engines/workletSynthBridge';
 import {
   PianoFallNote,
@@ -89,10 +89,7 @@ interface PitchActivity {
   lastTriggerMs: number;
 }
 
-const KEYBOARD_DEMO_NOTES = [
-  48, 50, 52, 53, 55, 57, 59,
-  60, 62, 64, 65, 67, 69, 71, 72,
-];
+const KEYBOARD_DEMO_NOTES = Array.from({ length: 88 }, (_, idx) => 21 + idx);
 
 const DRUM_DEMO_NOTES: { midi: number; label: string }[] = [
   { midi: 36, label: 'Kick' },
@@ -152,6 +149,7 @@ function animateInstrumentRig(
   rig: InstrumentRigHandles,
   activity: PitchActivity,
   nowSec: number,
+  dt: number,
   exploded: boolean,
   stageSlotOffsetX: number,
   stageSlotOffsetZ: number,
@@ -166,13 +164,13 @@ function animateInstrumentRig(
   const active = vel > 0.02 || pulse > 0.02;
 
   // Pitch-driven spatial positioning on stage:
-  // Grounded instruments remain planted at y = 0 with subtle strike spring-bounce and slide smoothly along stage X;
-  // airborne models (e.g. Helicopter) hover naturally with pitch.
+  // Every instrument shifts horizontally and lifts smoothly in height with pitch (higher notes = higher elevation).
   const pitchOffsetX = slotCount > 1 ? (pNorm - 0.5) * 0.36 : (pNorm - 0.5) * 1.85;
   const pitchDepthZ = (pNorm - 0.5) * 0.34 + pulse * 0.14;
+  const maxLift = slotCount > 1 ? 0.54 : 0.88;
   const pitchHeightY = rig.isFloorGrounded
-    ? (active ? pulse * 0.032 : 0)
-    : 0.18 + pNorm * (slotCount > 1 ? 0.42 : 0.68) + pulse * 0.14 + Math.sin(nowSec * 1.6 + spec.variantSeed) * 0.03;
+    ? Math.max(0, pNorm * maxLift + (active ? pulse * 0.045 : 0))
+    : Math.max(0, 0.16 + pNorm * maxLift + pulse * 0.12 + Math.sin(nowSec * 1.6 + spec.variantSeed) * 0.025);
 
   const targetX = stageSlotOffsetX + pitchOffsetX;
   const targetY = pitchHeightY;
@@ -182,11 +180,11 @@ function animateInstrumentRig(
   rig.root.position.y += (targetY - rig.root.position.y) * 0.18;
   rig.root.position.z += (targetZ - rig.root.position.z) * 0.16;
 
-  // Subtle natural posture sway (no weird sideways tipping of floor pianos/drums)
-  const rotScale = rig.isFloorGrounded ? 0.18 : 1.0;
-  const targetRotZ = ((0.5 - pNorm) * 0.14 + Math.sin(nowSec * 8) * pulse * 0.03) * rotScale;
-  const targetRotX = ((pNorm - 0.5) * 0.09 + pulse * 0.05) * rotScale;
-  const targetRotY = (pNorm - 0.5) * (slotCount > 1 ? 0.16 : 0.24) + (activity.bendSemitones * 0.05);
+  // Subtle natural posture sway (keep instruments planted and upright rather than leaning awkwardly)
+  const rotScale = rig.isFloorGrounded ? 0.05 : 0.4;
+  const targetRotZ = ((0.5 - pNorm) * 0.06 + Math.sin(nowSec * 6) * pulse * 0.015) * rotScale;
+  const targetRotX = ((pNorm - 0.5) * 0.04 + pulse * 0.025) * rotScale;
+  const targetRotY = (pNorm - 0.5) * (slotCount > 1 ? 0.1 : 0.16) + (activity.bendSemitones * 0.03);
   bodyGroup.rotation.z += (targetRotZ - bodyGroup.rotation.z) * 0.14;
   bodyGroup.rotation.x += (targetRotX - bodyGroup.rotation.x) * 0.14;
   bodyGroup.rotation.y += (targetRotY - bodyGroup.rotation.y) * 0.12;
@@ -287,13 +285,38 @@ function animateInstrumentRig(
     }
   }
 
-  // 5. Strings vibration
-  if (rig.strings.length > 0 && active) {
+  // 5. Strings vibration + dots & glowing lines strictly along each string
+  if (rig.strings.length > 0) {
     const activeStr = Math.min(rig.strings.length - 1, Math.floor(pNorm * rig.strings.length));
-    const str = rig.strings[activeStr];
-    const baseScale = str.userData.baseScale as THREE.Vector3 | undefined;
-    if (baseScale) {
-      str.scale.x = baseScale.x * (1 + Math.abs(Math.sin(nowSec * 52)) * 1.4 * vel);
+    for (let i = 0; i < rig.strings.length; i++) {
+      const str = rig.strings[i];
+      const baseScale = str.userData.baseScale as THREE.Vector3 | undefined;
+      if (baseScale) {
+        const vib = active && i === activeStr ? 1 + Math.abs(Math.sin(nowSec * 52)) * 1.35 * vel : 1;
+        str.scale.x += (baseScale.x * vib - str.scale.x) * 0.32;
+      }
+    }
+    if (rig.stringIndicators.length > 0) {
+      const activeIndIdx = Math.min(rig.stringIndicators.length - 1, Math.floor(pNorm * rig.stringIndicators.length));
+      for (let i = 0; i < rig.stringIndicators.length; i++) {
+        const ind = rig.stringIndicators[i];
+        const isHit = active && i === activeIndIdx;
+        const targetDotY = (pNorm - 0.5) * 2 * ind.halfLen;
+        ind.dot.position.y += (targetDotY - ind.dot.position.y) * 0.28;
+
+        const targetLineOpacity = isHit ? 0.92 : active ? 0.32 : 0.22;
+        ind.lineMat.opacity += (targetLineOpacity - ind.lineMat.opacity) * 0.25;
+
+        const targetDotEmissive = isHit ? 2.5 + pulse * 1.4 : active ? 1.1 : 0.8;
+        ind.dotMat.emissiveIntensity += (targetDotEmissive - ind.dotMat.emissiveIntensity) * 0.25;
+
+        const dotFactor = isHit ? 1.35 + pulse * 0.45 : 0.78;
+        const sWorld = ind.baseDotScale * dotFactor;
+        const sx = Math.max(0.05, ind.stringMesh.scale.x);
+        const sy = Math.max(0.05, ind.stringMesh.scale.y);
+        const sz = Math.max(0.05, ind.stringMesh.scale.z);
+        ind.dot.scale.set(sWorld / sx, sWorld / sy, sWorld / sz);
+      }
     }
   }
 
@@ -338,6 +361,190 @@ function animateInstrumentRig(
       }
     }
   }
+  if (rig.breathStreams.length > 0) {
+    const canEmit = active && !exploded;
+    for (let s = 0; s < rig.breathStreams.length; s++) {
+      const stream = rig.breathStreams[s];
+      if (exploded) {
+        stream.points.visible = false;
+        continue;
+      }
+      const {
+        points,
+        positions,
+        colors,
+        ages,
+        lifetimes,
+        speeds,
+        driftU,
+        driftV,
+        holeIndices,
+        spawnOrigins,
+        exitDir,
+        holeCount,
+        mode,
+        count,
+        baseTint,
+        spreadScale,
+        speedScale,
+      } = stream;
+      const dx = exitDir[0];
+      const dy = exitDir[1];
+      const dz = exitDir[2];
+      const isVerticalExit = Math.abs(dy) > 0.5;
+      const cutoff = Math.round(pNorm * holeCount);
+      const maxSpawnsThisFrame = Math.max(1, Math.ceil(count * dt * (1.8 + vel * 1.4)));
+      let spawned = 0;
+      let anyAlive = false;
+
+      for (let i = 0; i < count; i++) {
+        let age = ages[i] + dt;
+        const life = lifetimes[i];
+
+        if (age >= life) {
+          if (canEmit && spawned < maxSpawnsThisFrame) {
+            // Pick an acoustically active/open hole to emit airflow from
+            let hIdx = 0;
+            if (mode === 'single-mouth') {
+              hIdx = 0;
+            } else if (mode === 'pan-flute') {
+              const targetPipe = Math.round(pNorm * (holeCount - 1));
+              const jitter = spawned % 5 === 0 ? (Math.random() < 0.5 ? -1 : 1) : 0;
+              hIdx = Math.max(0, Math.min(holeCount - 1, targetPipe + jitter));
+            } else {
+              hIdx = cutoff > 0 ? Math.floor(Math.random() * cutoff) : holeCount - 1;
+            }
+            holeIndices[i] = hIdx;
+            const newLife = 0.48 + Math.random() * 0.42;
+            lifetimes[i] = newLife;
+            ages[i] = 0;
+            age = 0;
+            speeds[i] = 0.28 + Math.random() * 0.28;
+            driftU[i] = (Math.random() - 0.5) * 0.16 * spreadScale;
+            driftV[i] = (Math.random() - 0.5) * 0.16 * spreadScale;
+            spawned++;
+          } else {
+            ages[i] = life;
+            colors[i * 3] = 0;
+            colors[i * 3 + 1] = 0;
+            colors[i * 3 + 2] = 0;
+            continue;
+          }
+        } else {
+          ages[i] = age;
+        }
+
+        anyAlive = true;
+        const u = Math.min(1, age / lifetimes[i]);
+        const hIdx = holeIndices[i];
+        const ox = spawnOrigins[hIdx * 3];
+        const oy = spawnOrigins[hIdx * 3 + 1];
+        const oz = spawnOrigins[hIdx * 3 + 2];
+
+        const speedBoost = 0.72 + vel * 0.56 + pulse * 0.3;
+        const dist = age * speeds[i] * speedScale * speedBoost;
+        const sway = Math.sin(nowSec * 4.2 + i * 0.87) * age * 0.032 * spreadScale;
+        const spreadT = age * (0.65 + u * 0.75);
+
+        if (isVerticalExit) {
+          positions[i * 3] = ox + dx * dist + driftU[i] * spreadT + sway;
+          positions[i * 3 + 1] = oy + dy * dist;
+          positions[i * 3 + 2] = oz + dz * dist + driftV[i] * spreadT + sway * 0.6;
+        } else {
+          positions[i * 3] = ox + dx * dist + driftU[i] * spreadT + sway;
+          positions[i * 3 + 1] = oy + dy * dist + driftV[i] * spreadT + age * 0.085;
+          positions[i * 3 + 2] = oz + dz * dist;
+        }
+
+        const fadeIn = u < 0.16 ? u / 0.16 : 1;
+        const fadeOut = Math.pow(1 - u, 1.35);
+        const lowNoteDim = mode === 'open-holes' && cutoff === 0 ? 0.52 : 1.0;
+        const intensity = fadeIn * fadeOut * (0.4 + vel * 0.55 + pulse * 0.25) * lowNoteDim;
+
+        colors[i * 3] = baseTint[0] * intensity;
+        colors[i * 3 + 1] = baseTint[1] * intensity;
+        colors[i * 3 + 2] = baseTint[2] * intensity;
+      }
+
+      points.visible = anyAlive;
+      if (anyAlive) {
+        const posAttr = points.geometry.getAttribute('position') as THREE.BufferAttribute;
+        const colAttr = points.geometry.getAttribute('color') as THREE.BufferAttribute;
+        posAttr.needsUpdate = true;
+        colAttr.needsUpdate = true;
+      }
+    }
+  }
+  if (rig.glovedHands.length > 0 && rig.toneHoles.length > 0 && !exploded) {
+    const holeCount = rig.toneHoles.length;
+    // Higher pitch opens lower tone holes and moves active hand upward toward index 0 (or right toward shortest pipe on pan-flute)
+    const activeHoleFloat =
+      spec.archetype === 'pan-flute'
+        ? pNorm * (holeCount - 1)
+        : (1 - pNorm) * (holeCount - 1);
+
+    for (let h = 0; h < rig.glovedHands.length; h++) {
+      const hand = rig.glovedHands[h];
+      const basePos = hand.group.userData.basePos as THREE.Vector3 | undefined;
+      if (!basePos) continue;
+
+      const isZoneActive =
+        active &&
+        activeHoleFloat >= hand.minHoleIdx - 0.5 &&
+        activeHoleFloat <= hand.maxHoleIdx + 0.5;
+
+      let targetCoord = hand.axis === 'x' ? basePos.x : basePos.y;
+      if (hand.maxShift !== undefined) {
+        const shiftNorm = pNorm - 0.5;
+        targetCoord = (hand.axis === 'x' ? basePos.x : basePos.y) + shiftNorm * hand.maxShift * 2;
+      } else {
+        const clampedIdx = Math.max(hand.minHoleIdx, Math.min(hand.maxHoleIdx, activeHoleFloat));
+        const idxLow = Math.floor(clampedIdx);
+        const idxHigh = Math.min(holeCount - 1, Math.ceil(clampedIdx));
+        const frac = clampedIdx - idxLow;
+        const posA = rig.toneHoles[idxLow]?.userData.basePos as THREE.Vector3 | undefined;
+        const posB = rig.toneHoles[idxHigh]?.userData.basePos as THREE.Vector3 | undefined;
+        if (posA && posB) {
+          const valA = hand.axis === 'x' ? posA.x : posA.y;
+          const valB = hand.axis === 'x' ? posB.x : posB.y;
+          targetCoord = valA + (valB - valA) * frac + hand.axisOffset;
+        }
+      }
+
+      const pressOffset = isZoneActive ? hand.pressSign * (0.012 + pulse * 0.018) : 0;
+      if (hand.axis === 'x') {
+        hand.group.position.x += (targetCoord - hand.group.position.x) * 0.24;
+      } else {
+        hand.group.position.y += (targetCoord - hand.group.position.y) * 0.24;
+      }
+      if (hand.pressAxis === 'z') {
+        hand.group.position.z += (basePos.z + pressOffset - hand.group.position.z) * 0.28;
+      } else {
+        hand.group.position.y += (basePos.y + pressOffset - hand.group.position.y) * 0.28;
+      }
+    }
+  }
+  if (rig.glovedFingers.length > 0) {
+    const fingerCount = rig.glovedFingers.length;
+    const fingerCutoff = Math.round(pNorm * fingerCount);
+    const activeFingerIdx = Math.max(0, Math.min(fingerCount - 1, Math.floor((1 - pNorm) * fingerCount)));
+    for (let i = 0; i < fingerCount; i++) {
+      const finger = rig.glovedFingers[i];
+      const baseRot = finger.userData.baseRot as THREE.Euler | undefined;
+      if (baseRot) {
+        const pressing = active && i >= fingerCutoff;
+        const isPrimaryTap = active && i === activeFingerIdx;
+        const pressAngle = isPrimaryTap
+          ? -0.28 - pulse * 0.12
+          : pressing
+            ? -0.2 - pulse * 0.06
+            : active
+              ? 0.1
+              : 0;
+        finger.rotation.x += (baseRot.x + pressAngle - finger.rotation.x) * 0.3;
+      }
+    }
+  }
 
   // 8. Accordion / Harmonica / Bagpipe bellows
   if (rig.bellows) {
@@ -345,11 +552,21 @@ function animateInstrumentRig(
     rig.bellows.scale.x += (breath - rig.bellows.scale.x) * 0.2;
   }
 
-  // 9. Rotors & Oscillators (Synth Leads/Pads/FX/Organs/Helicopter/Music Box)
+  // 9. Rotors & Oscillators (Organs/Helicopter/Music Box/Tape Reels)
+  const spinSpeed = 0.012 + (active ? (0.04 + pNorm * 0.085) * (0.4 + vel) : 0);
   if (rig.rotors.length > 0) {
-    const spinSpeed = 0.012 + (active ? (0.04 + pNorm * 0.085) * (0.4 + vel) : 0);
     for (let r = 0; r < rig.rotors.length; r++) {
       rig.rotors[r].rotation.y += spinSpeed * (r % 2 === 0 ? 1 : -1.2);
+    }
+  }
+  if (rig.rotorsX.length > 0) {
+    for (let r = 0; r < rig.rotorsX.length; r++) {
+      rig.rotorsX[r].rotation.x += spinSpeed * (r % 2 === 0 ? 1 : -1.2);
+    }
+  }
+  if (rig.rotorsZ.length > 0) {
+    for (let r = 0; r < rig.rotorsZ.length; r++) {
+      rig.rotorsZ[r].rotation.z += spinSpeed * (r % 2 === 0 ? -1 : 1.15);
     }
   }
   if (rig.oscillators.length > 0) {
@@ -539,10 +756,11 @@ export default function InstrumentViewer3D({
     }
     return list.map((ch) => {
       const midiInfo = midiChMap.get(ch.id - 1);
+      const knownPresetProg = tryGetGmProgramForPreset(ch.soundFontPreset);
       const spec =
-        midiInfo && !ch.soundFontPreset
+        midiInfo && (!ch.soundFontPreset || knownPresetProg === null)
           ? getGmInstrumentByProgram(midiInfo.gmProgram ?? 0, midiInfo.isDrum)
-          : resolveChannelToGmInstrument(ch.id - 1, ch.soundFontPreset, ch.chip, getGmProgramForPreset, ch.label);
+          : resolveChannelToGmInstrument(ch.id - 1, ch.soundFontPreset, ch.chip, tryGetGmProgramForPreset, ch.label);
       return {
         channelId: ch.id,
         channelIndex0: ch.id - 1,
@@ -762,6 +980,10 @@ export default function InstrumentViewer3D({
     rimLight.position.set(-4.5, 3.2, -4.0);
     scene.add(rimLight);
 
+    const fillLight = new THREE.DirectionalLight(0xe2e8f0, 0.72);
+    fillLight.position.set(-2.6, 1.8, 5.2);
+    scene.add(fillLight);
+
     // Stage floor disc + circular pitch reference rings + stage ruler
     const stageGroup = new THREE.Group();
     scene.add(stageGroup);
@@ -905,6 +1127,7 @@ export default function InstrumentViewer3D({
     let rafId = 0;
     let disposed = false;
     let frameTimerId = 0;
+    let lastFrameSec = 0;
     const channelStates = new Map<number, PitchActivity>();
     const activeNotesPerCh = new Map<number, PianoFallNote[]>();
 
@@ -946,6 +1169,8 @@ export default function InstrumentViewer3D({
     const tick = (nowMs: number) => {
       if (disposed) return;
       const nowSec = nowMs * 0.001;
+      const dt = lastFrameSec > 0 ? Math.min(0.05, Math.max(0.004, nowSec - lastFrameSec)) : 0.016;
+      lastFrameSec = nowSec;
       const st = liveRef.current;
 
       // Decay manual trigger pulse
@@ -1024,6 +1249,7 @@ export default function InstrumentViewer3D({
           rig,
           act,
           nowSec,
+          dt,
           st.explodedView,
           slotX,
           slotZ,
@@ -1204,15 +1430,15 @@ export default function InstrumentViewer3D({
               </span>
             </div>
 
-            {/* Interactive Audition Keys or Drum Pads */}
-            <div className="hidden lg:flex items-center gap-0.5 bg-zinc-900/90 p-1 rounded border border-zinc-800">
+            {/* Interactive Full 88-Key Audition Keyboard or Drum Pads */}
+            <div className="hidden lg:flex items-center gap-0.5 bg-zinc-900/90 p-1 rounded border border-zinc-800 max-w-[52vw] overflow-x-auto">
               {selectedSpec.isDrumKit
                 ? DRUM_DEMO_NOTES.map((d) => (
                     <button
                       key={d.midi}
                       type="button"
                       onClick={() => triggerAuditionPitch(d.midi)}
-                      className={`px-2 py-1 rounded text-[10px] font-mono cursor-pointer transition ${
+                      className={`px-2 py-1 rounded text-[10px] font-mono cursor-pointer transition shrink-0 ${
                         manualPitch === d.midi
                           ? 'bg-amber-500/25 text-amber-200 border border-amber-400/50'
                           : 'text-zinc-300 hover:bg-zinc-800'
@@ -1229,11 +1455,11 @@ export default function InstrumentViewer3D({
                         key={midi}
                         type="button"
                         onClick={() => triggerAuditionPitch(midi)}
-                        className={`h-6 px-1.5 rounded-sm text-[9px] font-mono cursor-pointer transition ${
+                        className={`h-6 min-w-[26px] px-1 rounded-sm text-[8.5px] font-mono cursor-pointer transition shrink-0 ${
                           active
                             ? 'bg-cyan-500 text-zinc-950 font-bold'
                             : isBlack
-                              ? 'bg-zinc-950 text-zinc-400 hover:bg-zinc-800'
+                              ? 'bg-zinc-950 text-zinc-400 hover:bg-zinc-800 border border-zinc-800'
                               : 'bg-zinc-200 text-zinc-900 hover:bg-white'
                         }`}
                         title={`Play ${formatMidiNoteName(midi)}`}
@@ -1342,7 +1568,13 @@ export default function InstrumentViewer3D({
                   >
                     <div className="flex items-center justify-between gap-1">
                       <span className="text-[10px] font-mono text-cyan-400 font-bold">
-                        {spec.chipBadge ? `CHIP ${spec.chipBadge}` : spec.isDrumKit ? `CH10 .${spec.program1}` : `.${spec.program1}`}
+                        {spec.chipBadge
+                          ? spec.family === 'Retro Chips & Synths'
+                            ? `CHIP ${spec.chipBadge}`
+                            : spec.chipBadge
+                          : spec.isDrumKit
+                            ? `CH10 .${spec.program1}`
+                            : `.${spec.program1}`}
                       </span>
                       <span
                         className="w-2.5 h-2.5 rounded-sm border border-white/20 flex-shrink-0"

@@ -266,6 +266,7 @@ class FamiStudioBridgeEngine {
   public readonly engineId = FAMISTUDIO_ENGINE_ID;
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private auditionGain: GainNode | null = null;
   private engineEnabled = true;
   private project: FamiStudioProject = createDefaultFamiStudioProject();
   private songIndex = 0;
@@ -370,19 +371,45 @@ class FamiStudioBridgeEngine {
   }
 
   public setHostAudioContext(ctx: AudioContext) {
-    if (this.ctx === ctx && this.masterGain) return;
+    if (this.ctx === ctx && this.masterGain && this.auditionGain) return;
+    const ctxChanged = this.ctx !== ctx;
     this.ctx = ctx;
-    if (!this.masterGain) {
+    const bus = MasterAudioRouter.getEngineInput('FAMISTUDIO');
+    if (ctxChanged || !this.masterGain) {
       this.masterGain = ctx.createGain();
       this.masterGain.gain.setValueAtTime(this.engineEnabled ? 0.65 : 0, ctx.currentTime);
-      const bus = MasterAudioRouter.getEngineInput('FAMISTUDIO');
       this.masterGain.connect(bus || ctx.destination);
+    }
+    if (ctxChanged || !this.auditionGain) {
+      this.auditionGain = ctx.createGain();
+      this.auditionGain.gain.setValueAtTime(0.75, ctx.currentTime);
+      this.auditionGain.connect(bus || ctx.destination);
     }
     if (this.nsfPlayer.isActive() && this.masterGain) {
       this.nsfPlayer.attachAudio(ctx, this.masterGain);
     }
     this.buildPeriodicWaves(ctx);
     this.buildNoiseBuffer(ctx);
+  }
+
+  private ensureAudioContext(): boolean {
+    if (!this.ctx && typeof window !== 'undefined') {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        try {
+          this.setHostAudioContext(new AudioCtx());
+        } catch {
+          return false;
+        }
+      }
+    } else if (this.ctx && (!this.masterGain || !this.auditionGain)) {
+      this.setHostAudioContext(this.ctx);
+    }
+    if (!this.ctx) return false;
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+    return true;
   }
 
   private buildPeriodicWaves(ctx: AudioContext) {
@@ -823,10 +850,7 @@ class FamiStudioBridgeEngine {
   }
 
   public auditionNote(channelIndex: number, midiNote: number, durationSec = 0.28, instIndex = 0) {
-    if (!this.ctx || !this.masterGain) return;
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {});
-    }
+    if (!this.ensureAudioContext()) return;
     const ch = this.getActiveSong()?.channels[channelIndex];
     const chType: FamiStudioChannelType = ch?.type || 'Square1';
     const inst = this.project.instruments[instIndex];
@@ -836,11 +860,12 @@ class FamiStudioBridgeEngine {
       midiNote,
       14,
       durationSec,
-      (ch?.volume ?? 100) / 100,
+      Math.max(0.25, (ch?.volume ?? 100) / 100),
       inst,
       mapped
         ? { sampleName: mapped.sampleName, pitch: mapped.pitch, loop: mapped.loop }
-        : undefined
+        : undefined,
+      true
     );
   }
 
@@ -1041,9 +1066,11 @@ class FamiStudioBridgeEngine {
     rateIdx = 15,
     loop = false,
     gainLevel = 0.65,
-    maxDurSec = 1.6
+    maxDurSec = 1.6,
+    targetOut?: AudioNode | null
   ) {
-    if (!this.ctx || !this.masterGain || !data || data.byteLength === 0) return;
+    const outNode = targetOut || this.masterGain;
+    if (!this.ctx || !outNode || !data || data.byteLength === 0) return;
     const rates = this.project.pal ? DMC_RATES_PAL : DMC_RATES_NTSC;
     const clampedRateIdx = Math.max(0, Math.min(15, Math.round(rateIdx)));
     const dpcmRate = rates[clampedRateIdx] || 33144;
@@ -1063,7 +1090,7 @@ class FamiStudioBridgeEngine {
     const now = this.ctx.currentTime;
     g.gain.setValueAtTime(Math.max(0.02, Math.min(1.2, gainLevel)), now);
     src.connect(g);
-    g.connect(this.masterGain);
+    g.connect(outNode);
     src.start(now);
     if (loop) {
       src.stop(now + Math.max(0.12, maxDurSec));
@@ -1071,33 +1098,27 @@ class FamiStudioBridgeEngine {
   }
 
   public auditionDpcmSample(sampleIndex = 0, rateIdx = 15, loop = false) {
-    if (!this.ctx || !this.masterGain) return;
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {});
-    }
+    if (!this.ensureAudioContext()) return;
     const sample = this.project.dpcmSamples[sampleIndex];
     if (sample && sample.data && sample.data.byteLength > 1) {
-      this.playDpcmBytes(sample.data, rateIdx, loop, 0.7, 0.9);
+      this.playDpcmBytes(sample.data, rateIdx, loop, 0.75, 0.95, this.auditionGain);
       return;
     }
     const isSnare = (sample?.name || '').toLowerCase().includes('snare');
-    this.triggerVoice('DPCM', isSnare ? 38 : 36, 15, 0.22, 0.9);
+    this.triggerVoice('DPCM', isSnare ? 38 : 36, 15, 0.24, 0.95, undefined, undefined, true);
   }
 
   public auditionDpcmForNote(midiNote: number) {
-    if (!this.ctx || !this.masterGain) return;
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {});
-    }
+    if (!this.ensureAudioContext()) return;
     const mapped = this.project.dpcmNoteMap?.[midiNote];
     if (mapped) {
       const sample = this.project.dpcmSamples.find((s) => s.name === mapped.sampleName);
       if (sample && sample.data && sample.data.byteLength > 1) {
-        this.playDpcmBytes(sample.data, mapped.pitch ?? 15, Boolean(mapped.loop), 0.75, 0.85);
+        this.playDpcmBytes(sample.data, mapped.pitch ?? 15, Boolean(mapped.loop), 0.78, 0.9, this.auditionGain);
         return;
       }
     }
-    this.triggerVoice('DPCM', midiNote, 15, 0.25, 0.95);
+    this.triggerVoice('DPCM', midiNote, 15, 0.26, 0.95, undefined, undefined, true);
   }
 
   public setDpcmNoteAssignment(midiNote: number, mapping: DpcmNoteMapping | null) {
@@ -1242,11 +1263,12 @@ class FamiStudioBridgeEngine {
     durSec: number,
     chVolNorm = 1,
     inst?: FamiStudioInstrument,
-    dpcmMeta?: { sampleName?: string; pitch?: number; loop?: boolean }
+    dpcmMeta?: { sampleName?: string; pitch?: number; loop?: boolean },
+    bypassEngineGate = false
   ) {
     const ctx = this.ctx;
-    const out = this.masterGain;
-    if (!ctx || !out || !this.engineEnabled) return;
+    const out = bypassEngineGate ? (this.auditionGain || this.masterGain) : this.masterGain;
+    if (!ctx || !out || (!bypassEngineGate && !this.engineEnabled)) return;
     const now = ctx.currentTime;
     const amp = Math.max(0.001, (vol15 / 15) * chVolNorm * 0.22);
     const freq = midiToHz(midiNote);
@@ -1284,7 +1306,7 @@ class FamiStudioBridgeEngine {
       if (matchedSample && matchedSample.data && matchedSample.data.byteLength > 1) {
         const rateIdx = dpcmMeta?.pitch ?? noteMapEntry?.pitch ?? matchedSample.pitch ?? 15;
         const shouldLoop = dpcmMeta?.loop ?? noteMapEntry?.loop ?? false;
-        this.playDpcmBytes(matchedSample.data, rateIdx, shouldLoop, Math.max(0.15, chVolNorm * 0.72), safeDur);
+        this.playDpcmBytes(matchedSample.data, rateIdx, shouldLoop, Math.max(0.2, chVolNorm * 0.72), safeDur, out);
         return;
       }
 

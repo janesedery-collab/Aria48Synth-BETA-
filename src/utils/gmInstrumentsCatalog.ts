@@ -65,12 +65,16 @@ export type Instrument3DArchetype =
   | 'oboe'
   | 'english-horn'
   | 'clarinet'
+  | 'eb-clarinet'
+  | 'bass-clarinet'
   | 'woodwind-reed'
   | 'shehnai'
   | 'bassoon'
   | 'flute'
   | 'piccolo'
   | 'recorder'
+  | 'alto-recorder'
+  | 'tenor-recorder'
   | 'shakuhachi'
   | 'pan-flute'
   | 'blown-bottle'
@@ -277,12 +281,12 @@ const RAW_GM_128: RawGmDef[] = [
   { p: 69, name: 'Oboe', family: 'Reed', archetype: 'oboe', pitchMotion: 'tone-hole', primary: '#18181b', secondary: '#e4e4e7', accent: '#38bdf8', minMidi: 58, maxMidi: 91, defaultMidi: 70, scale: 0.92 },
   { p: 70, name: 'English Horn', family: 'Reed', archetype: 'english-horn', pitchMotion: 'tone-hole', primary: '#292524', secondary: '#cbd5e1', accent: '#a855f7', minMidi: 52, maxMidi: 81, defaultMidi: 64, scale: 0.98 },
   { p: 71, name: 'Bassoon', family: 'Reed', archetype: 'bassoon', pitchMotion: 'tone-hole', primary: '#7c2d12', secondary: '#e2e8f0', accent: '#f59e0b', minMidi: 34, maxMidi: 75, defaultMidi: 50, scale: 1.08 },
-  { p: 72, name: 'Clarinet', family: 'Reed', archetype: 'clarinet', pitchMotion: 'tone-hole', primary: '#09090b', secondary: '#f4f4f5', accent: '#22d3ee', minMidi: 50, maxMidi: 91, defaultMidi: 64, scale: 0.94 },
+  { p: 72, name: 'Clarinet', alias: 'Bb Soprano Clarinet', family: 'Reed', archetype: 'clarinet', pitchMotion: 'tone-hole', primary: '#241f1c', secondary: '#e4e4e7', accent: '#22d3ee', minMidi: 50, maxMidi: 91, defaultMidi: 64, scale: 0.96 },
 
   // .73 - .80 Pipe
   { p: 73, name: 'Piccolo', family: 'Pipe', archetype: 'piccolo', pitchMotion: 'tone-hole', primary: '#18181b', secondary: '#f1f5f9', accent: '#38bdf8', minMidi: 74, maxMidi: 108, defaultMidi: 86, scale: 0.86 },
   { p: 74, name: 'Flute', family: 'Pipe', archetype: 'flute', pitchMotion: 'tone-hole', primary: '#cbd5e1', secondary: '#f8fafc', accent: '#22d3ee', minMidi: 60, maxMidi: 96, defaultMidi: 74, scale: 0.96 },
-  { p: 75, name: 'Recorder', family: 'Pipe', archetype: 'recorder', pitchMotion: 'tone-hole', primary: '#92400e', secondary: '#fef3c7', accent: '#f59e0b', minMidi: 60, maxMidi: 96, defaultMidi: 72, scale: 0.92 },
+  { p: 75, name: 'Recorder', alias: 'Soprano Baroque Recorder', family: 'Pipe', archetype: 'recorder', pitchMotion: 'tone-hole', primary: '#92400e', secondary: '#fef3c7', accent: '#f59e0b', minMidi: 60, maxMidi: 96, defaultMidi: 72, scale: 0.94 },
   { p: 76, name: 'Pan Flute', family: 'Pipe', archetype: 'pan-flute', pitchMotion: 'tone-hole', primary: '#a16207', secondary: '#78350f', accent: '#22c55e', minMidi: 60, maxMidi: 96, defaultMidi: 72, scale: 0.94 },
   { p: 77, name: 'Blown Bottle', family: 'Pipe', archetype: 'blown-bottle', pitchMotion: 'bellows-air', primary: '#0e7490', secondary: '#a5f3fc', accent: '#38bdf8', minMidi: 60, maxMidi: 96, defaultMidi: 72, scale: 0.92 },
   { p: 78, name: 'Shakuhachi', alias: 'Skakuhachi', family: 'Pipe', archetype: 'shakuhachi', pitchMotion: 'tone-hole', primary: '#854d0e', secondary: '#422006', accent: '#fbbf24', minMidi: 57, maxMidi: 91, defaultMidi: 67, scale: 0.98 },
@@ -468,8 +472,96 @@ export const RETRO_CHIPS_CATALOG: GmInstrumentSpec[] = RAW_RETRO_CHIPS.map((c, i
   variantSeed: ((idx + 17) * 31337) % 997,
 }));
 
+export const EXTRA_WOODWINDS_CATALOG: GmInstrumentSpec[] = [
+  {
+    id: 'ww_eb_clarinet',
+    program1: 72,
+    program0: 71,
+    isDrumKit: false,
+    chipBadge: 'Eb CL',
+    name: 'Eb Clarinet',
+    standardName: 'Eb Sopranino Clarinet',
+    alias: 'Piccolo Woodwind',
+    family: 'Reed',
+    archetype: 'eb-clarinet',
+    pitchMotion: 'tone-hole',
+    primaryHex: '#2b2420',
+    secondaryHex: '#f4f4f5',
+    accentHex: '#38bdf8',
+    minMidi: 55,
+    maxMidi: 96,
+    defaultMidi: 72,
+    scaleFactor: 0.88,
+    variantSeed: 7201,
+  },
+  {
+    id: 'ww_bass_clarinet',
+    program1: 72,
+    program0: 71,
+    isDrumKit: false,
+    chipBadge: 'BASS CL',
+    name: 'Bass Clarinet',
+    standardName: 'Bb Bass Clarinet',
+    alias: 'Curved Neck & Bell',
+    family: 'Reed',
+    archetype: 'bass-clarinet',
+    pitchMotion: 'tone-hole',
+    primaryHex: '#1f1b18',
+    secondaryHex: '#e2e8f0',
+    accentHex: '#06b6d4',
+    minMidi: 34,
+    maxMidi: 76,
+    defaultMidi: 48,
+    scaleFactor: 1.06,
+    variantSeed: 7202,
+  },
+  {
+    id: 'ww_alto_recorder',
+    program1: 75,
+    program0: 74,
+    isDrumKit: false,
+    chipBadge: 'A-REC',
+    name: 'Alto Recorder',
+    standardName: 'Treble F Baroque Recorder',
+    alias: 'Rosewood & Ivory',
+    family: 'Pipe',
+    archetype: 'alto-recorder',
+    pitchMotion: 'tone-hole',
+    primaryHex: '#6d2e1b',
+    secondaryHex: '#fef3c7',
+    accentHex: '#fbbf24',
+    minMidi: 65,
+    maxMidi: 96,
+    defaultMidi: 74,
+    scaleFactor: 1.02,
+    variantSeed: 7501,
+  },
+  {
+    id: 'ww_tenor_recorder',
+    program1: 75,
+    program0: 74,
+    isDrumKit: false,
+    chipBadge: 'T-REC',
+    name: 'Tenor Recorder',
+    standardName: 'Keyed C Tenor Recorder',
+    alias: 'Maple & Brass Keys',
+    family: 'Pipe',
+    archetype: 'tenor-recorder',
+    pitchMotion: 'tone-hole',
+    primaryHex: '#7c3f1c',
+    secondaryHex: '#eab308',
+    accentHex: '#f59e0b',
+    minMidi: 60,
+    maxMidi: 91,
+    defaultMidi: 67,
+    scaleFactor: 1.08,
+    variantSeed: 7502,
+  },
+];
+
 export const ALL_3D_INSTRUMENTS: GmInstrumentSpec[] = [
   ...GM_INSTRUMENTS_CATALOG,
+  ...EXTRA_WOODWINDS_CATALOG,
   ...GM_DRUM_KITS_CATALOG,
   ...RETRO_CHIPS_CATALOG,
 ];
@@ -506,14 +598,15 @@ export function resolveChannelToGmInstrument(
   channelIndex0: number,
   soundFontPreset?: string,
   chipName?: string,
-  programResolver?: (presetId?: string) => number,
+  programResolver?: (presetId?: string) => number | null,
   channelName?: string
 ): GmInstrumentSpec {
   const lower = (soundFontPreset || '').toLowerCase();
   const chip = (chipName || '').toLowerCase();
   const chName = (channelName || '').toLowerCase();
-  const isMidiLikeChip = !chip || chip.includes('midi') || chip.includes('soundfont');
+  const isMidiLikeChip = !chip || chip.includes('midi') || chip.includes('soundfont') || chip.includes('sf2') || chip.includes('sfe');
 
+  // 1. Explicit drum kit presets or MIDI CH10 drums
   if (
     lower === 'gm_drums' ||
     lower === 'gm_electronic_drums' ||
@@ -529,39 +622,100 @@ export function resolveChannelToGmInstrument(
     }
     return GM_DRUM_KITS_CATALOG[0];
   }
+
+  // 2. Explicit GM program presets (gm_prog_XX)
   if (lower.startsWith('gm_prog_')) {
     const p = parseInt(lower.replace('gm_prog_', ''), 10);
     if (!Number.isNaN(p)) return getGmInstrumentByProgram(p, false);
   }
+
+  // 3. Dedicated retro chip hardware channels always resolve to their matching hardware model
+  //    unless the channel is explicitly MIDI/SoundFont or assigned a known gm_* preset
+  const hasExplicitGmPreset = lower.startsWith('gm_');
+  if (!isMidiLikeChip && !hasExplicitGmPreset) {
+    if (chip.includes('6581')) return getGmInstrumentById('chip_c64_6581');
+    if (chip.includes('8580') || chip.includes('sid')) return getGmInstrumentById('chip_c64_8580');
+    if (chip.includes('ym2612') || chip.includes('ym2151') || chip.includes('opm') || chip.includes('genesis') || chip.includes('sega')) return getGmInstrumentById('chip_ym2612');
+    if (chip.includes('ymf262') || chip.includes('opl') || chip.includes('vrc7') || chip.includes('adlib')) return getGmInstrumentById('chip_opl3');
+    if (chip.includes('2a03') || chip.includes('nes') || chip.includes('famicom')) {
+      if (chName.includes('noise') || chName.includes('noi') || chName.includes('drum') || (!chName && channelIndex0 === 3)) {
+        return getGmInstrumentById('chip_nes_drums');
+      }
+      if (chName.includes('dpcm') || chName.includes('dmc') || chName.includes('delta') || chName.includes('piano') || (!chName && channelIndex0 === 4)) {
+        return getGmInstrumentById('chip_nes_dpcm_piano');
+      }
+      if (chName.includes('tri') || (!chName && channelIndex0 === 2)) {
+        return getGmInstrumentById('chip_nes_triangle');
+      }
+      return getGmInstrumentById('chip_nes_2a03');
+    }
+    if (chip.includes('fds') || chip.includes('n163') || chip.includes('namco')) return getGmInstrumentById('chip_nes_2a03');
+    if (chip.includes('dmg') || chip.includes('game boy') || chip.includes('gameboy')) return getGmInstrumentById('chip_dmg');
+    if (chip.includes('spc') || chip.includes('snes')) return getGmInstrumentById('chip_snes_spc');
+    if (chip.includes('pokey')) return getGmInstrumentById('chip_pokey');
+    if (chip.includes('dac') || chip.includes('pcm') || chip.includes('paula') || chip.includes('impulse') || chip.includes('sunvox')) return getGmInstrumentById('chip_virtual_dac');
+    if (chip.includes('vrc')) return getGmInstrumentById('chip_vrc6');
+    if (chip.includes('ay8910') || chip.includes('ym2149') || chip.includes('sn76489') || chip.includes('psg') || chip.includes('sunsoft')) return getGmInstrumentById('chip_ay8910');
+  }
+
+  // 4. Known SoundFont / GM preset resolved cleanly (returns null when unknown instead of lying with 0)
   if (soundFontPreset && programResolver) {
     const prog = programResolver(soundFontPreset);
-    return getGmInstrumentByProgram(prog, false);
+    if (prog !== null && Number.isFinite(prog)) {
+      if (prog === 71 && chName.includes('bass') && chName.includes('clar')) {
+        return getGmInstrumentById('ww_bass_clarinet');
+      }
+      if (prog === 71 && (chName.includes('eb') || chName.includes('e-flat') || chName.includes('sopranino'))) {
+        return getGmInstrumentById('ww_eb_clarinet');
+      }
+      if (prog === 74 && chName.includes('tenor')) {
+        return getGmInstrumentById('ww_tenor_recorder');
+      }
+      if (prog === 74 && (chName.includes('alto') || chName.includes('treble'))) {
+        return getGmInstrumentById('ww_alto_recorder');
+      }
+      return getGmInstrumentByProgram(prog, false);
+    }
   }
-  // Map Aria48 retro chip channels directly to their bespoke 3D hardware models!
-  if (chip.includes('6581')) return getGmInstrumentById('chip_c64_6581');
-  if (chip.includes('8580') || chip.includes('sid')) return getGmInstrumentById('chip_c64_8580');
-  if (chip.includes('ym2612') || chip.includes('ym2151') || chip.includes('opm') || chip.includes('genesis') || chip.includes('sega')) return getGmInstrumentById('chip_ym2612');
-  if (chip.includes('ymf262') || chip.includes('opl') || chip.includes('vrc7') || chip.includes('adlib')) return getGmInstrumentById('chip_opl3');
-  if (chip.includes('2a03') || chip.includes('nes') || chip.includes('famicom')) {
-    if (chName.includes('noise') || chName.includes('noi') || chName.includes('drum') || (!chName && channelIndex0 === 3)) {
-      return getGmInstrumentById('chip_nes_drums');
-    }
-    if (chName.includes('dpcm') || chName.includes('dmc') || chName.includes('delta') || chName.includes('piano') || (!chName && channelIndex0 === 4)) {
-      return getGmInstrumentById('chip_nes_dpcm_piano');
-    }
-    if (chName.includes('tri') || (!chName && channelIndex0 === 2)) {
-      return getGmInstrumentById('chip_nes_triangle');
-    }
-    return getGmInstrumentById('chip_nes_2a03');
+
+  // 5. Infer from channel label if descriptive
+  if (chName) {
+    if (chName.includes('drum') || chName.includes('perc') || chName.includes('kit')) return GM_DRUM_KITS_CATALOG[0];
+    if (chName.includes('bass clarinet')) return getGmInstrumentById('ww_bass_clarinet');
+    if (chName.includes('eb clarinet') || chName.includes('e-flat clarinet')) return getGmInstrumentById('ww_eb_clarinet');
+    if (chName.includes('clarinet')) return getGmInstrumentByProgram(71, false);
+    if (chName.includes('tenor recorder')) return getGmInstrumentById('ww_tenor_recorder');
+    if (chName.includes('alto recorder') || chName.includes('treble recorder')) return getGmInstrumentById('ww_alto_recorder');
+    if (chName.includes('recorder')) return getGmInstrumentByProgram(74, false);
+    if (chName.includes('piccolo')) return getGmInstrumentByProgram(72, false);
+    if (chName.includes('flute')) return getGmInstrumentByProgram(73, false);
+    if (chName.includes('oboe')) return getGmInstrumentByProgram(68, false);
+    if (chName.includes('english horn')) return getGmInstrumentByProgram(69, false);
+    if (chName.includes('bassoon')) return getGmInstrumentByProgram(70, false);
+    if (chName.includes('soprano sax')) return getGmInstrumentByProgram(64, false);
+    if (chName.includes('tenor sax')) return getGmInstrumentByProgram(66, false);
+    if (chName.includes('bari sax') || chName.includes('baritone sax')) return getGmInstrumentByProgram(67, false);
+    if (chName.includes('sax')) return getGmInstrumentByProgram(65, false);
+    if (chName.includes('trumpet')) return getGmInstrumentByProgram(56, false);
+    if (chName.includes('trombone')) return getGmInstrumentByProgram(57, false);
+    if (chName.includes('tuba')) return getGmInstrumentByProgram(58, false);
+    if (chName.includes('french horn')) return getGmInstrumentByProgram(60, false);
+    if (chName.includes('brass')) return getGmInstrumentByProgram(61, false);
+    if (chName.includes('violin')) return getGmInstrumentByProgram(40, false);
+    if (chName.includes('viola')) return getGmInstrumentByProgram(41, false);
+    if (chName.includes('cello')) return getGmInstrumentByProgram(42, false);
+    if (chName.includes('contrabass') || chName.includes('double bass')) return getGmInstrumentByProgram(43, false);
+    if (chName.includes('harp')) return getGmInstrumentByProgram(46, false);
+    if (chName.includes('string')) return getGmInstrumentByProgram(48, false);
+    if (chName.includes('guitar')) return getGmInstrumentByProgram(25, false);
+    if (chName.includes('bass')) return getGmInstrumentByProgram(33, false);
+    if (chName.includes('organ')) return getGmInstrumentByProgram(16, false);
+    if (chName.includes('piano')) return getGmInstrumentByProgram(0, false);
+    if (chName.includes('choir') || chName.includes('voice')) return getGmInstrumentByProgram(52, false);
   }
-  if (chip.includes('fds') || chip.includes('n163') || chip.includes('namco')) return getGmInstrumentById('chip_nes_2a03');
-  if (chip.includes('dmg') || chip.includes('game boy') || chip.includes('gameboy')) return getGmInstrumentById('chip_dmg');
-  if (chip.includes('spc') || chip.includes('snes')) return getGmInstrumentById('chip_snes_spc');
-  if (chip.includes('pokey')) return getGmInstrumentById('chip_pokey');
-  if (chip.includes('dac') || chip.includes('pcm') || chip.includes('paula') || chip.includes('impulse') || chip.includes('sunvox')) return getGmInstrumentById('chip_virtual_dac');
-  if (chip.includes('vrc')) return getGmInstrumentById('chip_vrc6');
-  if (chip.includes('ay8910') || chip.includes('ym2149') || chip.includes('sn76489') || chip.includes('psg') || chip.includes('sunsoft')) return getGmInstrumentById('chip_ay8910');
-  return getGmInstrumentByProgram((channelIndex0 * 7) % 88, false);
+
+  // 6. Clean, deterministic fallback (never random modulo instruments)
+  return isMidiLikeChip ? GM_INSTRUMENTS_CATALOG[0] : getGmInstrumentById('chip_virtual_dac');
 }
 
 export const MIDI_NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];

@@ -194,18 +194,16 @@ export function handleFirestoreError(
   throw new Error(serialized);
 }
 
-let connectionTested = false;
-async function testConnection() {
-  if (connectionTested || typeof window === 'undefined') return;
-  if (window.location.hostname === 'appassets.androidplatform.net' || !navigator.onLine) return;
-  connectionTested = true;
+export async function testFirestoreConnection(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  if (window.location.hostname === 'appassets.androidplatform.net' || !navigator.onLine) return false;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
+    return true;
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.warn('Firestore offline mode active.');
     }
+    return false;
   }
 }
-
-void testConnection();

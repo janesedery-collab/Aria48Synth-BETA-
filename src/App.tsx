@@ -471,17 +471,11 @@ export default function App() {
         soundFontPreset: undefined
       })));
     } else if (mode === 'mid') {
-      const midiFallbackPresets = [
-        'gm_piano', 'gm_epiano', 'gm_bass', 'gm_guitar',
-        'gm_strings', 'gm_brass', 'gm_flute', 'gm_lead',
-        'gm_warm_pad', 'gm_drums', 'gm_cello', 'gm_organ',
-        'gm_alto_sax', 'gm_vibraphone', 'gm_synth_bass1', 'gm_crystal'
-      ];
       setChannels(prev => prev.map((ch, idx) => ({
         ...ch,
         enabled: idx < 16,
         chip: 'General MIDI (SoundFont)',
-        soundFontPreset: idx === 9 ? 'gm_drums' : midiFallbackPresets[idx % midiFallbackPresets.length]
+        soundFontPreset: idx === 9 ? 'gm_drums' : undefined
       })));
     } else if (mode === 'it') {
       setChannels(prev => prev.map((ch, idx) => ({
@@ -536,9 +530,8 @@ export default function App() {
     }
   }, []);
 
-  // Restore saved soundfont preset preference & pre-warm Furnace WASM DSP bundle
+  // Restore saved soundfont preset preference (Furnace WASM loads on demand when opening modules/decks)
   useEffect(() => {
-    void FurnaceBridge.ensureWasmLoaded();
     void restoreSavedSoundFontsFromCookies();
     const savedSf = getSavedSelectedSoundFont();
     if (savedSf && savedSf !== 'gm_piano') {
@@ -1790,14 +1783,8 @@ export default function App() {
             assignedChip = 'SPC700 (SNES DSP)';
             assignedPreset = undefined;
           } else if (chipType.includes('MIDI') || chipType.includes('SoundFont')) {
-            const midiFallbackPresets = [
-              'gm_piano', 'gm_epiano', 'gm_bass', 'gm_guitar',
-              'gm_strings', 'gm_brass', 'gm_flute', 'gm_lead',
-              'gm_warm_pad', 'gm_drums', 'gm_cello', 'gm_organ',
-              'gm_alto_sax', 'gm_vibraphone', 'gm_synth_bass1', 'gm_crystal'
-            ];
             assignedChip = 'General MIDI (SoundFont)';
-            assignedPreset = idx === 9 ? 'gm_drums' : midiFallbackPresets[idx % midiFallbackPresets.length];
+            assignedPreset = idx === 9 ? 'gm_drums' : undefined;
           } else if (chipType.includes('OPL3') || chipType.includes('YMF262')) {
             assignedChip = 'YMF262 (OPL3 FM)';
             assignedPreset = undefined;

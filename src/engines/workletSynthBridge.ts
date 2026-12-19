@@ -1,5 +1,5 @@
 /**
- * SpessaSynth WorkletSynthesizer Bridge (spessasynth_lib v4.4.8)
+ * SpessaSynth WorkletSynthesizer Bridge (spessasynth_lib v4.4.13 / spessasynth_core v4.4.16)
  *
  * Manages the singleton WorkletSynthesizer running inside Web Audio's AudioWorklet
  * thread (`/spessasynth_processor.min.js`) with:
@@ -211,7 +211,7 @@ function channelToGSPart(ch: number): number {
 
 const PRIMARY_WORKLET_BANK_ID = 'aria-active-bank';
 export const SPESSASYNTH_PROCESSOR_CDN_URL =
-  'https://cdn.jsdelivr.net/npm/spessasynth_lib@4.4.9/dist/spessasynth_processor.min.js';
+  'https://cdn.jsdelivr.net/npm/spessasynth_lib@4.4.13/dist/spessasynth_processor.min.js';
 
 function isWorkletSupportedSoundBank(buf: ArrayBuffer, idOrName = ''): boolean {
   if (!buf || buf.byteLength < 12) return false;

@@ -465,6 +465,9 @@ export default defineConfig(() => {
       },
     },
     preview: {
+      host: '0.0.0.0',
+      port: 3000,
+      allowedHosts: true as const,
       headers: {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',

@@ -9,7 +9,7 @@ import { SPRESSASYNTH_CORE_ENGINE_ID } from '../engines/spressasynthCore';
 import { WorkletSynthBridge, WorkletChannelMixerState } from '../engines/workletSynthBridge';
 import { WebScope, WEBSCOPE_ENGINE_ID, WEBSCOPE_PRESETS, WebScopePreset } from '../engines/webscopeOscilloscope';
 import MidiControllerModal from './MidiControllerModal';
-import { getAvailableSoundFontInstruments } from '../utils/soundFontEngine';
+import { getAvailableSoundFontInstruments, remapPresetIdAcrossSoundFont } from '../utils/soundFontEngine';
 import {
   SunVoxBridge,
   TinyRsidBridge,
@@ -570,28 +570,23 @@ export default function MixerEQ({
       reader.onload = async (evt) => {
         if (evt.target?.result instanceof ArrayBuffer) {
           try {
+            const prevInstruments = getAvailableSoundFontInstruments();
             const { soundFont: newSf } = await loadSoundFontIntoCoreAndLib(evt.target.result, file.name);
             setSoundFonts(SpessaSynth.getLoadedSoundFonts());
             setActiveSoundFont(newSf);
 
             const sfInstruments = getAvailableSoundFontInstruments();
-            const customInsts = sfInstruments.filter(i => i.id.startsWith('core_sf_'));
-            if (setChannels && channels && customInsts.length > 0) {
-              setChannels(prev => prev.map((ch, idx) => {
-                const isDrum = idx === 9 || ch.soundFontPreset === 'gm_drums' || ch.soundFontPreset === 'gm_electronic_drums';
-                const currentInst = sfInstruments.find(i => i.id === ch.soundFontPreset);
-                const targetProg = currentInst?.program ?? (idx % 16);
-                const matched =
-                  (isDrum ? customInsts.find(i => i.bank === 128 && i.program === 0) || customInsts.find(i => i.bank === 128) : undefined) ||
-                  customInsts.find(i => i.bank !== 128 && i.program === targetProg) ||
-                  customInsts.find(i => i.bank !== 128) ||
-                  customInsts[idx % customInsts.length];
-                return {
-                  ...ch,
-                  chip: 'General MIDI (SoundFont)',
-                  soundFontPreset: matched ? matched.id : ch.soundFontPreset
-                };
-              }));
+            if (setChannels && channels) {
+              setChannels(prev => {
+                let changed = false;
+                const next = prev.map(ch => {
+                  const mappedPreset = remapPresetIdAcrossSoundFont(ch.soundFontPreset, prevInstruments, sfInstruments);
+                  if (mappedPreset === ch.soundFontPreset) return ch;
+                  changed = true;
+                  return { ...ch, soundFontPreset: mappedPreset };
+                });
+                return changed ? next : prev;
+              });
             }
             setSfFeedback(`Loaded SoundFont "${newSf.name}" (${newSf.format || 'SoundBank'}, ${newSf.instrumentCount} Presets) decoded by spressasynth_core-master.zip into spressasynth_lib!`);
             setTimeout(() => setSfFeedback(null), 4500);
